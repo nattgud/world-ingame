@@ -139,7 +139,7 @@ function handleApiStatus(res) {
     if (paused) { state = 'pausad'; note = 'för många anrop, väntar' + (st.msg ? ' · ' + st.msg : ''); }
     if (name === 'Fartyg (AISStream)' && !AIS_KEY) { state = 'av'; note = 'ingen nyckel (AISSTREAM_KEY)'; }
     if (name === 'Tåg (Trafikverket)' && !TRV_KEY) { state = 'av'; note = 'ingen nyckel (TRAFIKVERKET_KEY)'; }
-    const count = name === 'Fartyg (AISStream)' ? ships.size : name === 'Tåg (Trafikverket)' ? trains.size : undefined;
+    const count = name === 'Fartyg (AISStream)' ? [...ships.values()].filter((s) => s.lat != null).length : name === 'Tåg (Trafikverket)' ? trains.size : undefined;
     list.push({ name, state, note, count, ok: st.ok, err: st.err,
       lastOk: st.lastOk ? Math.round((now - st.lastOk) / 1000) : null,
       lastErr: st.lastErr ? Math.round((now - st.lastErr) / 1000) : null, lastMsg: st.msg });
