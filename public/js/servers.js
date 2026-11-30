@@ -19,7 +19,11 @@ window.showServers = function (el, page) {
     });
     var p = document.createElement('p');
     p.className = 'srvNote';
-    p.textContent = (j.error ? j.error + '. ' : '') + 'Vill du ha en egen server i listan? Se README i spelets GitHub-repo.';
+    p.textContent = (j.error ? j.error + '. ' : '') + 'Vill du köra en egen server? Se ';
+    var gh = document.createElement('a');
+    gh.href = 'https://github.com/nattgud/flyg-och-kor'; gh.target = '_blank'; gh.rel = 'noopener';
+    gh.textContent = 'github.com/nattgud/flyg-och-kor';
+    p.appendChild(gh);
     el.appendChild(p);
   }).catch(function () { el.textContent = 'Kunde inte hämta serverlistan.'; });
 };
