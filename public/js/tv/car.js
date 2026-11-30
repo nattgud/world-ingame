@@ -1,0 +1,242 @@
+/*
+ * car.js – Halvrealistisk bilfysik.
+ *
+ * - Styrning: lutningen ger rattvinkel → girhastighet (cykelmodell: v · tan(ratt) / hjulbas).
+ * - Däckgrepp med friktionscirkel: om svängen eller bromsen kräver mer grepp än däcken har,
+ *   kapas sidkraften och bilen sladdar.
+ * - Motor med begränsad effekt, luftmotstånd, rullmotstånd, bromsar och backväxel.
+ * - Gravitation längs backar. Bilen lämnar marken på krön (hopp) och landar igen.
+ * - Krasch: byggnad, för brant uppförskant (stor vinkelförändring) eller för hård/sned landning.
+ */
+import * as THREE from '../../lib/three/three.module.js';
+
+const G = 9.81;
+const MASS = 1350;           // kg
+const WHEELBASE = 2.6;       // m
+const POWER = 120000;        // W (≈160 hk)
+const FMAX = 7000;           // N, max dragkraft
+const DRAG = 0.42;           // 0.5 · ρ · Cd · A
+const ROLL = 0.015;          // rullmotstånd
+const MU = 1.0;              // däckfriktion (torr asfalt)
+const BRAKE = 9.5;           // m/s² vid full broms
+const REV_MAX = 14;          // m/s backfart
+const SUSPENSION = 2.0;      // m/s vertikal fartändring som fjädringen tar upp innan bilen lyfter
+
+export class Car {
+  constructor() {
+    this.type = 'car';
+    this.pos = new THREE.Vector3();
+    this.vx = 0; this.vz = 0; this.vy = 0;
+    this.heading = 0;           // 0 = norr, positiv = vänster (som Three.js rotation.y)
+    this.yawRate = 0;
+    this.airborne = false;
+    this.airTime = 0;
+    this.sliding = 0;           // 0..1 hur mycket bilen sladdar
+    this.slip = 0;              // sidledsfart i m/s
+    this.pitch = 0; this.roll = 0;   // visuell lutning
+    this.slope = 0;             // markens lutning i färdriktningen
+    this.throttle = 0;
+    this.braking = false;
+    this.crashReason = '';
+    this.spinVel = 0;           // snurr efter en krock (rad/s, positiv = vänster), dämpas av däcken
+    this.damage = 0;            // 0..100 % skador – minskar motorkraften
+  }
+
+  reset(x, y, z, heading) {
+    this.pos.set(x, y, z);
+    this.vx = this.vz = this.vy = 0;
+    this.heading = -heading;
+    this.yawRate = 0; this.airborne = false; this.sliding = 0;
+    this.pitch = this.roll = 0; this.slope = 0;
+    this.spinVel = 0; this.damage = 0;
+    this.ghost = true;
+  }
+
+  speed() { return Math.hypot(this.vx, this.vz, this.vy); }
+  forwardSpeed() { return this.vx * -Math.sin(this.heading) + this.vz * -Math.cos(this.heading); }
+  headingCompass() { return -this.heading; }
+  attitude() { return { pitch: this.pitch, roll: this.roll }; }
+
+  // inp: { roll -1..1 (styrning, + = höger), throttle -1..1 (negativ = broms/back), brake 0/1 }
+  step(dt, inp, world) {
+    const fx = -Math.sin(this.heading), fz = -Math.cos(this.heading);   // framåt
+    const rx = Math.cos(this.heading), rz = -Math.sin(this.heading);    // höger
+    let vf = this.vx * fx + this.vz * fz;
+    let vl = this.vx * rx + this.vz * rz;
+    const v = Math.hypot(vf, vl);
+    this.throttle = inp.throttle;
+
+    if (!this.airborne) {
+      // --- Styrning: mindre rattutslag i hög fart, girhastighet från cykelmodellen ---
+      const steer = clamp(inp.roll, -1, 1) * 0.6 / (1 + Math.abs(vf) / 15);
+      let target = vf * Math.tan(steer) / WHEELBASE;
+      if (this.sliding > 0.3) target *= 1 + this.sliding * 0.35;        // överstyrning i sladd
+      this.yawRate += (target - this.yawRate) * Math.min(1, dt * 10);
+      this.heading -= this.yawRate * dt;
+      // Snurr efter en krock: däcken bromsar upp den (snabbare vid låg fart)
+      if (this.spinVel) {
+        this.heading += this.spinVel * dt;
+        this.spinVel *= Math.exp(-dt * (1.2 + 6 / (1 + v)));
+        if (Math.abs(this.spinVel) > 0.4) this.sliding = 1;
+        if (Math.abs(this.spinVel) < 0.02) this.spinVel = 0;
+      }
+
+      // --- Längsled: gas, broms, back ---
+      const t = inp.throttle;
+      let engine = 0, brake = inp.brake ? 1 : 0;
+      if (t > 0.02) {
+        if (vf < -0.5) brake = Math.max(brake, t);                       // gas medan bilen backar = broms
+        else engine = t * Math.min(FMAX, POWER / Math.max(Math.abs(vf), 1)) * (1 - this.damage * 0.004);   // skadad bil: upp till 40 % svagare
+      } else if (t < -0.02) {
+        if (vf > 0.5) brake = Math.max(brake, -t);                       // dra ned = broms
+        else if (vf > -REV_MAX) engine = t * 3500;                       // stillastående: back
+      }
+      this.braking = brake > 0.05;
+      // Motorbroms när man släpper gasen (annars rullar bilen hundratals meter efter en smäll)
+      const coast = Math.abs(t) < 0.02 ? 0.45 : 0;
+      let aLong = engine / MASS - Math.sign(vf) * (DRAG * vf * vf / MASS + ROLL * G + coast);
+
+      // --- Sidled: däcken försöker ta bort sidfarten ---
+      let aLat = -vl * 14;
+      // Friktionscirkel: totalt grepp μ·g delas mellan broms/gas och sväng
+      const grip = MU * G;
+      let aBrake = brake * BRAKE;
+      const demandLong = Math.abs(engine / MASS) + aBrake;
+      const total = Math.hypot(demandLong, aLat);
+      if (total > grip) {
+        const k = grip / total;
+        aLat *= k; aBrake *= k;
+        if (engine) aLong = (engine / MASS) * k - Math.sign(vf) * (DRAG * vf * vf / MASS + ROLL * G);
+        this.sliding = Math.min(1, this.sliding + dt * 4);
+      } else {
+        this.sliding = Math.max(0, this.sliding - dt * 2.5);
+      }
+      vf += aLong * dt;
+      // Bromsen kan bara stoppa bilen, inte backa den
+      if (aBrake > 0) {
+        const dv = aBrake * dt;
+        vf = Math.abs(vf) <= dv ? 0 : vf - Math.sign(vf) * dv;
+      }
+      if (Math.abs(vf) < 0.05 && Math.abs(t) < 0.02) vf = 0;
+      vl += aLat * dt;
+      if (Math.abs(vl) < 0.02) vl = 0;
+      this.slip = Math.abs(vl);                                          // sidledsfart (m/s) – för sladdvarningen
+
+      this.vx = vf * fx + vl * rx;
+      this.vz = vf * fz + vl * rz;
+
+      // --- Gravitation längs backen ---
+      // Stillastående utan gas: friktionen håller bilen kvar (om backen inte är för brant)
+      const n = world.normalAt(this.pos.x, this.pos.z);
+      const holding = Math.abs(t) < 0.02 && Math.hypot(this.vx, this.vz) < 0.6 && n && n.y > 0.8;
+      if (holding) { this.vx = 0; this.vz = 0; }
+      else if (n) { this.vx += G * n.x * n.y * dt; this.vz += G * n.z * n.y * dt; }
+    } else {
+      this.yawRate *= 0.995;
+      this.heading -= this.yawRate * dt;
+      this.sliding = 0;
+    }
+
+    // --- Förflyttning och markkontakt ---
+    const ox = this.pos.x, oz = this.pos.z, oyPrev = this.pos.y;
+    const nx = ox + this.vx * dt, nz = oz + this.vz * dt;
+    const gh = world.groundAt(nx, nz);
+    if (gh == null) {                       // terrängen inte laddad: stå still
+      this.vx = this.vz = this.vy = 0;
+      return null;
+    }
+    this.pos.x = nx; this.pos.z = nz;
+    const hdist = Math.hypot(nx - ox, nz - oz);
+
+    if (!this.airborne) {
+      // Markens lutning mäts över hjulbasen (framhjul mot bakhjul), inte mellan två bildrutor: små
+      // språng i höjddatan (skarvar, slutet på vägens utjämning vid broar) blir då en mjuk gupp som
+      // fjädringen tar, i stället för en vertikalfart på 10 m/s som kastar upp bilen i luften.
+      // (Byts höjddatan under bilen märks det inte heller – samma mark används fram och bak.)
+      const g0 = world.groundAt(ox, oz);
+      const oy = g0 != null ? g0 : oyPrev;
+      let vg = (gh - oy) / dt;
+      if (hdist > 0.01) {
+        const ux = (nx - ox) / hdist, uz = (nz - oz) / hdist;
+        const hF = world.groundAt(nx + ux * 1.4, nz + uz * 1.4), hB = world.groundAt(nx - ux * 1.4, nz - uz * 1.4);
+        if (hF != null && hB != null) vg = (hF - hB) / 2.8 * hdist / dt;
+      }
+      if (vg < this.vy - G * dt - SUSPENSION && v > 4) {
+        // Marken faller bort snabbare än tyngdkraften drar ned bilen → hopp!
+        this.airborne = true; this.airTime = 0;
+        this.vy -= G * dt;
+        this.pos.y = Math.max(gh, oyPrev + this.vy * dt);
+        this.pitch = Math.atan2(this.vy, Math.max(1, hdist / dt));
+      } else {
+        // Vinkelförändring i färdriktningen
+        const newSlope = hdist > 0.01 ? Math.atan2(vg * dt, hdist) : this.slope;
+        const dSlope = newSlope - this.slope;
+        if (hdist > 0.01 && dSlope > 0.6 && v > 6) return this.crash('Körde in i en brant kant');
+        if (newSlope > 0.85 && hdist > 0.01) {
+          if (v > 8) return this.crash('För brant – bilen voltade');
+          this.pos.x = ox; this.pos.z = oz; this.vx = this.vz = 0;      // långsamt: kommer inte upp
+        } else {
+          // Små språng i marken (< 0,6 m) glider bilen över på några bildrutor i stället för att rycka
+          const pred = oyPrev + vg * dt, err = gh - pred;
+          this.pos.y = Math.abs(err) < 0.6 ? pred + err * Math.min(1, dt * 14) : gh;
+          this.vy = clamp(vg, -40, 40);
+          if (hdist > 0.01) this.slope = newSlope;
+        }
+      }
+    } else {
+      this.airTime += dt;
+      this.vy -= G * dt;
+      this.pos.y += this.vy * dt;
+      this.pitch += (Math.atan2(this.vy, Math.max(1, Math.hypot(this.vx, this.vz))) - this.pitch) * dt * 0.8;
+      if (this.pos.y <= gh) {
+        // Landning: kontrollera stöt och vinkel mot marken
+        const n = world.normalAt(nx, nz) || { x: 0, y: 1, z: 0 };
+        const vn = -(this.vx * n.x + this.vy * n.y + this.vz * n.z);
+        const groundPitch = Math.atan2(-(n.x * fx + n.z * fz), n.y);
+        const angErr = Math.abs(this.pitch - groundPitch) + Math.abs(this.roll) * 0.5;
+        if (vn > 14) return this.crash('För hård landning');
+        if (angErr > 0.75 && this.airTime > 0.25) return this.crash('Landade i fel vinkel');
+        this.airborne = false;
+        this.pos.y = gh;
+        this.vy = 0;
+        const loss = 1 - Math.min(0.4, vn * 0.02);                       // stöten tar lite fart
+        this.vx *= loss; this.vz *= loss;
+        this.slope = Math.atan2(-(n.x * fx + n.z * fz), n.y);
+      }
+    }
+
+    // --- Byggnader: testa bilens fyra hörn och mitten ---
+    // (Startar bilen inuti ett hus är den ett "spöke" tills den kommit ut, annars blir det kraschloop)
+    const corners = [[0, 0], [-0.8, -1.85], [0.8, -1.85], [-0.8, 1.85], [0.8, 1.85]];
+    let inside = false;
+    for (const c of corners) {
+      const px = this.pos.x + c[0] * rx + c[1] * -fx, pz = this.pos.z + c[0] * rz + c[1] * -fz;
+      const top = world.buildingAt(px, pz, this.pos.y);
+      if (top != null && this.pos.y < top) {
+        inside = true;
+        if (!this.ghost) return this.crash('Krockade med en byggnad');
+      }
+    }
+    if (!inside) this.ghost = false;
+
+    // --- Visuell lutning efter marken ---
+    if (!this.airborne) {
+      const hf = world.groundAt(this.pos.x + fx * 1.4, this.pos.z + fz * 1.4);
+      const hb = world.groundAt(this.pos.x - fx * 1.4, this.pos.z - fz * 1.4);
+      const hr = world.groundAt(this.pos.x + rx * 0.9, this.pos.z + rz * 0.9);
+      const hl = world.groundAt(this.pos.x - rx * 0.9, this.pos.z - rz * 0.9);
+      if (hf != null && hb != null && hr != null && hl != null) {
+        const tp = Math.atan2(hf - hb, 2.8), tr = Math.atan2(hr - hl, 1.8);
+        const k = Math.min(1, dt * 12);
+        this.pitch += (tp - this.pitch) * k;
+        // Lätt krängning i svängar
+        this.roll += (tr + clamp(this.yawRate * vf * 0.004, -0.08, 0.08) - this.roll) * k;
+      }
+    }
+    return null;
+  }
+
+  crash(reason) { this.crashReason = reason; return 'crash'; }
+}
+
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }

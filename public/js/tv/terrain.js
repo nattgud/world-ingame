@@ -1,0 +1,2036 @@
+/*
+ * terrain.js – Terräng från AWS Terrain Tiles (Terrarium-PNG) uppdelad i chunks med LOD.
+ *
+ * - Varje chunk = en kart-tile. Höjddatat avkodas till ett rutnät 33×33.
+ * - Quadtree: marken delas upp i tiles av olika storlek. Nära fordonet används små tiles (z15),
+ *   och för varje fördubbling av avståndet en zoomnivå grövre. Därför kan man se 10–40 km bort med
+ *   ungefär lika många chunks som en sikt på 2 km. Kanter mellan nivåer döljs med "kjolar" (skirts).
+ * - Medan en ny chunk laddas visas dess förälder (eller barn) i stället, så att det aldrig blir hål.
+ * - Chunks som inte längre behövs tas bort och minnet frigörs med dispose().
+ * - Belysning bakas in i vertexfärgerna, så materialet är billigaste möjliga (MeshBasicMaterial).
+ */
+import * as THREE from '../../lib/three/three.module.js';
+import { geo, EARTH_C } from './geo.js';
+import { work } from './work.js';
+import { decodeTerrarium } from './demdecode.js';
+import { addHeadlight } from './headlight.js';
+import { buildRoadGeometry, bridgeDeckAt, bridgeHalfWidth, deckEdge, crossBridges, drawsRoad, railCuts, roadWidth, bridgeGroups, groupDeckAt, deckHeightAt } from './roadmesh.js';
+const smooth01 = (t) => t * t * (3 - 2 * t);
+// Fri höjd (m) från marken till körbanan på en bro över en väg (per vägklass), och största lutning på
+// rampen upp dit. 0 motorväg … 6 skogsbilväg, 7 gång/cykel, 8 järnväg, 9 infart.
+const UNDER_CLEAR = [5.8, 5.8, 5.8, 5.8, 5.6, 5.4, 5, 4, 6.8, 5];
+const UNDER_SLOPE = 0.07;
+// Gångbroar går upp med trappor/hiss vid ändarna: brant, och de förlängs aldrig utanför sin egen längd
+const underSlope = (code) => ((code & 15) === 7 ? 0.5 : UNDER_SLOPE);
+// Så långt (m) en bro högst förlängs åt varje håll (bank/landfäste som höjddatan missat). Förr upp till
+// 25 + 90 m – broarna började då långt före den verkliga bron.
+const BRIDGE_EXT = 25;
+// Sluttar marken brant ned mot brons ände (höjddatan har bron/dalen bredare än OSM-linjen, eller OSM-linjen
+// slutar för tidigt) flyttas änden ut till där sluttningen börjar: brantare än BRIDGE_DIP, högst BRIDGE_CLIMB m
+const BRIDGE_DIP = 0.06, BRIDGE_CLIMB = 60;
+const FLAT_DIP = 1.2;         // m: så djup svacka under en bro krävs (vatten, en väg i skärning) om inget annat kräver bron
+
+// Delar av vägen l (kod, x0, y0, … i z14-enheter, sc m per enhet) som går genom eller längs skog.
+// rings = skogsytor i samma enheter. Punkter var ~8 m testas en bit ut på båda sidor om vägen
+// (skogsytorna slutar ofta vid vägkanten); korta glapp fylls i och varje del förlängs lite.
+const FOREST_STEP = 8, FOREST_SIDE = 7, FOREST_GAP = 40, FOREST_PAD = 12;
+function forestRuns(l, rings, sc) {
+  const out = [];
+  if (l.length < 5) return out;
+  // Ringarnas omskrivna rektanglar (snabb sållning)
+  const boxes = rings.map((r) => {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i < r.length; i += 2) { const x = r[i], y = r[i + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    return [x0, y0, x1, y1];
+  });
+  const inside = (px, py) => {
+    let c = false;
+    for (let k = 0; k < rings.length; k++) {
+      const b = boxes[k];
+      if (px < b[0] || px > b[2] || py < b[1] || py > b[3]) continue;
+      const r = rings[k], n = r.length >> 1;
+      for (let i = 0, j = n - 1; i < n; j = i++) {
+        const yi = r[i * 2 + 1], yj = r[j * 2 + 1];
+        if ((yi > py) !== (yj > py) && px < r[j * 2] + (py - yj) / (yi - yj) * (r[i * 2] - r[j * 2])) c = !c;
+      }
+    }
+    return c;
+  };
+  // Tät punktlista längs vägen med avstånd s (m) och skog/inte skog
+  const side = (roadWidth(l[0]) / 2 + FOREST_SIDE) / sc, P = [];
+  let s = 0;
+  for (let i = 1; i + 3 < l.length; i += 2) {
+    const ax = l[i], ay = l[i + 1], bx = l[i + 2], by = l[i + 3];
+    const len = Math.hypot(bx - ax, by - ay) * sc;
+    if (len <= 0) continue;
+    const nx = -(by - ay) / (len / sc), ny = (bx - ax) / (len / sc);
+    const steps = Math.max(1, Math.ceil(len / FOREST_STEP));
+    for (let k = i === 1 ? 0 : 1; k <= steps; k++) {
+      const f = k / steps, x = ax + (bx - ax) * f, y = ay + (by - ay) * f;
+      const f2 = inside(x + nx * side, y + ny * side) || inside(x - nx * side, y - ny * side) || inside(x, y);
+      P.push(x, y, s + len * f, f2 ? 1 : 0);
+    }
+    s += len;
+  }
+  // Glapp kortare än FOREST_GAP räknas som skog; förläng varje del FOREST_PAD m åt båda hållen
+  const n = P.length / 4, on = new Uint8Array(n);
+  for (let i = 0; i < n; i++) on[i] = P[i * 4 + 3];
+  for (let i = 0, last = -1; i < n; i++) {
+    if (!on[i]) continue;
+    if (last >= 0 && i - last > 1 && P[i * 4 + 2] - P[last * 4 + 2] < FOREST_GAP) for (let j = last + 1; j < i; j++) on[j] = 2;
+    last = i;
+  }
+  const grow = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (!on[i]) continue;
+    grow[i] = 1;
+    for (let j = i - 1; j >= 0 && P[i * 4 + 2] - P[j * 4 + 2] <= FOREST_PAD; j--) grow[j] = 1;
+    for (let j = i + 1; j < n && P[j * 4 + 2] - P[i * 4 + 2] <= FOREST_PAD; j++) grow[j] = 1;
+  }
+  let cur = null;
+  for (let i = 0; i < n; i++) {
+    if (grow[i]) { if (!cur) cur = [l[0]]; cur.push(P[i * 4], P[i * 4 + 1]); }
+    else if (cur) { if (cur.length >= 5) out.push(cur); cur = null; }
+  }
+  if (cur && cur.length >= 5) out.push(cur);
+  return out;
+}
+
+const G = 33;                                 // höjdpunkter per sida i det avkodade rutnätet (grövre nivåer)
+const GF = 65;                                // … på finaste nivån (z15: ~10 m mellan punkterna, nära fordonet)
+// Kvalitet Hög: z15 avkodas tätare (cfg.fineGrid = 129, ~5 m). Mapterhorns z15-bilder har ~1,3 m per pixel
+// (Lantmäteriets laserdata), så detaljerna finns redan i bilderna – det kostar inga fler nedladdningar.
+const ULTRA_DIST = 350;                        // m: inom detta avstånd får rutorna hela det täta rutnätet (cfg.fineRes)
+const DEM_WORKERS = 2;                        // trådar som hämtar och avkodar höjdbilder
+const FINE_DIST = 1000;                         // m: inom detta avstånd används finaste höjdrutnätet
+const NEAR_TEX = 400;                           // m: inom detta avstånd får alla rutor skarpaste flygbilden
+const SUN = new THREE.Vector3(0.35, 0.85, 0.4).normalize();
+const SUN_FLAT = SUN.y;                       // ljus på helt plan mark
+const MAX_LOADS = 10;                         // samtidiga nedladdningar
+const MAX_IMG = 8;                            // samtidiga bildtiles (flyg-/kartbilder)
+const IMAGERY_MAX_Z = 13;                     // Sentinel-2 har ~10 m upplösning, z13 räcker
+const HIRES_MAX_Z = 19;                       // Lantmäteriet 0,16 m ≈ z19 (Bing/Esri har inget skarpare än z18)
+const WAIT_GREEN = [0.4, 0.53, 0.28], WAIT_WATER = [0.33, 0.5, 0.66];   // mark innan bilderna laddats
+const STREET_MAX_Z = 18;                      // kartan (Lantmäteriet/OSM) finns till z18
+const ROAD_Z = 14;                             // vägarna ritas som egen geometri på chunks från z14 (~2–5 km)
+const MARK_Z = 15;                             // filmarkeringar bara närmast
+const BRIDGE_Z = 14;                           // broar (z13 skulle kräva ~4 gånger fler vägrutor i minnet)
+const MAX_Z = 15;                             // finaste höjddata (Terrarium) och minsta chunk
+const MIN_Z = 3;
+
+export class Terrain {
+  constructor(scene) {
+    this.group = new THREE.Group();
+    scene.add(this.group);
+    this.data = new Map();      // "z/x/y" -> höjddata { z, tx, ty, h, water, min, max, state, used }
+    this.chunks = new Map();    // "z/x/y" -> { mesh, res, z, dirty, hiddenSince, texKey }
+    this.textures = new Map();  // "z/x/y" -> { tex, mat, state, refs }
+    this.loadQueue = [];
+    this.loading = 0;
+    this.imgQueue = [];         // bildtiles som väntar, närmast/framför fordonet först
+    this.imgLoading = 0;
+    this.motion = { x: 0, z: 0, v: 0 };   // fordonets färdriktning (enhetsvektor) och fart
+    this.buildQueue = [];
+    this.texReady = [];         // färdiga texturer som väntar på att tas i bruk (inom tidsbudgeten, work.js)
+    this.decodeQueue = [];      // nedladdade höjdbilder som väntar på avkodning (inom tidsbudgeten)
+    this.ghosts = [];           // gamla rutor som ligger kvar under en ny ruta medan den tonas in
+    this.fades = [];            // rutor som tonas in
+    this.z = MAX_Z;            // finaste zoomnivå (närmast fordonet)
+    this.shownZ = MAX_Z;       // (för byggnadernas cache av markhöjd)
+    // lods = rutnät för z15-chunks på 0/1/2+ tiles avstånd, farRes = rutnät för grövre chunks,
+    // split = hur tidigt en tile delas (större = mer detaljer längre bort), view = siktavstånd i meter,
+    // texLevels/farTex = flygbildsnivå (2^nivå × 2^nivå bildtiles per chunk) nära resp. längre bort.
+    this.cfg = { lods: [16, 8, 8], farRes: 8, split: 2, view: 10000, photo: true, texLevels: [2, 1, 0], farTex: 0, aniso: 1, maxTex: 2048, source: 'hires', fineGrid: GF, fineRes: true, leadMul: 1 };
+    this.leaves = [];          // chunks som ska visas enligt senaste planeringen
+    this.visDirty = false;
+    this.D = 10000;            // aktuellt siktavstånd (meter)
+    this.matColor = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide });
+    // Vattenyta över sjöar och hav: genomskinligt blå, i nivå med vattnet i höjddatan (sjöar är helt plana
+    // i Lantmäteriets höjdmodell). Stranden blir rätt av sig själv: där marken är högre än vattnet döljs ytan.
+    this.waterColor = new THREE.Color(0.16, 0.42, 0.62);
+    this.matWater = new THREE.MeshBasicMaterial({ color: this.waterColor.clone(), transparent: true, opacity: 0.42,
+      depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -8 });
+    // Vägar: halvgenomskinlig asfalt (flygbildens detaljer anas). Stencil: varje pixel får vägfärg
+    // högst en gång per bildruta, så att korsningar (överlappande band) inte blir mörkare.
+    // DoubleSide: vägbandens trianglar vänder nedåt (sågs bara underifrån)
+    this.matRoad = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.82, depthWrite: false, side: THREE.DoubleSide,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -6,
+      stencilWrite: true, stencilRef: 1, stencilFunc: THREE.NotEqualStencilFunc, stencilZPass: THREE.ReplaceStencilOp });
+    this.matMark = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.85, depthWrite: false, side: THREE.DoubleSide,
+      polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -10 });
+    this.matBridge = new THREE.MeshBasicMaterial({ vertexColors: true });
+    for (const m of [this.matColor, this.matRoad, this.matMark, this.matBridge]) addHeadlight(m);
+    this.waterData = new Map(); // z14-vägruta "x/y" -> vattenytor från OSM (följer med vägrutan)
+    this.roadData = new Map();  // z14-vägruta "x/y" -> vägar (när de laddats)
+    this.bridgeCache = new Map();   // z14-vägruta -> { t, list } (broarnas däck för fysiken)
+    this.tint = new THREE.Color(1, 1, 1);   // dygnsrytmen: ljuset (månsken på natten)
+    this.lastPlan = 0;
+    this.stats = { chunks: 0, tris: 0 };
+    // Höjdbilderna hämtas och avkodas i egna trådar (demworker.js). Saknar webbläsaren stöd görs det här.
+    this.demJobs = new Map();   // id -> d
+    this.demId = 0;
+    this.workers = null;
+    try {
+      if (typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap !== 'undefined') {
+        const url = new URL('./demworker.js' + new URL(import.meta.url).search, import.meta.url);
+        this.workers = [];
+        for (let i = 0; i < DEM_WORKERS; i++) {
+          const w = new Worker(url, { type: 'module' });
+          w.onmessage = (ev) => this.onDem(ev.data);
+          w.onerror = () => this.dropWorkers();
+          this.workers.push(w);
+        }
+      }
+    } catch (e) { this.workers = null; }
+    // Delad canvas för avkodning av PNG (reserv utan Worker)
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = this.canvas.height = 256;
+    this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+  }
+
+  // Byt kvalitet/utseende: alla chunks byggs om
+  configure(cfg) {
+    const oldGrid = this.cfg.fineGrid, oldNear = this.nearRes();
+    Object.assign(this.cfg, cfg);
+    this.resetBridges(oldNear);
+    // Annat rutnät på finaste nivån: hämta om den (rutorna syns kvar tills de nya är klara)
+    if (this.cfg.fineGrid !== oldGrid) {
+      for (const [k, d] of Array.from(this.data)) if (d.z >= MAX_Z) this.data.delete(k);
+      this.loadQueue = this.loadQueue.filter((d) => d.z < MAX_Z);
+      this.hcache = null;
+    }
+    for (const ch of this.chunks.values()) ch.dirty = true;
+  }
+
+  // Ändringar som inte kräver att rutorna byggs om (siktavstånd, extremsikt, övertoningar, filtrering
+  // av nya texturer) – används av den automatiska kvaliteten
+  tune(cfg) {
+    const oldNear = this.nearRes();
+    Object.assign(this.cfg, cfg);
+    this.resetBridges(oldNear);
+  }
+
+  gridOf(z) { return z >= MAX_Z ? this.cfg.fineGrid || GF : G; }
+
+  // Rutnätet på rutorna närmast fordonet (där man kör). Broarnas ändar räknas på samma trianglar,
+  // annars kan däcket sluta en bit ovanför eller under marken man faktiskt kör på.
+  nearRes() {
+    const c = this.cfg;
+    if (c.fineRes && c.fineGrid > GF) return c.fineGrid - 1;
+    return Math.min(GF - 1, Math.max(G - 1, c.lods[0] * 2));
+  }
+
+  // Ny täthet närmast: broarnas ändar räknas om
+  resetBridges(old) {
+    if (this.nearRes() === old) return;
+    this.bridgeExtCache = null;
+    this.bridgeRawCache = null;
+    this.bridgeCache.clear();
+    this.fineGen = (this.fineGen || 0) + 1;
+  }
+
+  // Rensa allt (t.ex. ny startplats)
+  clear() {
+    for (const key of Array.from(this.chunks.keys())) this.disposeChunk(key);
+    for (const g of this.ghosts) this.disposeObj(g);
+    this.ghosts.length = 0; this.fades.length = 0;
+    for (const t of this.textures.values()) { if (t.tex) t.tex.dispose(); if (t.mat) t.mat.dispose(); }
+    this.textures.clear();
+    for (const r of this.texReady) r[2].dispose();
+    this.texReady.length = 0;
+    this.decodeQueue.length = 0;
+    this.data.clear();
+    this.loadQueue.length = 0;
+    this.buildQueue.length = 0;
+    this.imgQueue.length = 0;
+  }
+
+  // Fordonets hastighet: det som ligger framför fordonet laddas först
+  setMotion(vx, vz) {
+    const v = Math.hypot(vx, vz), m = this.motion;
+    m.v = v;
+    if (v > 1) { m.x = vx / v; m.z = vz / v; } else { m.x = m.z = 0; }
+  }
+
+  // Prioritet (lägre = tidigare): avstånd, men det som ligger framför fordonet räknas som närmare
+  // och det bakom som längre bort. I hög fart blir framåtviktningen starkare.
+  prioAt(px, pz, cx, cz, agl) {
+    const dx = cx - px, dz = cz - pz, d = Math.hypot(dx, dz);
+    const m = this.motion, f = (dx * m.x + dz * m.z);
+    const k = Math.min(0.7, 0.3 + m.v / 150);
+    return Math.hypot(Math.max(0, d - k * f), agl);
+  }
+
+  // Flytande origo: flytta alla meshar
+  shift(dx, dz) {
+    this.bridgeCache.clear();   // broarnas koordinater gäller det gamla origot
+    for (const ch of [...this.chunks.values(), ...this.ghosts]) {
+      ch.mesh.position.x -= dx; ch.mesh.position.z -= dz;
+      ch.mesh.updateMatrix();      // matrixAutoUpdate är av – utan detta ritas marken kvar på gamla stället
+    }
+  }
+
+  // Dygnsrytm: alla markmaterial (och taken, som delar dem) får ljusets färg
+  setTint(c) {
+    this.tint.copy(c);
+    this.matColor.color.copy(c);
+    this.matWater.color.copy(this.waterColor).multiply(c);
+    this.matRoad.color.copy(c); this.matMark.color.copy(c); this.matBridge.color.copy(c);
+    for (const t of this.textures.values()) if (t.mat) t.mat.color.copy(c);
+  }
+
+  // Synligt avstånd (används för dimma och kamerans far-plan). Högt upp ser man längre.
+  viewDistance() { return this.D; }
+
+  // ---------------------------------------------------------------------------
+  // Huvuduppdatering – körs varje bildruta, planeringen 4 ggr/s
+  // ---------------------------------------------------------------------------
+  update(pos, camera, vehicle, agl, speed, now) {
+    if (now - this.lastPlan > 250) {
+      this.lastPlan = now;
+      this.plan(pos, agl, now, speed);
+    }
+    this.pumpLoads();
+    this.pumpImages();
+    this.stepFades(performance.now());
+    // Tyngre jobb inom bildrutans tidsbudget (work.js), men minst ett av varje per bildruta
+    let nd = 0;
+    while (this.decodeQueue.length && (nd < 1 || work.ok())) {
+      const [d, img, m] = this.decodeQueue.shift();
+      nd++;
+      if (this.data.get(d.key) !== d) continue;
+      try {
+        if (m) { d.h = m.h; d.water = m.water; d.min = m.min; d.max = m.max; d.G = Math.round(Math.sqrt(m.h.length)); }
+        else this.decode(d, img);
+        d.state = 'ok'; d.synthetic = false; d.ver = (d.ver || 0) + 1; this.stitch(d);
+        if (d.z === MAX_Z) this.fineGen = (this.fineGen || 0) + 1;   // grovt uträknade broar räknas om
+        const ch = this.chunks.get(d.key);
+        if (ch) ch.dirty = true;
+      } catch (e) { console.warn('Avkodning misslyckades', d.key, e); this.failed(d); }
+    }
+    let n = 0;
+    while (this.buildQueue.length && (n < 1 || (n < 8 && work.ok()))) {
+      const job = this.buildQueue.shift();
+      const d = this.data.get(job.key);
+      if (!d || d.state !== 'ok') continue;
+      const ch = this.chunks.get(job.key);
+      if (ch && ch.res === job.res && ch.lvl === job.lvl && !ch.dirty && ch.sig === job.conf.sig) continue;
+      this.buildChunk(d, job.res, job.lvl, job.conf);
+      n++;
+    }
+    for (let a = 0; this.texReady.length && (a < 1 || (a < 4 && work.ok())); a++) this.activateTexture(...this.texReady.shift());
+    if (n || this.visDirty) this.updateVisibility();
+    // Frigör texturer som laddats klart men inte längre används
+    if (now - (this.lastTexGc || 0) > 3000) {
+      this.lastTexGc = now;
+      for (const [k, t] of Array.from(this.textures)) {
+        if (t.refs <= 0 && t.state !== 'loading' && now - t.born > 20000) {
+          if (t.tex) { t.tex.dispose(); t.mat.dispose(); }
+          this.textures.delete(k);
+        }
+      }
+    }
+  }
+
+  // Är marken under punkten färdigbyggd på finaste nivån? (för att placera fordonet)
+  ready(pos) {
+    const c = geo.worldToTile(MAX_Z, pos.x, pos.z);
+    const ch = this.chunks.get(MAX_Z + '/' + c.tx + '/' + c.ty);
+    return !!ch && ch.mesh.visible;
+  }
+
+  // Avstånd från fordonet till en tile (vågrätt avstånd till rektangeln, kombinerat med höjden)
+  tileDist(z, tx, ty, pos, agl) {
+    const o = geo.tileOrigin(z, tx, ty), s = geo.tileSize(z);
+    const dx = Math.max(o.x - pos.x, 0, pos.x - (o.x + s));
+    const dz = Math.max(o.z - pos.z, 0, pos.z - (o.z + s));
+    return Math.hypot(dx, dz, agl);
+  }
+
+  plan(pos, agl, now, speed = 0) {
+    this.lastPos = { x: pos.x, z: pos.z, agl };
+    const cfg = this.cfg;
+    // Extremläge: högt upp (från ~1 km, fullt vid 5 km) och i hög fart ser man ända till horisonten,
+    // men med grövre rutor – färre och större rutor som var och en bara behöver en bild och ett
+    // höjdrutnät. e = 0 (vanligt) … 1 (fullt extremläge).
+    const e = cfg.extreme ? Math.max(clamp((agl - 1000) / 4000, 0, 1), clamp((speed - 120) / 200, 0, 1) * 0.6) : 0;
+    this.extreme = e;
+    const S = Math.max(1.1, cfg.split * (1 - 0.55 * e));
+    // Siktavstånd: inställningen, men högt upp minst ~4 × höjden. I extremläget upp till horisonten
+    // (√(2·R·h), ~320 km på 8 km höjd), högst 450 km.
+    const horizon = Math.sqrt(2 * 6371000 * Math.max(0, agl));
+    const D = Math.min(cfg.extreme ? 450000 * (cfg.extMul || 1) : 300000, Math.max(cfg.view, agl * 4, e * horizon));
+    this.D = D;
+    // Rotnivå: tiles som är minst halva siktavståndet stora
+    let zr = MAX_Z;
+    while (zr > MIN_Z && geo.tileSize(zr) < D / 2) zr--;
+    const leaves = [];
+    const n0 = 1 << zr, rc = geo.worldToTile(zr, pos.x, pos.z);
+    const k = Math.ceil(D / geo.tileSize(zr)) + 1;
+    const visit = (z, tx, ty, dist) => {
+      if (z < MAX_Z && dist < S * geo.tileSize(z)) {
+        for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
+          const cx = tx * 2 + i, cy = ty * 2 + j, cd = this.tileDist(z + 1, cx, cy, pos, agl);
+          if (cd <= D) visit(z + 1, cx, cy, cd);
+        }
+      } else leaves.push({ z, tx, ty, dist });
+    };
+    for (let ty = rc.ty - k; ty <= rc.ty + k; ty++) {
+      for (let tx = rc.tx - k; tx <= rc.tx + k; tx++) {
+        if (tx < 0 || ty < 0 || tx >= n0 || ty >= n0) continue;
+        const d = this.tileDist(zr, tx, ty, pos, agl);
+        if (d <= D) visit(zr, tx, ty, d);
+      }
+    }
+
+    // Upplösning och flygbildsnivå per chunk
+    const fc = geo.worldToTile(MAX_Z, pos.x, pos.z);
+    const want = new Set(), jobs = [];
+    const lead = Math.min(400, 80 + Math.abs(speed) * 5) * (cfg.leadMul ?? 1);    // m: ~5 s framåt, minst 80 m (mindre vid lagg)
+    const leafMap = new Map();
+    for (const L of leaves) {
+      const key = L.z + '/' + L.tx + '/' + L.ty;
+      let res, lvl;
+      if (L.z === MAX_Z) {
+        const ring = Math.max(Math.abs(L.tx - fc.tx), Math.abs(L.ty - fc.ty));
+        res = cfg.lods[Math.min(ring, cfg.lods.length - 1)];
+        // Närmaste kilometern (nära marken): alltid fullt rutnät, så att marken under bilen inte
+        // ändrar form när man rör sig mellan LOD-ringarna
+        if (L.dist < FINE_DIST) res = Math.min(GF - 1, Math.max(G - 1, cfg.lods[0] * 2));   // Hög: 64, annars 32
+        // Allra närmast (Hög, och inte nedtrappat av den automatiska kvaliteten): hela det täta rutnätet
+        if (cfg.fineRes && cfg.fineGrid > GF && L.dist < ULTRA_DIST) res = cfg.fineGrid - 1;
+        // Rutor man snart kan köra/flyga in i får också skarpaste flygbilden direkt – inte först när
+        // man passerat gränsen (då syns en tydlig skarv mellan rutorna)
+        lvl = cfg.texLevels[Math.min(ring, cfg.texLevels.length - 1)];
+        if (L.dist < NEAR_TEX) lvl = cfg.texLevels[0];
+      } else {
+        res = cfg.farRes;
+        lvl = cfg.farTex;
+      }
+      // Högt upp (eller långt bort) syns inte detaljerna: begränsa flygbildsnivån efter avståndet så att
+      // en bildpixel blir ungefär 6 mm per meter avstånd. På 200 m höjd räcker då halva upplösningen,
+      // på 400 m den lägsta – det sparar 4–16 bildtiles per ruta och marken laddar mycket snabbare.
+      // Grannrutor räknas som närmare än de är (försprång efter farten), så att den skarpa bilden hinner
+      // laddas innan man kommer dit – annars syns den lägre nivån ända tills man nästan är vid gränsen.
+      if (lvl > 0) {
+        const mpp = geo.tileSize(L.z) / 256;
+        const hd = Math.sqrt(Math.max(0, L.dist * L.dist - agl * agl));
+        const ed = Math.hypot(Math.max(0, hd - lead), agl);
+        lvl = Math.min(lvl, Math.max(0, Math.round(Math.log2(mpp / (ed * 0.006 + 0.01)))));
+      }
+      // Aldrig tätare än höjddatan (t.ex. rutor som laddades innan rutnätet byttes)
+      const d0 = this.data.get(key);
+      if (d0 && d0.state === 'ok' && d0.h) res = Math.min(res, d0.G - 1);
+      L.key = key; L.res = res; L.lvl = lvl;
+      want.add(key);
+      leafMap.set(key, L);
+    }
+    for (const L of leaves) {
+      const key = L.key, res = L.res, lvl = L.lvl;
+      let d = this.data.get(key);
+      if (!d) d = this.requestData(L.z, L.tx, L.ty);
+      d.used = now;
+      { const o = geo.tileOrigin(L.z, L.tx, L.ty), hs = geo.tileSize(L.z) / 2;
+        d.prio = Math.min(L.dist + hs, this.prioAt(pos.x, pos.z, o.x + hs, o.z + hs, agl)); }
+      if ((d.state === 'err' || d.synthetic) && d.retryAt && performance.now() > d.retryAt && !this.loadQueue.includes(d)) {
+        d.retryAt = 0;
+        if (!d.synthetic) d.state = 'queued';
+        this.loadQueue.push(d);
+      }
+      if (d.state !== 'ok') continue;
+      const conf = this.conformFor(L, leafMap);
+      const ch = this.chunks.get(key);
+      // Brofästen byggda på grövre data: bygg om först när det som saknades har kommit (inte på tid –
+      // en chunk med många broar tar 100–400 ms att bygga)
+      if (ch && ch.deckWait && performance.now() > ch.deckRetry) {
+        ch.deckRetry = performance.now() + 1000;
+        if (this.missArrived(ch.deckWait)) ch.dirty = true;
+      }
+      if (!ch || ch.res !== res || ch.lvl !== lvl || ch.dirty || ch.sig !== conf.sig) jobs.push({ key, res, lvl, conf, prio: L.dist });
+    }
+    jobs.sort((a, b) => a.prio - b.prio);
+    this.buildQueue = jobs;
+    this.leaves = leaves;
+    this.want = want;
+    this.updateVisibility();
+
+    // Släng nedladdningar som inte längre behövs och sortera kön (närmast först)
+    this.loadQueue = this.loadQueue.filter((d) => {
+      if (want.has(d.key) || d.keep) return true;
+      this.data.delete(d.key);
+      return false;
+    });
+    this.loadQueue.sort((a, b) => a.prio - b.prio);
+    // Bildtiles: släng de som ingen chunk längre väntar på, sortera resten efter läget nu
+    const need = new Set();
+    for (const ch of this.chunks.values()) { if (ch.waitTex) need.add(ch.waitTex); if (ch.waitLow) need.add(ch.waitLow); }
+    for (const [k, t] of Array.from(this.textures)) {
+      if (t.state === 'loading' && t.queued && !need.has(k) && now - t.born > 1500) this.textures.delete(k);
+    }
+    this.imgQueue = this.imgQueue.filter((q) => this.textures.get(q.key) === q.t);
+    for (const q of this.imgQueue) {
+      const o = geo.tileOrigin(q.z, q.x, q.y), hs = geo.tileSize(q.z) / 2;
+      q.prio = this.prioAt(pos.x, pos.z, o.x + hs, o.z + hs, agl) * (1 + 0.75 * q.lvl);
+    }
+    this.imgQueue.sort((a, b) => a.prio - b.prio);
+    // Begränsa minnet för höjddata (LRU). Ett höjdrutnät är bara ~5 kB.
+    if (this.data.size > 1200) {
+      const arr = Array.from(this.data.values()).filter((d) => d.state !== 'loading' && !want.has(d.key));
+      arr.sort((a, b) => a.used - b.used);
+      for (let i = 0; i < arr.length && this.data.size > 1000; i++) this.data.delete(arr[i].key);
+    }
+  }
+
+  // Kanter mot grövre grannar (lägre zoomnivå eller glesare rutnät): kantpunkterna läggs exakt på
+  // grannens kant, annars blir det ett trappsteg (upp till några meter) längs en rak linje.
+  conformFor(L, leafMap) {
+    const sides = [[1, 0], [-1, 0], [0, 1], [0, -1]];   // öster, väster, söder, norr
+    const list = [];
+    let sig = '';
+    const sp = geo.tileSize(L.z) / L.res;
+    for (let e = 0; e < 4; e++) {
+      const [dx, dy] = sides[e];
+      for (let zz = L.z, sh = 0; zz >= MIN_Z; zz--, sh++) {
+        const nk = zz + '/' + ((L.tx + dx) >> sh) + '/' + ((L.ty + dy) >> sh);
+        const N = leafMap.get(nk);
+        if (!N) continue;
+        if (geo.tileSize(N.z) / N.res > sp * 1.001) {
+          const nd = this.data.get(nk);
+          if (nd && nd.state === 'ok' && nd.h) {
+            list.push({ e, nd, nz: N.z, ntx: (L.tx + dx) >> sh, nty: (L.ty + dy) >> sh, nres: N.res });
+            sig += e + nk + '@' + N.res + 'v' + (nd.ver || 0) + ';';
+          } else sig += e + nk + '?;';
+        }
+        break;
+      }
+    }
+    return { list, sig };
+  }
+
+  // Vilka chunks som syns: önskade chunks som är byggda, annars närmaste byggda förälder eller
+  // de byggda barnen. Allt annat tas bort.
+  updateVisibility() {
+    this.visDirty = false;
+    const show = new Set();
+    for (const L of this.leaves) {
+      const own = this.chunks.get(L.key);
+      if (own) {
+        // Ny, större ruta utan bild än (rutor har slagits ihop): visa de mindre rutorna med bild så länge
+        // de täcker hela rutan, i stället för egenritade färger
+        if (this.cfg.photo && !own.texKey) {
+          const kids = []; let area = 0;
+          for (const [k, ch] of this.chunks) {
+            if (ch.z <= L.z || !ch.texKey) continue;
+            const sh = ch.z - L.z;
+            if ((ch.tx >> sh) === L.tx && (ch.ty >> sh) === L.ty) { kids.push(k); area += 1 / (1 << (2 * sh)); }
+          }
+          // Räkna bara bort överlapp: en ruta vars förälder också finns bland dem räknas inte
+          const ks = new Set(kids);
+          for (const k of kids) {
+            const ch = this.chunks.get(k);
+            for (let z = ch.z - 1, x = ch.tx >> 1, y = ch.ty >> 1; z > L.z; z--, x >>= 1, y >>= 1) {
+              if (ks.has(z + '/' + x + '/' + y)) { area -= 1 / (1 << (2 * (ch.z - L.z))); break; }
+            }
+          }
+          if (area >= 0.999) { for (const k of kids) show.add(k); continue; }
+        }
+        show.add(L.key); continue;
+      }
+      let found = false;
+      for (let z = L.z - 1, x = L.tx >> 1, y = L.ty >> 1; z >= MIN_Z; z--, x >>= 1, y >>= 1) {
+        const k = z + '/' + x + '/' + y;
+        if (this.chunks.has(k)) { show.add(k); found = true; break; }
+      }
+      if (found) continue;
+      for (const [k, ch] of this.chunks) {
+        if (ch.z <= L.z) continue;
+        const sh = ch.z - L.z;
+        if ((ch.tx >> sh) === L.tx && (ch.ty >> sh) === L.ty) show.add(k);
+      }
+    }
+    // En förälder som visas döljer sina barn (annars ritas samma mark två gånger)
+    for (const k of Array.from(show)) {
+      const ch = this.chunks.get(k);
+      for (let z = ch.z - 1, x = ch.tx >> 1, y = ch.ty >> 1; z >= MIN_Z; z--, x >>= 1, y >>= 1) {
+        if (show.has(z + '/' + x + '/' + y)) { show.delete(k); break; }
+      }
+    }
+    // Övertoning: rutor som just blir synliga tonas in ovanpå de rutor de ersätter, som ligger kvar
+    // tills övertoningen är klar. Rutor utan något under (första laddningen) visas direkt.
+    const now = performance.now(), newly = [], gone = [];
+    for (const [key, ch] of this.chunks) {
+      const vis = show.has(key);
+      if (vis && !ch.mesh.visible) newly.push(ch);
+      else if (!vis && ch.mesh.visible && !(ch.hideAt > now)) gone.push(ch);
+    }
+    const related = (a, b) => {
+      if (a.z > b.z) { const t = a; a = b; b = t; }
+      const sh = b.z - a.z;
+      return (b.tx >> sh) === a.tx && (b.ty >> sh) === a.ty;
+    };
+    for (const ch of newly) {
+      if (ch.fadeIn || gone.some((g) => related(g, ch))) this.startFade(ch, now);
+      ch.fadeIn = false;
+    }
+    for (const g of gone) {
+      if (!newly.some((ch) => ch.fade && related(g, ch))) continue;
+      const until = now + this.fadeDur(g) + 200;
+      if (!(this.want && this.want.has(g.key))) { this.chunks.delete(g.key); this.ghost(g, until); }
+      else g.hideAt = until;               // ligger kvar (behövs senare) – dölj först efter övertoningen
+    }
+    let tris = 0, count = 0;
+    for (const [key, ch] of Array.from(this.chunks)) {
+      let vis = show.has(key);
+      if (!vis && !(this.want && this.want.has(key))) { this.disposeChunk(key); continue; }
+      if (!vis && ch.hideAt > now) { this.visDirty = true; ch.mesh.visible = true; continue; }
+      ch.hideAt = 0;
+      ch.mesh.visible = vis;
+      if (vis) { count++; tris += ch.tris; }
+    }
+    this.stats.chunks = count; this.stats.tris = tris;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hämtning och avkodning av höjddata
+  // ---------------------------------------------------------------------------
+  requestData(z, tx, ty) {
+    const key = z + '/' + tx + '/' + ty;
+    const d = { key, z, tx, ty, prio: 0, state: 'queued', h: null, water: null, min: 0, max: 0, used: 0, tries: 0, retryAt: 0 };
+    this.data.set(key, d);
+    this.loadQueue.push(d);
+    return d;
+  }
+
+  pumpLoads() {
+    while (this.loading < MAX_LOADS && this.loadQueue.length) {
+      const d = this.loadQueue.shift();
+      if (this.data.get(d.key) !== d) continue;
+      if (!d.synthetic) d.state = 'loading';     // en ersättningsruta används tills den riktiga finns
+      this.loading++;
+      const tail = d.z + '/' + d.tx + '/' + d.ty;
+      // Höjddata: Mapterhorn (Lantmäteriets 1 m-modell i Sverige) i första hand, AWS Terrarium som reserv
+      if (this.workers) {
+        const id = ++this.demId;
+        this.demJobs.set(id, d);
+        const base = document.baseURI;
+        const w = this.workers[id % this.workers.length];
+        // Nära (z14–15): vägarna jämnas ut i höjddatan. Vägrutan hämtas samtidigt som höjdbilden
+        // (den delas med gatlyktorna och träden); hinns den inte på 2 s blir det utan.
+        const wantRoads = d.z >= 14;
+        w.postMessage({
+          id, z: d.z, sizeM: geo.tileSize(d.z), N: this.gridOf(d.z), wantRoads,
+          urls: [new URL('tiles/dem/' + tail + '.webp', base).href, new URL('tiles/terrain/' + tail + '.png', base).href],
+        });
+        if (wantRoads) {
+          const rz = d.z - 14, f = 1 << rz, rx = d.tx >> rz, ry = d.ty >> rz;
+          let sent = false;
+          // Vattenytorna (OSM) kommer i samma svar som vägarna: de avgör var det är vatten
+          const send = (roads) => { if (!sent) { sent = true; w.postMessage({ id, roads: roads || null, water: (roads && this.waterData.get(rx + '/' + ry)) || null, f, sx: d.tx - rx * f, sy: d.ty - ry * f }); } };
+          setTimeout(() => send(null), 4500);
+          this.roadTile(rx, ry).then(send, () => send(null));
+        }
+        continue;
+      }
+      const img = new Image();
+      // Avkodningen görs i update() inom bildrutans tidsbudget (flera bilder kan bli klara samtidigt)
+      img.onload = () => decoded(img).then(() => {
+        this.loading--;
+        if (this.data.get(d.key) !== d) return;
+        this.decodeQueue.push([d, img]);
+      });
+      // Misslyckad hämtning (t.ex. tillfälligt fel hos servern): rutan används INTE – gissad höjd
+      // (som havsnivå) ger lodräta väggar mot grannarna. Föräldern (grövre men rätt höjd) syns och
+      // styr fysiken tills ett nytt försök lyckas.
+      img.onerror = () => {
+        if (!img.fallback) { img.fallback = true; img.src = 'tiles/terrain/' + tail + '.png'; return; }
+        this.loading--;
+        if (this.data.get(d.key) !== d) return;
+        this.failed(d);
+      };
+      img.src = 'tiles/dem/' + tail + '.webp';
+    }
+  }
+
+  // Svar från en höjdtråd: lägg resultatet i kön (att ta det i bruk är billigt, men görs ändå i update())
+  onDem(m) {
+    const d = this.demJobs.get(m.id);
+    if (!d) return;
+    this.demJobs.delete(m.id);
+    this.loading--;
+    if (this.data.get(d.key) !== d) return;
+    if (m.error) { this.failed(d); return; }
+    this.decodeQueue.push([d, null, m]);
+  }
+
+  // Trådarna fungerar inte (t.ex. modul-workers saknas): avkoda i huvudtråden i stället
+  dropWorkers() {
+    if (!this.workers) return;
+    for (const w of this.workers) w.terminate();
+    this.workers = null;
+    for (const d of this.demJobs.values()) {
+      this.loading--;
+      if (this.data.get(d.key) === d) this.loadQueue.unshift(d);
+    }
+    this.demJobs.clear();
+    console.warn('Höjdtrådarna fungerar inte – avkodar i huvudtråden');
+  }
+
+  // Nytt försök efter 3, 6, 12 … högst 60 sekunder. Under tiden: höjden från närmaste laddade
+  // förälder (uppsamplad), så att det varken blir vägg eller hål. Finns ingen förälder hämtas den.
+  failed(d) {
+    d.tries++;
+    d.retryAt = performance.now() + Math.min(60000, 3000 * Math.pow(2, d.tries - 1));
+    if (d.synthetic) { d.state = 'ok'; return; }
+    d.state = 'err';
+    d.h = null; d.water = null;
+    for (let up = 1; up <= d.z - MIN_Z; up++) {
+      const pz = d.z - up, px = d.tx >> up, py = d.ty >> up;
+      const p = this.data.get(pz + '/' + px + '/' + py);
+      if (!p || p.state !== 'ok' || !p.h) {
+        if (up === 1 && !p) { const r = this.requestData(pz, px, py); r.prio = d.prio; r.keep = true; }
+        continue;
+      }
+      const N = this.gridOf(d.z), PG = p.G || G;
+      const f = 1 << up, h = new Float32Array(N * N), water = new Uint8Array(N * N);
+      let min = 1e9, max = -1e9;
+      for (let j = 0; j < N; j++) {
+        for (let i = 0; i < N; i++) {
+          const u = ((d.tx - (px << up)) + i / (N - 1)) / f, v = ((d.ty - (py << up)) + j / (N - 1)) / f;
+          const fx = u * (PG - 1), fy = v * (PG - 1);
+          const x0 = Math.min(PG - 2, Math.floor(fx)), y0 = Math.min(PG - 2, Math.floor(fy)), ax = fx - x0, ay = fy - y0;
+          const k0 = y0 * PG + x0;
+          const val = (p.h[k0] * (1 - ax) + p.h[k0 + 1] * ax) * (1 - ay) + (p.h[k0 + PG] * (1 - ax) + p.h[k0 + PG + 1] * ax) * ay;
+          h[j * N + i] = val;
+          water[j * N + i] = p.water[Math.round(fy) * PG + Math.round(fx)];
+          if (val < min) min = val;
+          if (val > max) max = val;
+        }
+      }
+      d.h = h; d.water = water; d.min = min; d.max = max; d.G = N;
+      d.state = 'ok'; d.synthetic = true; d.ver = (d.ver || 0) + 1;
+      this.stitch(d);
+      return;
+    }
+  }
+
+  // Terrarium: höjd = (R*256 + G + B/256) - 32768. 256 px (AWS) eller 512 px (Mapterhorn).
+  decode(d, img) {
+    const W = img.naturalWidth;
+    if ((W !== 256 && W !== 512) || img.naturalHeight !== W) throw new Error('fel storlek ' + W + '×' + img.naturalHeight);
+    const ctx = this.ctx;
+    if (this.canvas.width !== W) this.canvas.width = this.canvas.height = W;
+    ctx.clearRect(0, 0, W, W);
+    ctx.drawImage(img, 0, 0);
+    const N = this.gridOf(d.z);
+    const r = decodeTerrarium(ctx.getImageData(0, 0, W, W).data, W, d.z, geo.tileSize(d.z), N);
+    d.h = r.h; d.water = r.water; d.min = r.min; d.max = r.max; d.G = N;
+  }
+
+  // Gör kanterna mellan grannar exakt lika (medelvärde), så att fysik och grafik inte får glapp
+  stitch(d) {
+    const nb = (dx, dy) => {
+      const n = this.data.get(d.z + '/' + (d.tx + dx) + '/' + (d.ty + dy));
+      return n && n.state === 'ok' ? n : null;
+    };
+    const N = d.G, L = N - 1;
+    const pairs = [
+      [nb(1, 0), (k) => k * N + L, (k) => k * N],       // höger kant ↔ grannens vänstra
+      [nb(-1, 0), (k) => k * N, (k) => k * N + L],
+      [nb(0, 1), (k) => L * N + k, (k) => k],           // nedre kant ↔ grannens övre
+      [nb(0, -1), (k) => k, (k) => L * N + k],
+    ];
+    for (const [n, a, b] of pairs) {
+      if (!n || n.G !== N) continue;
+      for (let k = 0; k < N; k++) {
+        const v = (d.h[a(k)] + n.h[b(k)]) * 0.5;
+        d.h[a(k)] = v; n.h[b(k)] = v;
+      }
+      n.ver = (n.ver || 0) + 1;
+      const ch = this.chunks.get(n.key);
+      if (ch) ch.dirty = true;
+    }
+    // Hörn: delas av fyra rutor – alla får samma höjd (annars en liten kil i hörnet)
+    this.stitchCorners(d);
+  }
+
+  stitchCorners(d) {
+    const N = d.G, L = N - 1;
+    // Hörnpunkt (X, Y) i "tile-hörn"-koordinater: rutan (X-1+a, Y-1+b) har punkten i sitt hörn
+    for (const [X, Y] of [[d.tx, d.ty], [d.tx + 1, d.ty], [d.tx, d.ty + 1], [d.tx + 1, d.ty + 1]]) {
+      const items = [];
+      for (const [a, b] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+        const t = this.data.get(d.z + '/' + (X - 1 + a) + '/' + (Y - 1 + b));
+        if (!t || t.state !== 'ok' || !t.h || t.G !== N) continue;
+        items.push([t, (a ? 0 : L) + (b ? 0 : L) * N]);
+      }
+      if (items.length < 2) continue;
+      let sum = 0;
+      for (const [t, k] of items) sum += t.h[k];
+      const v = sum / items.length;
+      for (const [t, k] of items) {
+        if (t.h[k] === v) continue;
+        t.h[k] = v;
+        if (t !== d) { t.ver = (t.ver || 0) + 1; const ch = this.chunks.get(t.key); if (ch) ch.dirty = true; }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Höjd för fysiken – interpolerar på exakt samma trianglar som den synliga meshen
+  // ---------------------------------------------------------------------------
+  heightAt(x, z) {
+    const d = this.findData(x, z);
+    if (!d) return null;
+    return sampleTri(d.data, d.res, d.u, d.v);
+  }
+
+  isWaterAt(x, z) {
+    const d = this.findData(x, z);
+    if (!d) return false;
+    const N = d.data.G, i = Math.round(d.u * (N - 1)), j = Math.round(d.v * (N - 1));
+    return d.data.water[j * N + i] === 1;
+  }
+
+  // Höjddata under punkten: i första hand den chunk som syns (så att fysiken följer grafiken),
+  // annars finaste nivån som är laddad
+  findData(x, z) {
+    // Snabbväg: samma synliga z15-ruta som förra frågan (fysiken, träden och ljusen frågar oftast
+    // om punkter nära varandra). Bara finaste nivån – där kan ingen finare ruta ligga ovanpå.
+    const c = this.hcache;
+    if (c && this.data.get(c.key) === c.data && c.data.state === 'ok' && this.chunks.get(c.key) === c.ch && c.ch.mesh.visible) {
+      const t = geo.worldToTile(MAX_Z, x, z);
+      if (t.tx === c.tx && t.ty === c.ty) return { data: c.data, u: t.u, v: t.v, res: c.ch.res };
+    }
+    let best = null;
+    for (let zz = MAX_Z; zz >= MIN_Z; zz--) {
+      const t = geo.worldToTile(zz, x, z);
+      const key = zz + '/' + t.tx + '/' + t.ty;
+      const d = this.data.get(key);
+      if (!d || d.state !== 'ok') continue;
+      const ch = this.chunks.get(key);
+      if (ch && ch.mesh.visible) {
+        if (zz === MAX_Z) this.hcache = { key, data: d, ch, tx: t.tx, ty: t.ty };
+        return { data: d, u: t.u, v: t.v, res: ch.res };
+      }
+      if (!best) best = { data: d, u: t.u, v: t.v, res: d.G - 1 };
+    }
+    return best;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Bygga en chunk-mesh
+  // ---------------------------------------------------------------------------
+  buildChunk(d, res, wantLvl, conf) {
+    const key = d.key;
+    const old = this.chunks.get(key);
+    const size = geo.tileSize(d.z);
+    const DG = d.G, n = res + 1, step = (DG - 1) / res, cell = size / res;
+    const skirt = Math.max(3, size * 0.012);
+
+    // Flygbild (om vald och laddad), annars färger
+    let tex = null, texKey = null, wantKey = null, lowKey = null;
+    // 'hires' = flygbilder, 'street' = vanlig karta – samma uppbyggnad, olika bildtiles (prefix h/m)
+    const street = this.cfg.source === 'street';
+    const hires = this.cfg.source === 'hires' || street;
+    const P = street ? 'm' : 'h';
+    if (this.cfg.photo) {
+      if (hires) {
+        // Högupplöst: egen textur per chunk med 2^nivå × 2^nivå bildtiles. Nivån kommer från
+        // kvalitetsinställningen (Hög: 16×16 tiles = 4096 px under fordonet). Bilderna finns till z19.
+        let lvl = Math.max(0, Math.min(wantLvl, (street ? STREET_MAX_Z : HIRES_MAX_Z) - d.z));
+        while (lvl > 0 && 256 << lvl > this.cfg.maxTex) lvl--;     // texturen får inte bli större än grafikkortet klarar
+        wantKey = P + lvl + '/' + d.key;
+        const t = this.getTexture(wantKey);
+        if (t.state === 'ok') { tex = t; texKey = wantKey; }
+        else {
+          // Använd en annan nivå som redan finns medan den rätta laddas (skarpare först)
+          for (let l = 5; l >= 0 && !tex; l--) {
+            const k = P + l + '/' + d.key, lt = this.textures.get(k);
+            if (l !== lvl && lt && lt.state === 'ok') { tex = lt; texKey = k; }
+          }
+          // En skarpare bild finns redan (t.ex. när man stiger): behåll den i stället för att ladda en sämre
+          if (tex && +texKey.charAt(1) > lvl) wantKey = texKey;
+          // Ingen bild alls än: ladda först en lågupplöst utan vägar (en enda bildtile, ingen väntan på
+          // vägdata) som visas tills den rätta kommer
+          if (!tex && lvl > 0) {
+            lowKey = P + '0/' + d.key;
+            const lt = this.getTexture(lowKey);
+            if (lt.state === 'ok') { tex = lt; texKey = lowKey; }
+          }
+        }
+      } else {
+        wantKey = texKey = this.texKeyFor(d.z, d.tx, d.ty);
+        tex = this.getTexture(texKey);
+        if (tex.state !== 'ok') { tex = null; texKey = null; }
+      }
+    }
+    // Ingen egen bild än (t.ex. när en ruta just delats): låna en grövre bild från närmaste förälder
+    // som har en och visa rätt del av den, tills den rätta kommer. Egenritade färger bara om ingen finns.
+    if (this.cfg.photo && !tex) {
+      for (let az = d.z - 1, ax = d.tx >> 1, ay = d.ty >> 1; az >= MIN_Z && az >= d.z - 8 && !tex; az--, ax >>= 1, ay >>= 1) {
+        const ak = az + '/' + ax + '/' + ay, cands = [];
+        if (hires) for (let l = 5; l >= 0; l--) { cands.push(P + l + '/' + ak); if (P !== 'h') cands.push('h' + l + '/' + ak); }
+        else cands.push(this.texKeyFor(az, ax, ay));
+        for (const k of cands) { const lt = this.textures.get(k); if (lt && lt.state === 'ok') { tex = lt; texKey = k; break; } }
+      }
+    }
+    const photo = !!tex;
+
+    const vcount = n * n + 4 * n;
+    const pos = new Float32Array(vcount * 3);
+    const col = new Uint8Array(vcount * 3);
+    const uv = photo ? new Float32Array(vcount * 2) : null;
+
+    // Flygbildens del av texturen (en imagery-tile kan täcka flera chunks)
+    // (en imagery-tile eller en lånad förälderbild täcker flera chunks: använd rätt del)
+    let s = 1, ou = 0, ov = 0;
+    if (photo) {
+      const [tz, ttx, tty] = texTile(texKey), dz = d.z - tz;
+      s = 1 << dz;
+      ou = d.tx - (ttx << dz);
+      ov = d.ty - (tty << dz);
+    }
+    const nz = 1 << d.z;
+    const H = (i, j) => d.h[Math.min(DG - 1, Math.max(0, j)) * DG + Math.min(DG - 1, Math.max(0, i))];
+
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        const gi = i * step, gj = j * step;
+        const k = j * n + i;
+        const h = H(gi, gj);
+        pos[k * 3] = i * cell; pos[k * 3 + 1] = h; pos[k * 3 + 2] = j * cell;
+        // Normal från grannpunkter → bakad belysning
+        const hl = H(gi - step, gj), hr = H(gi + step, gj), hu = H(gi, gj - step), hd = H(gi, gj + step);
+        let nx = -(hr - hl) / (2 * cell), nzz = -(hd - hu) / (2 * cell), ny = 1;
+        const inv = 1 / Math.sqrt(nx * nx + ny * ny + nzz * nzz);
+        nx *= inv; ny *= inv; nzz *= inv;
+        const dot = Math.max(0, nx * SUN.x + ny * SUN.y + nzz * SUN.z);
+        let r, g, b;
+        if (photo) {
+          const sh = clamp(0.97 + (dot - SUN_FLAT) * 1.8, 0.4, 1);
+          r = g = b = sh;
+          uv[k * 2] = (ou + i / res) / s;
+          uv[k * 2 + 1] = 1 - (ov + j / res) / s;
+        } else {
+          // Globala koordinater i meter (oberoende av origo) för brus i färgerna
+          const gx = (d.tx + i / res) / nz * EARTH_C, gz = (d.ty + j / res) / nz * EARTH_C;
+          const wet = d.water[gj * DG + gi] === 1;
+          // Väntar på flyg-/kartbilden: enfärgat grönt (vatten blått) i stället för färgläget
+          const c = this.cfg.photo ? (wet ? WAIT_WATER : WAIT_GREEN) : landColor(h, 1 - ny, wet, gx, gz);
+          const sh = clamp(0.3 + 0.8 * dot, 0.3, 1.05);
+          r = c[0] * sh; g = c[1] * sh; b = c[2] * sh;
+        }
+        col[k * 3] = clamp(r, 0, 1) * 255; col[k * 3 + 1] = clamp(g, 0, 1) * 255; col[k * 3 + 2] = clamp(b, 0, 1) * 255;
+      }
+    }
+
+    // Kanter mot grövre grannar: följ grannens kant exakt (ingen trappa i skarven)
+    if (conf) {
+      const zf = 1 << d.z;
+      for (const c of conf.list) {
+        const f = (1 << c.nz) / zf;
+        for (let k = 0; k <= res; k++) {
+          const i = c.e === 0 ? res : c.e === 1 ? 0 : k, j = c.e === 2 ? res : c.e === 3 ? 0 : k;
+          const u = (d.tx + i / res) * f - c.ntx, v = (d.ty + j / res) * f - c.nty;
+          pos[(j * n + i) * 3 + 1] = sampleTri(c.nd, c.nres, clamp(u, 0, 1), clamp(v, 0, 1));
+        }
+      }
+    }
+
+    // Kjolar: en rad punkter under varje kant som döljer glipor mot grannar med annan LOD
+    const edges = [
+      (k) => k,                    // norra kanten
+      (k) => res * n + k,          // södra
+      (k) => k * n,                // västra
+      (k) => k * n + res,          // östra
+    ];
+    let base = n * n;
+    for (let e = 0; e < 4; e++) {
+      for (let k = 0; k < n; k++) {
+        const src = edges[e](k), dst = base + e * n + k;
+        pos[dst * 3] = pos[src * 3]; pos[dst * 3 + 1] = pos[src * 3 + 1] - skirt; pos[dst * 3 + 2] = pos[src * 3 + 2];
+        col[dst * 3] = col[src * 3] * 0.8; col[dst * 3 + 1] = col[src * 3 + 1] * 0.8; col[dst * 3 + 2] = col[src * 3 + 2] * 0.8;
+        if (uv) { uv[dst * 2] = uv[src * 2]; uv[dst * 2 + 1] = uv[src * 2 + 1]; }
+      }
+    }
+
+    // Index: två trianglar per ruta, diagonalen från NO till SV (måste matcha sampleTri)
+    const tris = 2 * res * res + 8 * res;
+    const idx = new Uint16Array(tris * 3);
+    let p = 0;
+    for (let j = 0; j < res; j++) {
+      for (let i = 0; i < res; i++) {
+        const a = j * n + i, b = a + 1, c = a + n, dd = c + 1;
+        idx[p++] = a; idx[p++] = c; idx[p++] = b;
+        idx[p++] = b; idx[p++] = c; idx[p++] = dd;
+      }
+    }
+    for (let e = 0; e < 4; e++) {
+      for (let k = 0; k < res; k++) {
+        const a = edges[e](k), b = edges[e](k + 1), sa = base + e * n + k, sb = sa + 1;
+        idx[p++] = a; idx[p++] = sa; idx[p++] = b;
+        idx[p++] = b; idx[p++] = sa; idx[p++] = sb;
+      }
+    }
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geom.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
+    if (uv) geom.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geom.setIndex(new THREE.BufferAttribute(idx, 1));
+    geom.computeBoundingSphere();
+
+    const mesh = new THREE.Mesh(geom, photo ? tex.mat : this.matColor);
+    const o = geo.tileOrigin(d.z, d.tx, d.ty);
+    mesh.position.set(o.x, 0, o.z);
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    const water = this.waterMesh(d, res, step, cell);
+    if (water) mesh.add(water);
+    this._deckCoarse = false; this._deckMiss = new Set();
+    const roadWait = this.addRoads(mesh, d, res, size, cell, photo ? { mat: tex.mat, s, ou, ov } : null);
+    // Brofästen byggda på grövre höjddata: bygg om om en stund (när finaste nivån laddats)
+    const deckTries = this._deckCoarse ? (old && old.deckTries || 0) + 1 : 0;
+    const deckWait = this._deckCoarse && deckTries <= 5 && this._deckMiss.size ? [...this._deckMiss] : null;
+    const deckRetry = deckWait ? performance.now() + 1000 : 0;
+
+    if (photo) tex.refs++;            // öka före borttagning av gamla chunken (kan dela textur)
+    // Ny bild på samma ruta: den gamla ligger kvar under medan den nya tonas in
+    let fadeIn = false;
+    if (old) {
+      if (old.mesh.visible && old.texKey !== (photo ? texKey : null)) {
+        this.chunks.delete(key);
+        this.ghost(old, performance.now() + this.fadeDur(old) + 200);
+        fadeIn = true;
+      } else this.disposeChunk(key);
+    }
+    // Om flygbilden inte är laddad än: bygg om när den kommer
+    const waitTex = this.cfg.photo && texKey !== wantKey ? wantKey : null;
+    this.chunks.set(key, { key, mesh, res, lvl: wantLvl, sig: conf ? conf.sig : '', z: d.z, tx: d.tx, ty: d.ty, tris, dirty: false, texKey: photo ? texKey : null, waitTex, waitLow: lowKey, fadeIn, roadWait, deckRetry, deckTries, deckWait });
+    mesh.visible = false;
+    this.visDirty = true;
+    this.group.add(mesh);
+  }
+
+  // Vattenytan för en chunk: en fyrkant per ruta där något hörn är vatten, på vattnets nivå
+  // (hav: 0 m). Ingen vattenyta = null. Barn till chunkens mesh: syns, flyttas och tas bort med den.
+  // Vägar (om valt) och broar som egna barn-meshar till chunken: de följer chunkens trianglar och byggs
+  // om med den. Returnerar de vägrutor som saknades (chunken byggs om när de kommit) eller null.
+  addRoads(mesh, d, res, size, cell, ph) {
+    if (d.z < BRIDGE_Z) return null;
+    const roads = !!this.cfg.roads && d.z >= ROAD_Z && this.cfg.source !== 'street';   // kartläget har redan vägar
+    // Utan väglagret: vägar genom eller längs skog ritas ändå (i flygbilden döljs de av trädkronorna)
+    const forest = !roads && d.z >= ROAD_Z && this.cfg.source !== 'street' && this.forestSrc ? this.forestSrc : null;
+    let forestLines = 0;
+    const RZ = 14, keys = [], lines = [], wait = [];
+    if (d.z >= RZ) keys.push([d.tx >> (d.z - RZ), d.ty >> (d.z - RZ)]);
+    else { const f = 1 << (RZ - d.z); for (let j = 0; j < f; j++) for (let i = 0; i < f; i++) keys.push([d.tx * f + i, d.ty * f + j]); }
+    const O = geo.tileOrigin(d.z, d.tx, d.ty), sc = geo.tileSize(RZ) / 4096;
+    this._deckCoarse = false;
+    this._deckMiss = new Set();          // det som saknades (finaste höjddatan, vägrutor) – chunken byggs om när det kommer
+    for (const [rx, ry] of keys) {
+      const k = rx + '/' + ry, r = this.roadData.get(k);
+      if (r) { this.roadData.delete(k); this.roadData.set(k, r); }   // LRU: används nu
+      if (!r) { wait.push(k); this.roadTile(rx, ry); continue; }
+      const o = geo.tileOrigin(RZ, rx, ry);
+      // Broar: förlängda till svackans kanter, med däckets höjd vid ändarna och lyft där de korsar
+      // varandra (samma som fysiken)
+      // Broarnas höjder beror på grannrutornas broar: saknas någon grannruta som hämtas ritas broarna
+      // först när den kommit (annars räknas alla broar i 3 × 3 rutor om för varje ny grannruta – i en
+      // stad med hundratals broar 100–700 ms varje gång)
+      let nbWait = false;
+      if (r.some((l) => l[0] & 0x200)) {
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const nk = (rx + dx) + '/' + (ry + dy);
+          if ((dx || dy) && !this.roadData.has(nk)) {
+            wait.push(nk); this.roadTile(rx + dx, ry + dy);
+            const p = this.roadCache && this.roadCache.get(nk);
+            if (p && !p.done) nbWait = true;
+          }
+        }
+      }
+      const bl = nbWait ? [] : this.bridgeList(rx, ry);
+      const groups = new Set();
+      for (const b of bl) {
+        const ends = [b.hA, b.hB];
+        ends.bumps = b.bumps; ends.cut = b.cut; ends.grouped = !!b.group;
+        if (b.group) groups.add(b.group);
+        lines.push({ l: b.l, ox: o.x - O.x, oz: o.z - O.z, sc, ends });
+      }
+      // Broar som hänger ihop: ett gemensamt däck med räcken längs ytterkanten (bara den här rutans del)
+      for (const G of groups) lines.push({ group: G, ox: o.x - O.x, oz: o.z - O.z, ts: geo.tileSize(RZ) });
+      if (roads) for (const l of r) if (!(l[0] & 0x200) || this.flatBridge(l)) lines.push({ l, ox: o.x - O.x, oz: o.z - O.z, sc });
+      if (forest) {
+        const rings = forest(rx, ry);
+        if (rings === undefined) wait.push('w' + k);          // skogen har inte kommit: bygg om sedan
+        else if (rings.length) {
+          for (const l of r) {
+            if ((l[0] & 0x200 && !this.flatBridge(l)) || !drawsRoad(l[0] & 15)) continue;
+            for (const part of forestRuns(l, rings, sc)) { lines.push({ l: part, ox: o.x - O.x, oz: o.z - O.z, sc }); forestLines++; }
+          }
+        }
+      }
+    }
+    if (lines.length) {
+      const hAt = (x, z) => sampleTri(d, res, x / size, z / size);
+      const deck = (line) => line.ends || null;
+      const onRoad = (x, z, r) => this.roadNear(O.x + x, O.z + z, r);
+      const isWater = (x, z) => this.inWaterPoly(O.x + x, O.z + z);
+      const groundAt = (x, z) => this.heightAt(O.x + x, O.z + z);
+      const deckBelow = (x, z, h) => this.deckBelow(O.x + x, O.z + z, h);
+      // Brodäckens ovansida får chunkens flygbild (samma koordinater som marken)
+      const uv = ph ? (x, z) => [(ph.ou + x / size) / ph.s, 1 - (ph.ov + z / size) / ph.s] : null;
+      const g = buildRoadGeometry(lines, size, hAt, deck, { roads: roads || forestLines > 0, marks: (roads || forestLines > 0) && d.z >= MARK_Z, bridges: true, step: Math.min(cell, d.z >= MAX_Z ? 6 : 15), onRoad, isWater, groundAt, deckBelow, uv });
+      if (g.road) { const m = new THREE.Mesh(g.road, this.matRoad); m.renderOrder = 1; mesh.add(m); }
+      if (g.mark) { const m = new THREE.Mesh(g.mark, this.matMark); m.renderOrder = 2; mesh.add(m); }
+      if (g.bridge) mesh.add(new THREE.Mesh(g.bridge, this.matBridge));
+      if (g.deck) mesh.add(new THREE.Mesh(g.deck, ph.mat));
+    }
+    return wait.length ? wait : null;
+  }
+
+  // Brodäck under punkten för fysiken: högsta däck som fordonet (på höjden y) är på eller över,
+  // annars null (då gäller marken – man kan köra under bron).
+  bridgeAt(x, z, y) {
+    const t = geo.worldToTile(14, x, z), k = t.tx + '/' + t.ty;
+    let c = this.bridgeCache.get(k);
+    const now = performance.now();
+    if (!c || now - c.t > 2000) {
+      const r = this.roadData.get(k);
+      if (!r) return null;
+      const o = geo.tileOrigin(14, t.tx, t.ty), sc = geo.tileSize(14) / 4096, list = [];
+      for (const br of this.bridgeList(t.tx, t.ty)) {
+        const l = br.l, hA = br.hA, hB = br.hB, n = br.x.length, bs = br.s, len = br.len;
+        const bx = new Float32Array(n), bz = new Float32Array(n);
+        let minx = 1e9, maxx = -1e9, minz = 1e9, maxz = -1e9;
+        for (let i = 0; i < n; i++) {
+          bx[i] = o.x + br.x[i]; bz[i] = o.z + br.z[i];
+          minx = Math.min(minx, bx[i]); maxx = Math.max(maxx, bx[i]); minz = Math.min(minz, bz[i]); maxz = Math.max(maxz, bz[i]);
+        }
+        const hw = bridgeHalfWidth(l[0]);
+        // Övergången vid ändarna: markens höjd och lutning precis utanför landfästet (samma mark som
+        // bilen kör på fram till bron). Däcket startar där och glider över till sin raka linje.
+        const ramp = Math.min(18, len * 0.3);
+        const endInfo = (i, j) => {
+          const L = Math.hypot(bx[j] - bx[i], bz[j] - bz[i]) || 1, ux = (bx[j] - bx[i]) / L, uz = (bz[j] - bz[i]) / L;
+          const g = this.heightAt(bx[i], bz[i]), g2 = this.heightAt(bx[i] - ux * 5, bz[i] - uz * 5);
+          if (g == null || g2 == null) return null;
+          return { g, k: Math.max(-0.12, Math.min(0.12, (g - g2) / 5)) };
+        };
+        // En ände som sitter på en annan bro (crossBridges) har ingen övergång från marken
+        const A = br.attA ? null : endInfo(0, 1), B = br.attB ? null : endInfo(n - 1, n - 2);
+        list.push({ x: bx, z: bz, s: bs, len, hA, hB, hw, minx: minx - hw, maxx: maxx + hw, minz: minz - hw, maxz: maxz + hw,
+          gA: A ? A.g : null, kA: A ? A.k : 0, rA: ramp, gB: B ? B.g : null, kB: B ? B.k : 0, rB: ramp, bumps: br.bumps });
+      }
+      const groups = new Set();
+      for (const br of this.bridgeList(t.tx, t.ty)) if (br.group) groups.add(br.group);
+      c = { t: now, list, groups: [...groups], ox: o.x, oz: o.z };
+      this.bridgeCache.set(k, c);
+      if (this.bridgeCache.size > 64) this.bridgeCache.delete(this.bridgeCache.keys().next().value);
+    }
+    // Flera däck under punkten (broar som går ihop, delar sig eller ligger tätt): det högsta som fordonet
+    // når utan att kliva upp (högst 0,5 m över det), annars det lägsta av de högre – så att fordonet inte
+    // hoppar upp på ett däck som ligger en bit över det där däcken överlappar
+    // Däck som nästan ligger i samma höjd där de överlappar (en ramp som går ihop med en viadukt i en
+    // annan lutning) vägs ihop efter hur långt in på varje däck punkten ligger: inget trappsteg mellan dem.
+    let best = null, above = null, n = 0;
+    const hs = this._deckH || (this._deckH = new Float64Array(16)), es = this._deckE || (this._deckE = new Float64Array(16));
+    for (const b of c.list) {
+      const h = bridgeDeckAt(b, x, z);
+      if (h == null || (y != null && y <= h - 2.5)) continue;
+      if (n < 16) { hs[n] = h; es[n++] = deckEdge; }
+      if (y == null || h <= y + 0.5) { if (best == null || h > best) best = h; }
+      else if (above == null || h < above) above = h;
+    }
+    // Där däcken i en grupp fogats ihop (mellan dem) finns bara gruppens däck
+    if (!n && c.groups.length) {
+      for (const G of c.groups) {
+        const h = groupDeckAt(G, x - c.ox, z - c.oz);
+        if (h == null || (y != null && y <= h - 2.5)) continue;
+        if (y == null || h <= y + 0.5) { if (best == null || h > best) best = h; }
+        else if (above == null || h < above) above = h;
+      }
+    }
+    const ref = best != null ? best : above;
+    if (n < 2) return ref;
+    let sw = 0, sh = 0;
+    for (let i = 0; i < n; i++) {
+      const dh = Math.abs(hs[i] - ref);
+      if (dh >= 1.2) continue;
+      const wd = dh <= 0.6 ? 1 : 1 - smooth01((dh - 0.6) / 0.6);
+      const w = Math.max(0.02, Math.min(1, es[i] / 2.5)) * wd;
+      sw += w; sh += w * hs[i];
+    }
+    return sw > 0 ? sh / sw : ref;
+  }
+
+  // Broarna i z14-vägrutan (rx, ry), förlängda (bridgeExt), med ändar som sitter på andra broar,
+  // lyft där de korsar varandra (crossBridges) och räcken borttagna där broar möts (railCuts):
+  // [{ l, hA, hB, x, z, s (m från rutans hörn, båglängd), len, code, bumps, cut }].
+  // Samma lista för ritningen och fysiken. Broarna i grannrutorna (3 × 3) räknas med, så att en bro som
+  // når in i flera rutor får samma höjder i alla. Sparas tills någon av rutorna byts (inte om
+  // höjddatan var grov).
+  bridgeRaw(rx, ry) {
+    const r = this.roadData.get(rx + '/' + ry);
+    if (!r) return [];
+    if (!this.bridgeRawCache) this.bridgeRawCache = new WeakMap();
+    const NB = [[0, 0], [-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]];
+    const hit = this.bridgeRawCache.get(r);
+    if (hit && (!hit.coarse || this.stillCoarse(hit)) && NB.every(([dx, dy], i) => this.roadData.get((rx + dx) + '/' + (ry + dy)) === hit.deps[i])) {
+      if (hit.coarse) this.markCoarse(hit.miss);
+      return hit.list;
+    }
+    const pm = this._deckMiss;
+    this._deckMiss = new Set();
+    const o = geo.tileOrigin(14, rx, ry), sc = geo.tileSize(14) / 4096, all = [], deps = [];
+    const prev = this._deckCoarse;
+    this._deckCoarse = false;
+    for (const [dx, dy] of NB) {
+      const rr = this.roadData.get((rx + dx) + '/' + (ry + dy));
+      deps.push(rr);
+      if (!rr) continue;
+      const on = geo.tileOrigin(14, rx + dx, ry + dy), offx = on.x - o.x, offz = on.z - o.z, home = !dx && !dy, ts = geo.tileSize(14);
+      for (const l0 of rr) {
+        if (!(l0[0] & 0x200)) continue;
+        const e = this.bridgeExt(l0, on.x, on.z, sc);
+        if (!e || e.flat) continue;
+        const l = e.l, n = (l.length - 1) / 2, x = new Float64Array(n), z = new Float64Array(n), s = new Float64Array(n);
+        let len = 0;
+        for (let i = 0; i < n; i++) {
+          x[i] = offx + l[1 + i * 2] * sc; z[i] = offz + l[2 + i * 2] * sc;
+          if (i) len += Math.hypot(x[i] - x[i - 1], z[i] - z[i - 1]);
+          s[i] = len;
+        }
+        // En grannrutas bro som (förlängd, bridgeExt) når in i vår ruta räknas också som vår
+        let own = home;
+        for (let i = 0; !own && i + 1 < n; i++) {
+          if (Math.max(x[i], x[i + 1]) > -5 && Math.min(x[i], x[i + 1]) < ts + 5 && Math.max(z[i], z[i + 1]) > -5 && Math.min(z[i], z[i + 1]) < ts + 5) own = true;
+        }
+        // Samma bro finns ofta i flera rutor (hopfogad över rutkanten): bara en gång
+        if (!home && all.some((b) => b.code === l[0] && Math.abs(b.len - len) < 4 &&
+          ((Math.hypot(b.x[0] - x[0], b.z[0] - z[0]) < 3 && Math.hypot(b.x[b.x.length - 1] - x[n - 1], b.z[b.z.length - 1] - z[n - 1]) < 3) ||
+           (Math.hypot(b.x[0] - x[n - 1], b.z[0] - z[n - 1]) < 3 && Math.hypot(b.x[b.x.length - 1] - x[0], b.z[b.z.length - 1] - z[0]) < 3)))) continue;
+        all.push({ l, hA: e.hA, hB: e.hB, x, z, s, len, code: l[0], bumps: null, cut: null, own, under: e.under });
+      }
+    }
+    const coarse = this._deckCoarse;
+    this._deckCoarse = prev || coarse;
+    crossBridges(all, (x, z) => this.heightAt(o.x + x, o.z + z));
+    const list = all.filter((b) => b.own);
+    railCuts(list, all);
+    const miss = [...this._deckMiss];
+    this._deckMiss = pm;
+    if (pm) for (const k of miss) pm.add(k);
+    this.bridgeRawCache.set(r, coarse ? { list, deps, coarse: true, gen: this.fineGen || 0, miss } : { list, deps });
+    return list;
+  }
+
+  // Broarna i rutan som de ska användas: varje bro räknas i sin "ägarruta" (där brons mitt ligger, med
+  // den rutans grannar) och kopieras därifrån, så att den har samma höjder i alla rutor den når in i
+  // (fysiken frågar rutan under bilen, ritningen rutan under chunken).
+  bridgeList(rx, ry) {
+    const raw = this.bridgeRaw(rx, ry);
+    if (!raw.length) return raw;
+    const k = rx + '/' + ry;
+    if (!this.bridgeListCache) this.bridgeListCache = new Map();
+    const hit = this.bridgeListCache.get(k);
+    if (hit && hit.raw === raw && hit.owners.every(([x, y, ref]) => this.bridgeRaw(x, y) === ref)) return hit.list;
+    const o = geo.tileOrigin(14, rx, ry), owners = [], list = [];
+    for (const b0 of raw) {
+      const b = Object.assign({}, b0);
+      list.push(b);
+      let i = 0;
+      const m = b.len / 2;
+      while (i < b.x.length - 2 && b.s[i + 1] < m) i++;
+      const tw = geo.worldToTile(14, o.x + (b.x[i] + b.x[i + 1]) / 2, o.z + (b.z[i] + b.z[i + 1]) / 2);
+      if (tw.tx === rx && tw.ty === ry) continue;
+      const ol = this.bridgeRaw(tw.tx, tw.ty);
+      owners.push([tw.tx, tw.ty, ol]);
+      const oo = geo.tileOrigin(14, tw.tx, tw.ty), offx = oo.x - o.x, offz = oo.z - o.z, n = b.x.length;
+      const src = ol.find((c) => c.code === b.code && Math.abs(c.len - b.len) < 4 &&
+        Math.hypot(c.x[0] + offx - b.x[0], c.z[0] + offz - b.z[0]) < 3 &&
+        Math.hypot(c.x[c.x.length - 1] + offx - b.x[n - 1], c.z[c.z.length - 1] + offz - b.z[n - 1]) < 3);
+      if (!src) continue;
+      b.hA = src.hA; b.hB = src.hB; b.bumps = src.bumps; b.cut = src.cut; b.attA = src.attA; b.attB = src.attB;
+    }
+    bridgeGroups(list);
+    this.bridgeListCache.set(k, { raw, owners, list });
+    if (this.bridgeListCache.size > 200) this.bridgeListCache.delete(this.bridgeListCache.keys().next().value);
+    return list;
+  }
+
+  // Bro l (kod, x0, y0, … i z14-rutans enheter; rutans origo ox/oz i världen, sc m per enhet), förlängd
+  // till svackans kanter: { l, hA, hB } med däckets höjd vid de nya ändarna, eller null.
+  // Höjddatan saknar broar och svackan under är ofta bredare än OSM:s bro – annars slutar däcket nere i
+  // sluttningen. Från varje ände går vi utåt (rakt fram) så länge marken stiger brantare än 5 % (en
+  // slänt; vägar lutar mindre), högst 25 m. Finaste höjddatan används (inte den nivå som råkar synas);
+  // saknas den sätts this._deckCoarse (chunken byggs då om) och resultatet sparas inte.
+  // Även grovt uträknade broar sparas (annars räknas alla broar i 3 × 3 vägrutor om vid varje ombyggnad –
+  // 100–400 ms i en stad med många broar). De gäller tills ny finare höjddata eller nya vägar kommit (fineGen).
+  bridgeExt(l, ox, oz, sc) {
+    if (!this.bridgeExtCache) this.bridgeExtCache = new WeakMap();
+    const hit = this.bridgeExtCache.get(l);
+    if (hit && !hit.coarseOf) return hit;
+    if (hit && this.stillCoarse(hit)) { this.markCoarse(hit.miss); return hit.coarseOf.v; }
+    const pm = this._deckMiss, pc = this._deckCoarse;
+    this._deckMiss = new Set(); this._deckCoarse = false;
+    const v = this.bridgeExtCalc(l, ox, oz, sc);
+    const coarse = this._deckCoarse, miss = [...this._deckMiss];
+    this._deckMiss = pm; this._deckCoarse = pc;
+    if (coarse) {
+      this.bridgeExtCache.set(l, { coarseOf: { v }, gen: this.fineGen || 0, miss });
+      this.markCoarse(miss);
+    }
+    return v;
+  }
+
+  // Gäller ett grovt uträknat resultat fortfarande? Ja tills något av det som saknades (finaste höjdrutan,
+  // vägrutan) har kommit. Rutor utanför området där finaste nivån laddas kommer aldrig – förr räknades
+  // allt grovt om så fort någon ruta alls kom (fineGen), i en stad med många broar nästan hela tiden.
+  // Kollas bara en gång per fineGen.
+  stillCoarse(hit) {
+    const g = this.fineGen || 0;
+    if (hit.gen === g || hit.chk === g) return true;
+    if (!hit.miss || !hit.miss.length) return false;
+    if (!this.missArrived(hit.miss)) { hit.chk = g; return true; }
+    return false;
+  }
+
+  // Har något av det som saknades (miss: 'h'+höjdruta, 'r'+vägruta) kommit, och laddas inget av resten
+  // längre? Annars räknas broarna om en gång för varje ny höjdruta (upp till ~20 gånger per vägruta
+  // medan en stad laddas, 50–300 ms varje gång).
+  missArrived(miss) {
+    let got = false;
+    for (const k of miss) {
+      if (k[0] === 'r') {
+        const rk = k.slice(1);
+        if (this.roadData.has(rk)) got = true;
+        else if (this.roadCache && this.roadCache.has(rk) && !this.roadCache.get(rk).done) return false;   // hämtas
+        continue;
+      }
+      const t = this.data.get(k.slice(1));
+      if (!t) continue;
+      if (t.state === 'ok' && !t.synthetic) got = true;
+      else if (t.state === 'queued' || t.state === 'loading') return false;
+    }
+    return got;
+  }
+
+  // Resultatet bygger på grövre data: chunken byggs om när det som saknades kommit
+  markCoarse(miss) {
+    this._deckCoarse = true;
+    if (this._deckMiss) for (const k of miss) this._deckMiss.add(k);
+  }
+
+  bridgeExtCalc(l, ox, oz, sc) {
+    const n = (l.length - 1) / 2;
+    if (n < 2) return null;
+    const prev = this._deckCoarse;
+    this._deckCoarse = false;
+    const X = (i) => ox + l[1 + i * 2] * sc, Z = (i) => oz + l[2 + i * 2] * sc;
+    const foot = (l[0] & 15) === 7, slope = underSlope(l[0]);
+    const end = (i, j) => {
+      const dx = X(i) - X(j), dz = Z(i) - Z(j), L = Math.hypot(dx, dz) || 1, ux = dx / L, uz = dz / L;
+      let s = 0, h = this.fineHeight(X(i), Z(i));
+      if (h == null) return null;
+      while (s < BRIDGE_CLIMB) {
+        // Lutningen över 4 m (mindre brus än 2 m)
+        const h4 = this.fineHeight(X(i) + ux * (s + 4), Z(i) + uz * (s + 4));
+        if (h4 == null || h4 - h < 4 * BRIDGE_DIP) break;
+        const h2 = this.fineHeight(X(i) + ux * (s + 2), Z(i) + uz * (s + 2));
+        s += 2; h = Math.max(h, h2 == null ? h : h2);
+      }
+      return { e: s / sc, ux, uz, h };
+    };
+    const A = end(0, 1), B = end(n - 1, n - 2);
+    if (!A || !B) { this._deckCoarse = prev || this._deckCoarse; return null; }
+    // Ingen svacka under bron och bara gång-/cykelvägar under: vägen går i markhöjd
+    // över en tunnel (en cykeltunnel under en rondell) – ingen bro, vägen ritas som vanligt
+    const flat = this.bridgeIsFlat(l, ox, oz, sc);
+    if (flat !== false) {
+      const coarse = this._deckCoarse || flat == null;
+      this._deckCoarse = prev || coarse;
+      if (flat == null) return null;
+      const res = { flat: true };
+      if (!coarse) this.bridgeExtCache.set(l, res);
+      return res;
+    }
+    let l2 = l.slice();
+    l2[1] = Math.round(l[1] + A.ux * A.e); l2[2] = Math.round(l[2] + A.uz * A.e);
+    const m = l.length;
+    l2[m - 2] = Math.round(l[m - 2] + B.ux * B.e); l2[m - 1] = Math.round(l[m - 1] + B.uz * B.e);
+    let hA = A.h, hB = B.h;
+    // Vägar, järnvägar och gångvägar under bron: däcket måste gå så högt att man kan köra under.
+    // Höjddatan är ofta för grov för bankarna upp mot bron, så landfästena hamnar i markhöjd. Räcker
+    // inte bron till för en ramp upp till den höjden förlängs den längs vägen (som en bank), högst 90 m
+    // åt varje håll. Själva lyftet görs i crossBridges (under).
+    // Den ursprungliga brons del av linjen (vägar som korsar utanför den ligger i markhöjd: en korsning
+    // vid landfästet, inte under bron)
+    const X0 = ox + l[1] * sc, Z0 = oz + l[2] * sc, X1 = ox + l[m - 2] * sc, Z1 = oz + l[m - 1] * sc;
+    let U = this.underRoads(l2, ox, oz, sc, X0, Z0, X1, Z1);
+    for (let round = 0; round < 2 && U.list.length; round++) {
+      let needA = 0, needB = 0;
+      for (const u of U.list) {
+        const a = u.h - (hA + (hB - hA) * u.s / (U.len || 1));
+        if (a <= 0) continue;
+        const W = Math.PI * a / (2 * slope);
+        needA = Math.max(needA, W - (u.s - u.plat - 3));
+        needB = Math.max(needB, W - (U.len - u.s - u.plat - 3));
+      }
+      if (foot || (needA < 2 && needB < 2)) break;
+      // Banken går ut tills rampen (med genomsnittlig lutning slope · 2/π) möter marken
+      const avg = slope * 2 / Math.PI, list = U.list, L0 = U.len;
+      const meets = (fromA) => (x, z, d) => {
+        const g = this.fineHeight(x, z);
+        if (g == null) return true;
+        let req = -Infinity;
+        for (const u of list) req = Math.max(req, u.h - avg * ((fromA ? u.s : L0 - u.s) - u.plat - 3 + d));
+        return g + 0.3 >= req;
+      };
+      // Högst BRIDGE_EXT utöver sluttningen ovan; räcker det inte blir rampen på bron brantare
+      const lenA = Math.hypot(l2[1] - l[1], l2[2] - l[2]) * sc - A.e * sc, lenB = Math.hypot(l2[l2.length - 2] - l[m - 2], l2[l2.length - 1] - l[m - 1]) * sc - B.e * sc;
+      if (needA >= 2 && lenA < BRIDGE_EXT - 2) l2 = this.extendLine(l2, 0, BRIDGE_EXT - lenA, ox, oz, sc, meets(true));
+      if (needB >= 2 && lenB < BRIDGE_EXT - 2) l2 = this.extendLine(l2, 1, BRIDGE_EXT - lenB, ox, oz, sc, meets(false));
+      const ga = this.fineHeight(ox + l2[1] * sc, oz + l2[2] * sc), gb = this.fineHeight(ox + l2[l2.length - 2] * sc, oz + l2[l2.length - 1] * sc);
+      if (ga != null) hA = ga;
+      if (gb != null) hB = gb;
+      U = this.underRoads(l2, ox, oz, sc, X0, Z0, X1, Z1);
+    }
+    const coarse = this._deckCoarse;
+    this._deckCoarse = prev || coarse;
+    const res = { l: l2, hA, hB, under: U.list.length ? U.list : null };
+    if (!coarse) this.bridgeExtCache.set(l, res);
+    return res;
+  }
+
+  // Ritas bron l (i z14-rutan med origo o) som vanlig väg? (bridgeExt: ingen svacka och inget som kräver bro under)
+  // Bara det som redan är uträknat (bridgeRaw räknar ut alla broar i rutan innan vägarna ritas) – den här
+  // anropas för varje gatlykta, skylt och pelare och får inte räkna om något.
+  flatBridge(l) {
+    let e = this.bridgeExtCache && this.bridgeExtCache.get(l);
+    if (e && e.coarseOf) e = e.coarseOf.v;
+    return !!(e && e.flat);
+  }
+
+  // Ligger världspunkten i en vattenyta från OSM (hav, sjö, å, kanal)? Saknas ytorna: false.
+  inWaterPoly(x, z) {
+    const t = geo.worldToTile(14, x, z), ws = this.waterData.get(t.tx + '/' + t.ty);
+    if (!ws || !ws.length) return false;
+    const px = t.u * 4096, py = t.v * 4096;
+    for (const rings of ws) {
+      let inside = false;
+      for (const r of rings) {
+        for (let i = 0, j = r.length - 2; i < r.length; j = i, i += 2) {
+          const yi = r[i + 1], yj = r[j + 1];
+          if ((yi > py) !== (yj > py) && px < (r[j] - r[i]) * (py - yi) / (yj - yi) + r[i]) inside = !inside;
+        }
+      }
+      if (inside) return true;
+    }
+    return false;
+  }
+
+  // Ligger marken under bron l i nivå med landfästena (ingen svacka på FLAT_DIP m eller mer, inget vatten)
+  // och korsar bara gång-/cykelvägar under den (minst en)? true/false, null om höjddatan eller grannrutorna saknas.
+  bridgeIsFlat(l, ox, oz, sc) {
+    const n = (l.length - 1) / 2, X = (i) => ox + l[1 + i * 2] * sc, Z = (i) => oz + l[2 + i * 2] * sc;
+    let len = 0;
+    for (let i = 0; i + 1 < n; i++) len += Math.hypot(X(i + 1) - X(i), Z(i + 1) - Z(i));
+    const gA = this.fineHeight(X(0), Z(0)), gB = this.fineHeight(X(n - 1), Z(n - 1));
+    if (gA == null || gB == null) return null;
+    let s0 = 0;
+    for (let i = 0; i + 1 < n; i++) {
+      const L = Math.hypot(X(i + 1) - X(i), Z(i + 1) - Z(i));
+      for (let d = 0; d < L; d += 2) {
+        const f = d / L, g = this.fineHeight(X(i) + (X(i + 1) - X(i)) * f, Z(i) + (Z(i + 1) - Z(i)) * f);
+        if (g == null) return null;
+        if (gA + (gB - gA) * (s0 + d) / (len || 1) - g >= FLAT_DIP) return false;
+        if (this.inWaterPoly(X(i) + (X(i + 1) - X(i)) * f, Z(i) + (Z(i + 1) - Z(i)) * f)) return false;
+      }
+      s0 += L;
+    }
+    const prev = this._deckCoarse;
+    this._deckCoarse = false;
+    const U = this.underRoads(l, ox, oz, sc, X(0), Z(0), X(n - 1), Z(n - 1));
+    const coarse = this._deckCoarse;
+    this._deckCoarse = prev || coarse;
+    // Inget alls under (en bro över vatten som höjddatan har jämnat ut, en å utan vattenyta): bro
+    if (!U.list.length || U.list.some((u) => u.road)) return false;
+    return coarse ? null : true;
+  }
+
+  // Finns ett brodäck under höjden h (m) i världspunkten? (pelare ska inte stå på en lägre bro)
+  deckBelow(x, z, h) {
+    const t = geo.worldToTile(14, x, z), k = t.tx + '/' + t.ty;
+    if (!this.roadData.has(k)) return true;                            // vet inte: hellre ingen pelare
+    // Bara redan uträknade broar (anropas per pelare – får inte räkna om rutans broar)
+    const hit = this.bridgeListCache && this.bridgeListCache.get(k), bl = hit ? hit.list : null;
+    if (!bl || !bl.length) return false;
+    const o = geo.tileOrigin(14, t.tx, t.ty), lx = x - o.x, lz = z - o.z;
+    for (const b of bl) {
+      let bb = b._bb;
+      if (!bb) {
+        const m = bridgeHalfWidth(b.code) + 2;
+        bb = b._bb = [Infinity, -Infinity, Infinity, -Infinity];
+        for (let i = 0; i < b.x.length; i++) { bb[0] = Math.min(bb[0], b.x[i] - m); bb[1] = Math.max(bb[1], b.x[i] + m); bb[2] = Math.min(bb[2], b.z[i] - m); bb[3] = Math.max(bb[3], b.z[i] + m); }
+      }
+      if (lx < bb[0] || lx > bb[1] || lz < bb[2] || lz > bb[3]) continue;
+      const d = deckHeightAt(b, lx, lz);
+      if (d != null && d < h - 1.5) return true;
+    }
+    return false;
+  }
+
+  // Ligger någon väg (inte bro) inom r m från vägkanten vid världspunkten x, z? (pelare under broar)
+  roadNear(x, z, r) {
+    const t = geo.worldToTile(14, x, z), rd = this.roadData.get(t.tx + '/' + t.ty);
+    if (!rd) { this.roadTile(t.tx, t.ty); return true; }              // vägarna har inte kommit: räkna med väg
+    const o = geo.tileOrigin(14, t.tx, t.ty), sc = geo.tileSize(14) / 4096;
+    const px = (x - o.x) / sc, pz = (z - o.z) / sc;
+    if (!this.roadBox) this.roadBox = new WeakMap();
+    // Rutnät över vägrutan (128 × 128 celler à 32 enheter, ~20 m) med varje vägsegment i de celler det
+    // når (halva vägbredden + RN m): bara segmenten nära punkten prövas. En stadsruta har tusentals
+    // vägar och frågan ställs tusentals gånger per chunk (pelare, räcken, skyltar).
+    const RN = 2;
+    if (r <= RN && px >= 0 && px < 4096 && pz >= 0 && pz < 4096) {
+      if (!this.roadGrid) this.roadGrid = new WeakMap();
+      let G = this.roadGrid.get(rd);
+      if (!G) {
+        G = Array.from({ length: 128 * 128 }, () => null);
+        const c = (v) => Math.max(0, Math.min(127, Math.floor(v / 32)));
+        for (const l of rd) {
+          const m = (roadWidth(l[0]) / 2 + RN) / sc;
+          for (let i = 1; i + 3 < l.length; i += 2) {
+            const i0 = c(Math.min(l[i], l[i + 2]) - m), i1 = c(Math.max(l[i], l[i + 2]) + m);
+            const j0 = c(Math.min(l[i + 1], l[i + 3]) - m), j1 = c(Math.max(l[i + 1], l[i + 3]) + m);
+            for (let j = j0; j <= j1; j++) for (let k = i0; k <= i1; k++) (G[j * 128 + k] || (G[j * 128 + k] = [])).push(l, i);
+          }
+        }
+        this.roadGrid.set(rd, G);
+      }
+      const cell = G[Math.floor(pz / 32) * 128 + Math.floor(px / 32)];
+      if (!cell) return false;
+      for (let q = 0; q < cell.length; q += 2) {
+        const l = cell[q], i = cell[q + 1];
+        if (l[0] & 0x200 && !this.flatBridge(l)) continue;   // broar räknas inte (platta broar är vägar)
+        const lim = (roadWidth(l[0]) / 2 + r) / sc;
+        const ax = l[i], az = l[i + 1], ex = l[i + 2] - ax, ez = l[i + 3] - az, el = ex * ex + ez * ez || 1;
+        const tt = Math.max(0, Math.min(1, ((px - ax) * ex + (pz - az) * ez) / el));
+        const dx = ax + ex * tt - px, dz = az + ez * tt - pz;
+        if (dx * dx + dz * dz < lim * lim) return true;
+      }
+      return false;
+    }
+    const cand = rd;
+    for (const l of cand) {
+      if (l[0] & 0x200 && !this.flatBridge(l)) continue;     // broar räknas inte (platta broar är vägar)
+      let bx = this.roadBox.get(l);
+      if (!bx) {
+        bx = [Infinity, -Infinity, Infinity, -Infinity];
+        for (let i = 1; i < l.length; i += 2) { bx[0] = Math.min(bx[0], l[i]); bx[1] = Math.max(bx[1], l[i]); bx[2] = Math.min(bx[2], l[i + 1]); bx[3] = Math.max(bx[3], l[i + 1]); }
+        this.roadBox.set(l, bx);
+      }
+      const lim = (roadWidth(l[0]) / 2 + r) / sc;
+      if (px < bx[0] - lim || px > bx[1] + lim || pz < bx[2] - lim || pz > bx[3] + lim) continue;
+      for (let i = 1; i + 3 < l.length; i += 2) {
+        const ax = l[i], az = l[i + 1], ex = l[i + 2] - ax, ez = l[i + 3] - az, el = ex * ex + ez * ez || 1;
+        const tt = Math.max(0, Math.min(1, ((px - ax) * ex + (pz - az) * ez) / el));
+        if (Math.hypot(ax + ex * tt - px, az + ez * tt - pz) < lim) return true;
+      }
+    }
+    return false;
+  }
+
+  // Vägar som korsar bron l (i rutan med origo ox/oz) och inte själva är broar:
+  // { len, list: [{ s (m längs bron), h (lägsta höjd för körbanan), plat (halva bredden längs bron) }] }.
+  // Saknas en vägruta sätts this._deckCoarse (hämtas, och bron räknas om).
+  underRoads(l, ox, oz, sc, X0, Z0, X1, Z1) {
+    const n = (l.length - 1) / 2, X = new Float64Array(n), Z = new Float64Array(n), S = new Float64Array(n);
+    let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+    for (let i = 0; i < n; i++) {
+      X[i] = ox + l[1 + i * 2] * sc; Z[i] = oz + l[2 + i * 2] * sc;
+      if (i) S[i] = S[i - 1] + Math.hypot(X[i] - X[i - 1], Z[i] - Z[i - 1]);
+      x0 = Math.min(x0, X[i]); x1 = Math.max(x1, X[i]); z0 = Math.min(z0, Z[i]); z1 = Math.max(z1, Z[i]);
+    }
+    const len = S[n - 1], list = [];
+    // Var den ursprungliga bron börjar och slutar längs linjen
+    const at = (px, pz) => {
+      let best = 0, bd = Infinity;
+      for (let i = 0; i + 1 < n; i++) {
+        const ex = X[i + 1] - X[i], ez = Z[i + 1] - Z[i], el = ex * ex + ez * ez || 1;
+        const t = Math.max(0, Math.min(1, ((px - X[i]) * ex + (pz - Z[i]) * ez) / el));
+        const d = Math.hypot(X[i] + ex * t - px, Z[i] + ez * t - pz);
+        if (d < bd) { bd = d; best = S[i] + (S[i + 1] - S[i]) * t; }
+      }
+      return best;
+    };
+    const sA = at(X0, Z0), sB = at(X1, Z1);
+    const ta = geo.worldToTile(14, x0, z0), tb = geo.worldToTile(14, x1, z1);
+    const sc14 = geo.tileSize(14) / 4096;
+    for (let ty = Math.min(ta.ty, tb.ty); ty <= Math.max(ta.ty, tb.ty); ty++) for (let tx = Math.min(ta.tx, tb.tx); tx <= Math.max(ta.tx, tb.tx); tx++) {
+      const r = this.roadData.get(tx + '/' + ty);
+      if (!r) { this._deckCoarse = true; if (this._deckMiss) this._deckMiss.add('r' + tx + '/' + ty); this.roadTile(tx, ty); continue; }
+      const o = geo.tileOrigin(14, tx, ty), ts = geo.tileSize(14);
+      for (const rl of r) {
+        const c = rl[0] & 15;
+        if (rl[0] & 0x200 || UNDER_CLEAR[c] == null) continue;
+        for (let k = 1; k + 3 < rl.length; k += 2) {
+          const px = o.x + rl[k] * sc14, pz = o.z + rl[k + 1] * sc14, qx = o.x + rl[k + 2] * sc14, qz = o.z + rl[k + 3] * sc14;
+          if (Math.max(px, qx) < x0 || Math.min(px, qx) > x1 || Math.max(pz, qz) < z0 || Math.min(pz, qz) > z1) continue;
+          const fx = qx - px, fz = qz - pz;
+          for (let i = 0; i + 1 < n; i++) {
+            const ex = X[i + 1] - X[i], ez = Z[i + 1] - Z[i], den = ex * fz - ez * fx;
+            if (!den) continue;
+            const u = ((px - X[i]) * fz - (pz - Z[i]) * fx) / den, v = ((px - X[i]) * ez - (pz - Z[i]) * ex) / den;
+            if (u < 0 || u > 1 || v < 0 || v > 1) continue;
+            const cx = X[i] + ex * u, cz = Z[i] + ez * u;
+            // Bara korsningar inne i den här rutan (vägen finns även i grannrutornas marginal)
+            if (cx < o.x || cx >= o.x + ts || cz < o.z || cz >= o.z + ts) continue;
+            const sin = Math.abs(den) / (Math.hypot(ex, ez) * Math.hypot(fx, fz) || 1);
+            if (sin < 0.3) continue;                         // längs bron: vägen som fortsätter
+            const s = S[i] + (S[i + 1] - S[i]) * u;
+            const halfW = roadWidth(rl[0]) / 2 / sin + 1;
+            if (s < sA + 2 || s > sB - 2) continue;           // utanför bron: en korsning vid landfästet
+            const g = this.fineHeight(cx, cz);
+            if (g == null) continue;
+            const h = g + UNDER_CLEAR[c], plat = Math.min(30, halfW + 1);
+            const same = list.find((q) => Math.abs(q.s - s) < 2), road = c !== 7;
+            if (same) { same.h = Math.max(same.h, h); same.plat = Math.max(same.plat, plat); same.road = same.road || road; } else list.push({ s, h, plat, road });
+          }
+        }
+      }
+    }
+    return { len, list };
+  }
+
+  // Förläng bron l (end 0 = början, 1 = slutet) dist meter längs vägen som ansluter där (rakt fram om
+  // ingen sådan väg finns eller den tar slut). Ny linje i samma enheter.
+  extendLine(l, end, dist, ox, oz, sc, stop) {
+    const m = l.length, i0 = end ? m - 2 : 1, i1 = end ? m - 4 : 3;
+    let x = ox + l[i0] * sc, z = oz + l[i0 + 1] * sc;
+    const L = Math.hypot(x - (ox + l[i1] * sc), z - (oz + l[i1 + 1] * sc)) || 1;
+    let ux = (x - (ox + l[i1] * sc)) / L, uz = (z - (oz + l[i1 + 1] * sc)) / L;
+    const pts = [];
+    // Vägen som fortsätter från brons ände
+    const t = geo.worldToTile(14, x, z), r = this.roadData.get(t.tx + '/' + t.ty);
+    let path = null;
+    if (r) {
+      const o = geo.tileOrigin(14, t.tx, t.ty), s14 = geo.tileSize(14) / 4096;
+      let best = null;
+      for (const rl of r) {
+        if (rl[0] & 0x200 || (rl[0] & 15) !== (l[0] & 15)) continue;
+        for (let k = 1; k + 3 < rl.length; k += 2) {
+          const px = o.x + rl[k] * s14, pz = o.z + rl[k + 1] * s14, fx = o.x + rl[k + 2] * s14 - px, fz = o.z + rl[k + 3] * s14 - pz;
+          const fl = Math.hypot(fx, fz) || 1, tt = Math.max(0, Math.min(1, ((x - px) * fx + (z - pz) * fz) / (fl * fl)));
+          const d = Math.hypot(px + fx * tt - x, pz + fz * tt - z), dot = (fx * ux + fz * uz) / fl;
+          if (d > 4 || Math.abs(dot) < 0.7) continue;
+          if (!best || d < best.d) best = { d, rl, k, fwd: dot > 0, o, s14 };
+        }
+      }
+      if (best) {
+        const { rl, o, s14 } = best;
+        path = [];
+        if (best.fwd) for (let k = best.k + 2; k < rl.length; k += 2) path.push(o.x + rl[k] * s14, o.z + rl[k + 1] * s14);
+        else for (let k = best.k; k >= 1; k -= 2) path.push(o.x + rl[k] * s14, o.z + rl[k + 1] * s14);
+      }
+    }
+    // Gå i steg om 2 m längs vägen (rakt fram om den tar slut eller svänger tvärt) tills stop() säger till
+    let walked = 0, k = 0, done = false;
+    while (walked < dist && !done) {
+      let tx = x + ux * 2, tz = z + uz * 2;
+      if (path) {
+        while (k < path.length && Math.hypot(path[k] - x, path[k + 1] - z) < 2) k += 2;
+        if (k < path.length) {
+          const dx = path[k] - x, dz = path[k + 1] - z, dd = Math.hypot(dx, dz);
+          if ((dx * ux + dz * uz) / dd >= 0.85) { ux = dx / dd; uz = dz / dd; tx = x + ux * 2; tz = z + uz * 2; }
+          else path = null;              // tvärt in i en korsning: rakt fram i stället
+        }
+      }
+      x = tx; z = tz; walked += 2;
+      if (stop && stop(x, z, walked)) done = true;
+      if (done || walked >= dist || walked % 10 === 0) pts.push(x, z);
+    }
+    if (!pts.length) pts.push(x, z);
+    const q = [];
+    for (let k = 0; k < pts.length; k += 2) q.push(Math.round((pts[k] - ox) / sc), Math.round((pts[k + 1] - oz) / sc));
+    if (end) return [...l, ...q];
+    const rev = [];
+    for (let k = q.length - 2; k >= 0; k -= 2) rev.push(q[k], q[k + 1]);
+    return [l[0], ...rev, ...l.slice(1)];
+  }
+
+  fineHeight(x, z) {
+    const t = geo.worldToTile(MAX_Z, x, z), d = this.data.get(MAX_Z + '/' + t.tx + '/' + t.ty);
+    if (d && d.state === 'ok' && !d.synthetic) return sampleTri(d, Math.min(d.G - 1, this.nearRes()), t.u, t.v);
+    this._deckCoarse = true;
+    if (this._deckMiss) this._deckMiss.add('h' + MAX_Z + '/' + t.tx + '/' + t.ty);
+    return this.heightAt(x, z);
+  }
+
+  // Marken eller bron under fordonet
+  surfaceAt(x, z, y) {
+    const g = this.heightAt(x, z);
+    if (g == null) return null;
+    const b = this.bridgeAt(x, z, y);
+    return b != null && b > g ? b : g;
+  }
+
+  waterMesh(d, res, step, cell) {
+    const n = res + 1, W = d.water, h = d.h, G = d.G;
+    let cnt = 0;
+    const wet = new Uint8Array(n * n);
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const k = Math.min(G - 1, j * step) * G + Math.min(G - 1, i * step);
+      if (W[k]) { wet[j * n + i] = 1; cnt++; }
+    }
+    if (!cnt) return null;
+    const lvl = (i, j) => { const v = h[Math.min(G - 1, j * step) * G + Math.min(G - 1, i * step)]; return v < 0.2 ? 0 : v; };
+    const pos = [], idx = [];
+    for (let j = 0; j < res; j++) for (let i = 0; i < res; i++) {
+      const a = j * n + i;
+      if (!(wet[a] || wet[a + 1] || wet[a + n] || wet[a + n + 1])) continue;
+      // Lägsta vattenhörnet: kartans strandlinje och höjddatan stämmer inte på metern, så ett vattenhörn
+      // kan ligga uppe på stranden – med det högsta skulle vattnet lyftas upp över land
+      let L = 1e9;
+      if (wet[a]) L = Math.min(L, lvl(i, j));
+      if (wet[a + 1]) L = Math.min(L, lvl(i + 1, j));
+      if (wet[a + n]) L = Math.min(L, lvl(i, j + 1));
+      if (wet[a + n + 1]) L = Math.min(L, lvl(i + 1, j + 1));
+      L += 0.15;
+      const v = pos.length / 3;
+      pos.push(i * cell, L, j * cell, (i + 1) * cell, L, j * cell, i * cell, L, (j + 1) * cell, (i + 1) * cell, L, (j + 1) * cell);
+      idx.push(v, v + 2, v + 1, v + 1, v + 2, v + 3);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+    g.setIndex(new THREE.BufferAttribute(pos.length / 3 > 65535 ? new Uint32Array(idx) : new Uint16Array(idx), 1));
+    g.computeBoundingSphere();
+    const m = new THREE.Mesh(g, this.matWater);
+    m.matrixAutoUpdate = false;
+    m.renderOrder = 1;
+    return m;
+  }
+
+  disposeChunk(key) {
+    const ch = this.chunks.get(key);
+    if (!ch) return;
+    this.chunks.delete(key);
+    this.disposeObj(ch);
+  }
+
+  // Övertoningens längd: 1 s nära, upp till 5 s långt bort
+  fadeDur(ch) {
+    const p = this.lastPos;
+    const d = p ? this.tileDist(ch.z, ch.tx, ch.ty, p, p.agl) : 0;
+    return Math.max(80, (1000 + 4000 * clamp(d / 8000, 0, 1)) * (this.cfg.fadeMul ?? 1));
+  }
+
+  ghost(ch, until) {
+    this.endFade(ch);
+    ch.mesh.visible = true;
+    for (const c of ch.mesh.children) c.visible = false;     // den nya chunken har redan en vattenyta
+    ch.ghostUntil = until;
+    this.ghosts.push(ch);
+  }
+
+  // Tona in: en egen kopia av materialet (texturen delas) med stigande opacitet, ritad ovanpå
+  startFade(ch, now) {
+    const base = ch.mesh.material, m = base.clone();
+    m.transparent = true; m.opacity = 0;
+    m.polygonOffset = true; m.polygonOffsetFactor = -1; m.polygonOffsetUnits = -4;
+    ch.mesh.material = m;
+    ch.fade = { m, base, t0: now, dur: this.fadeDur(ch) };
+    this.fades.push(ch);
+  }
+
+  endFade(ch) {
+    if (!ch.fade) return;
+    ch.mesh.material = ch.fade.base;
+    ch.fade.m.dispose();
+    ch.fade = null;
+  }
+
+  stepFades(now) {
+    if (this.fades.length) {
+      this.fades = this.fades.filter((ch) => {
+        if (!ch.fade) return false;
+        const k = Math.min(1, (now - ch.fade.t0) / ch.fade.dur);
+        ch.fade.m.opacity = k * k * (3 - 2 * k);
+        if (k >= 1) { this.endFade(ch); return false; }
+        return true;
+      });
+    }
+    if (this.ghosts.length) {
+      this.ghosts = this.ghosts.filter((g) => {
+        if (now < g.ghostUntil) return true;
+        this.disposeObj(g);
+        return false;
+      });
+    }
+  }
+
+  disposeObj(ch) {
+    this.endFade(ch);
+    this.group.remove(ch.mesh);
+    ch.mesh.geometry.dispose();
+    for (const c of ch.mesh.children) c.geometry.dispose();
+    if (ch.texKey) {
+      const t = this.textures.get(ch.texKey);
+      if (t && --t.refs <= 0 && t.state === 'ok') {
+        // Frigör texturen när ingen chunk använder den
+        t.tex.dispose(); t.mat.dispose();
+        this.textures.delete(ch.texKey);
+      }
+    }
+  }
+
+  // Färdiga texturer tas i bruk en per bildruta: varje ny textur laddas upp till grafikkortet (med mipmaps)
+  // när den ritas första gången, och flera på en gång gav märkbara hack på mobiler.
+  finishTexture(key, t, tex) {
+    this.texReady.push([key, t, tex]);
+  }
+
+  activateTexture(key, t, tex) {
+    if (this.textures.get(key) !== t) { tex.dispose(); return; }
+    t.tex = tex;
+    t.mat = addHeadlight(new THREE.MeshBasicMaterial({ map: tex, vertexColors: true, side: THREE.DoubleSide }));
+    t.mat.color.copy(this.tint);
+    t.state = 'ok';
+    t.born = performance.now();
+    for (const ch of this.chunks.values()) if (ch.waitTex === key || ch.waitLow === key) ch.dirty = true;
+  }
+
+  // Högupplösta flygbilder: nyckel "h<nivå>/z/x/y". Nivå L = 2^L × 2^L tiles på zoom z+L.
+  loadHires(key, t) {
+    const m = key.match(/^([hmr])(\d)\/(\d+)\/(\d+)\/(\d+)$/);
+    const lvl = +m[2], z = +m[3], tx = +m[4], ty = +m[5];
+    const url = m[1] === 'm' ? 'tiles/street/' : 'tiles/hires/', ext = m[1] === 'm' ? '.png' : '.jpg';
+    const n = 1 << lvl, iz = z + lvl;
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 256 * n;
+    const cx = cv.getContext('2d');
+    cx.fillStyle = '#66873f';             // saknad bildtile: samma gröna som marken innan bilderna laddats
+    cx.fillRect(0, 0, cv.width, cv.height);
+    let left = n * n;
+    const done = () => {
+      if (--left > 0 || this.textures.get(key) !== t) return;
+      finish();
+    };
+    const finish = () => {
+      const tex = new THREE.CanvasTexture(cv);
+      tex.anisotropy = this.cfg.aniso;
+      tex.generateMipmaps = true;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.needsUpdate = true;
+      this.finishTexture(key, t, tex);
+    };
+    t.queued = true;
+    const s = geo.tileSize(iz), p = this.lastPos;
+    const addTile = (i, j) => {
+      {
+        const o = geo.tileOrigin(iz, tx * n + i, ty * n + j);
+        const q = { key, t, z: iz, x: tx * n + i, y: ty * n + j, prio: 0, lvl,
+          src: url + iz + '/' + (tx * n + i) + '/' + (ty * n + j) + ext,
+          ok: (img) => { if (this.textures.get(key) === t) cx.drawImage(img, i * 256, j * 256); done(); }, fail: null, tries: 0 };
+        // Misslyckad bildtile: försök igen om en stund (4 s, och 32 s – efter serverns korta felminne). Går det ändå inte: rita motsvarande del av
+        // den grövre bilden ovanför i stället för en helgrön ruta.
+        q.fail = () => {
+          if (this.textures.get(key) !== t) return;
+          if (++q.tries <= 2) {
+            setTimeout(() => { if (this.textures.get(key) === t) { this.imgQueue.unshift(q); } }, q.tries === 1 ? 4000 : 32000);
+            return;
+          }
+          if (iz <= 1) { done(); return; }
+          const sh = Math.min(3, iz - 1), pz = iz - sh, px = q.x >> sh, py = q.y >> sh, k = 1 << sh;
+          const im = new Image();
+          im.onload = () => {
+            if (this.textures.get(key) === t) {
+              const w = 256 / k;
+              cx.drawImage(im, (q.x - (px << sh)) * w, (q.y - (py << sh)) * w, w, w, i * 256, j * 256, 256, 256);
+            }
+            done();
+          };
+          im.onerror = done;
+          im.src = url + pz + '/' + px + '/' + py + ext;
+        };
+        // Skarpare nivåer väntar lite: grova bilder (även långt bort) först, så att marken snabbt täcks
+        q.prio = p ? this.prioAt(p.x, p.z, o.x + s / 2, o.z + s / 2, p.agl) * (1 + 0.75 * lvl) : 0;
+        this.imgQueue.push(q);
+      }
+    };
+    // Flygbild i Sverige: be först om hela blocket som EN bild (servern hämtar det med ett enda anrop till
+    // Lantmäteriet, högst 8 × 8 tiles per bild). Svarar servern 404 (utanför täckningen, eller småbilderna
+    // finns redan i cachen) hämtas blockets tiles en och en som förut.
+    const lon = (tx + 0.5) / (1 << z) * 360 - 180, lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (ty + 0.5) / (1 << z)))) * 180 / Math.PI;
+    const mm = m[1] === 'm' || !(lat > 55.2 && lat < 69.2 && lon > 10.8 && lon < 24.3) ? 0 : Math.min(lvl, 3);
+    if (mm > 0) {
+      const K = 1 << mm, B = n / K, mz = z + lvl - mm;
+      left = B * B;
+      for (let bj = 0; bj < B; bj++) {
+        for (let bi = 0; bi < B; bi++) {
+          const o = geo.tileOrigin(mz, tx * B + bi, ty * B + bj), bs = geo.tileSize(mz);
+          this.imgQueue.push({ key, t, z: mz, x: tx * B + bi, y: ty * B + bj, lvl, prio: p ? this.prioAt(p.x, p.z, o.x + bs / 2, o.z + bs / 2, p.agl) * (1 + 0.75 * lvl) : 0,
+            src: 'tiles/hiresm/' + mm + '/' + mz + '/' + (tx * B + bi) + '/' + (ty * B + bj) + '.jpg',
+            ok: (img) => { if (this.textures.get(key) === t) cx.drawImage(img, bi * K * 256, bj * K * 256, K * 256, K * 256); done(); },
+            fail: () => {
+              if (this.textures.get(key) !== t) return;
+              left += K * K - 1;
+              for (let j = 0; j < K; j++) for (let i = 0; i < K; i++) addTile(bi * K + i, bj * K + j);
+              this.imgQueue.sort((a, b) => a.prio - b.prio);
+            } });
+        }
+      }
+    } else {
+      for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) addTile(i, j);
+    }
+    // Sortera in direkt (nästa planering sorterar om efter nytt läge)
+    this.imgQueue.sort((a, b) => a.prio - b.prio);
+  }
+
+  pumpImages() {
+    while (this.imgLoading < MAX_IMG && this.imgQueue.length) {
+      const q = this.imgQueue.shift();
+      if (this.textures.get(q.key) !== q.t) continue;
+      this.imgLoading++;
+      const img = new Image();
+      // Svarar servern inte inom 20 s: ge upp (annars tar den en av nedladdningsplatserna för alltid)
+      let over = false;
+      const end = (ok) => { if (over) return; over = true; clearTimeout(tm); this.imgLoading--; if (ok) q.ok(img); else { img.src = ''; q.fail(); } };
+      const tm = setTimeout(() => end(false), 20000);
+      img.onload = () => decoded(img).then(() => end(true));
+      img.onerror = () => end(false);
+      img.src = q.src;
+    }
+  }
+
+  // Vägdata för alla z14-tiles som täcker chunken (z, tx, ty). Cachas i minnet (en tile ~10–30 kB).
+  // En z14-tile med vägar (delas med gatlyktorna). Promise → lista eller null vid fel.
+  // Skogen för z14-rutan k har kommit: bygg om rutor som väntade på den
+  forestLoaded(k) {
+    for (const ch of this.chunks.values()) if (ch.roadWait && ch.roadWait.includes('w' + k)) ch.dirty = true;
+  }
+
+  storeRoads(k, v) {
+    this.roadData.set(k, v);
+    if (this.roadData.size > 800) this.roadData.delete(this.roadData.keys().next().value);
+    this.bridgeCache.delete(k);
+    this.fineGen = (this.fineGen || 0) + 1;
+    // Rutor som byggdes utan de här vägarna: bygg om
+    for (const ch of this.chunks.values()) if (ch.roadWait && ch.roadWait.includes(k)) ch.dirty = true;
+  }
+
+  roadTile(rx, ry) {
+    if (!this.roadCache) this.roadCache = new Map();
+    const k = rx + '/' + ry;
+    let p = this.roadCache.get(k);
+    if (!p) {
+      p = fetch('api/vagar/' + k + '.json?v=9').then((r) => (r.ok ? r.json() : null)).then((j) => {
+        if (j && j.w) { this.waterData.set(k, j.w); if (this.waterData.size > 800) this.waterData.delete(this.waterData.keys().next().value); }
+        // Filantalet hann inte hämtas: använd vägarna nu, men hämta om dem om en stund
+        if (j && j.p) setTimeout(() => { if (this.roadCache.get(k) === p) this.roadCache.delete(k); }, 30000);
+        return j ? j.r : null;
+      }).catch(() => null);
+      p.then((v) => {
+        p.done = true;
+        if (!v) { if (this.roadCache.get(k) === p) this.roadCache.delete(k); return; }   // fel: försök igen nästa gång
+        this.storeRoads(k, v);
+      });
+      this.roadCache.set(k, p);
+      if (this.roadCache.size > 800) this.roadCache.delete(this.roadCache.keys().next().value);
+    } else {
+      this.roadCache.delete(k); this.roadCache.set(k, p);   // LRU
+      // Vägarna kan ha rensats ur roadData medan hämtningen ligger kvar här: lägg tillbaka dem
+      if (!this.roadData.has(k)) p.then((v) => { if (v && !this.roadData.has(k)) this.storeRoads(k, v); });
+    }
+    return p;
+  }
+
+  // Flygbilder: en textur per imagery-tile (z ≤ 13), delas av flera chunks
+  texKeyFor(z, tx, ty) {
+    const iz = Math.min(z, IMAGERY_MAX_Z), sh = z - iz;
+    return iz + '/' + (tx >> sh) + '/' + (ty >> sh);
+  }
+
+  getTexture(key) {
+    let t = this.textures.get(key);
+    if (t) return t;
+    t = { tex: null, mat: null, state: 'loading', refs: 0, born: performance.now() };
+    this.textures.set(key, t);
+    const c0 = key.charAt(0);
+    if (c0 === 'h' || c0 === 'm' || c0 === 'r') { this.loadHires(key, t); return t; }
+    const img = new Image();
+    img.onload = () => decoded(img).then(() => {
+      if (this.textures.get(key) !== t) return;
+      const tex = new THREE.Texture(img);
+      tex.anisotropy = this.cfg.aniso;
+      tex.generateMipmaps = true;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.needsUpdate = true;
+      t.tex = tex;
+      this.finishTexture(key, t, tex);
+    });
+    // Fel: släpp texturen efter en stund så att den hämtas på nytt (rutan använder färger/förälderns bild så länge)
+    img.onerror = () => { t.state = 'err'; setTimeout(() => { if (this.textures.get(key) === t) { this.textures.delete(key); for (const ch of this.chunks.values()) if (ch.waitTex === key) ch.dirty = true; } }, 5000); };
+    const p = key.split('/');
+    img.src = 'tiles/sat/' + p[0] + '/' + p[1] + '/' + p[2] + '.jpg';
+    return t;
+  }
+}
+
+// Triangelinterpolation i rutnätet med upplösning res (samma triangulering som meshen)
+function sampleTri(d, res, u, v) {
+  const N = d.G, step = (N - 1) / res;
+  const fx = clamp(u, 0, 0.999999) * res, fy = clamp(v, 0, 0.999999) * res;
+  const i = Math.floor(fx), j = Math.floor(fy), a = fx - i, b = fy - j;
+  const H = (ii, jj) => d.h[(jj * step) * N + ii * step];
+  const h00 = H(i, j), h10 = H(i + 1, j), h01 = H(i, j + 1), h11 = H(i + 1, j + 1);
+  if (a + b <= 1) return h00 + (h10 - h00) * a + (h01 - h00) * b;
+  return h11 + (h01 - h11) * (1 - a) + (h10 - h11) * (1 - b);
+}
+
+// Tilen (z, x, y) som en textur täcker: "h2/15/x/y" (högupplöst) eller "13/x/y" (satellit)
+function texTile(key) {
+  const p = key.split('/');
+  return isNaN(+p[0]) ? [+p[1], +p[2], +p[3]] : [+p[0], +p[1], +p[2]];
+}
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+
+// Enkelt värdebrus (för variation i gräs/skog/åker)
+function hash2(x, y) {
+  const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+function noise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash2(xi, yi), b = hash2(xi + 1, yi), c = hash2(xi, yi + 1), d = hash2(xi + 1, yi + 1);
+  return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
+}
+
+const COL = {
+  water: [0.16, 0.36, 0.62], sand: [0.78, 0.72, 0.52], grass: [0.40, 0.60, 0.25],
+  forest: [0.17, 0.36, 0.16], field: [0.68, 0.64, 0.36], rock: [0.48, 0.46, 0.43], snow: [0.95, 0.96, 0.98],
+};
+function mix(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+
+// Markfärg efter höjd, lutning och vatten. slope = 1 - normal.y (0 = plant)
+function landColor(h, slope, water, gx, gz) {
+  if (water) return COL.water;
+  if (h < 2.5) return COL.sand;
+  const nn = noise(gx / 450, gz / 450) * 0.7 + noise(gx / 120, gz / 120) * 0.3;
+  let c = nn < 0.42 ? COL.forest : nn < 0.62 ? mix(COL.forest, COL.grass, (nn - 0.42) / 0.2) : nn < 0.72 ? COL.grass : COL.field;
+  if (h > 1100) c = mix(c, COL.rock, clamp((h - 1100) / 500, 0, 1));
+  if (slope > 0.25) c = mix(c, COL.rock, clamp((slope - 0.25) / 0.2, 0, 1));
+  if (h > 1700) c = mix(c, COL.snow, clamp((h - 1700) / 300, 0, 1));
+  return c;
+}
+
+// Avkoda bilden i bakgrunden (utanför huvudtråden) innan den ritas, så att drawImage/uppladdning inte
+// behöver avkoda synkront mitt i en bildruta. Fel ignoreras – då avkodas den som vanligt.
+function decoded(img) {
+  return img.decode ? img.decode().catch(() => {}) : Promise.resolve();
+}

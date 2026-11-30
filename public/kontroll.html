@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<!-- Ingen zoom, ingen scroll: mobilen är en ren handkontroll -->
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0d1b26">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Flyg & kör</title>
+<meta name="description" content="Flyg plan och kör bil över verkligheten – riktig terräng, flygbilder och 3D-byggnader. Visas på TV:n och styrs genom att luta mobilen.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="lib/leaflet/leaflet.css">
+<style>
+  :root { --bg:#0d1b26; --panel:#16293a; --line:#2b4560; --text:#eef4fa; --dim:#8fa7bd; --blue:#2a7fff; --green:#2fbf71; --red:#e5484d; --amber:#f5a524; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none; }
+  html, body { margin:0; height:100%; overflow:hidden; background:var(--bg); color:var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif; touch-action:none; overscroll-behavior:none; position:fixed; inset:0; }
+  button { font: inherit; color: inherit; border: 0; border-radius: 14px; background: var(--panel); padding: 12px 14px; touch-action: manipulation; }
+  button:active { filter: brightness(1.3); }
+  .primary { background: var(--blue); color: #fff; font-weight: 700; }
+  .hidden { display: none !important; }
+
+  /* Huvudlayout (liggande) */
+  #app { position:absolute; inset:0; display:grid; grid-template-columns: 110px 1fr 170px; grid-template-rows: 44px 1fr;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  #top { grid-column: 1 / 4; display:flex; align-items:center; gap:10px; padding: 0 10px; border-bottom:1px solid var(--line); font-size:14px; }
+  #dot { width:12px; height:12px; border-radius:50%; background:var(--red); flex:none; }
+  #dot.ok { background: var(--green); } #dot.wait { background: var(--amber); }
+  #status { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #lat { color: var(--dim); font-variant-numeric: tabular-nums; }
+  #menuBtn { padding: 6px 14px; }
+
+  /* Gasreglage */
+  #throttleWrap { display:flex; flex-direction:column; align-items:center; padding:10px 0; gap:6px; }
+  #throttle { position:relative; flex:1; width:76px; border-radius:16px; background:var(--panel); border:2px solid var(--line); overflow:hidden; touch-action:none; }
+  #thFill { position:absolute; left:0; right:0; bottom:0; height:0; background: linear-gradient(#2fbf71, #1d8a50); }
+  #thFill.neg { background: linear-gradient(#e5484d, #9c2a2e); }
+  #thMid { position:absolute; left:0; right:0; top:50%; height:2px; background:#fff6; }
+  #thLabel { font-weight:700; font-variant-numeric: tabular-nums; font-size: 15px; }
+
+  /* Mitten: gyrovisning */
+  #center { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; padding:8px; min-width:0; }
+  #gyroBox { position:relative; width:min(46vh, 220px); height:min(46vh, 220px); border-radius:50%; border:2px solid var(--line); background:radial-gradient(#1b3247, #0f2030); }
+  #gyroBox::before, #gyroBox::after { content:""; position:absolute; background: var(--line); }
+  #gyroBox::before { left:50%; top:0; bottom:0; width:1px; } #gyroBox::after { top:50%; left:0; right:0; height:1px; }
+  #gyroDot { position:absolute; width:26px; height:26px; margin:-13px 0 0 -13px; border-radius:50%; background:var(--blue); left:50%; top:50%; box-shadow:0 0 12px #2a7fff; }
+  #dz { position:absolute; left:50%; top:50%; border-radius:50%; border:1px dashed #fff4; transform: translate(-50%,-50%); }
+  #info { font-size: 13px; color: var(--dim); text-align:center; font-variant-numeric: tabular-nums; }
+  /* Gir (helikopterns pedaler): vågrätt reglage som fjädrar tillbaka till mitten */
+  #yawWrap { width: min(100%, 320px); }
+  #yaw { position:relative; height:52px; border-radius:16px; background:var(--panel); border:2px solid var(--line); overflow:hidden; touch-action:none; }
+  #yawFill { position:absolute; top:0; bottom:0; left:50%; width:0; background: linear-gradient(90deg, #2a7fff, #1b5bc0); }
+  #yawMid { position:absolute; top:0; bottom:0; left:50%; width:2px; background:#fff6; }
+  #yawLabel { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:15px; pointer-events:none; }
+  body.solo #yaw { background: rgba(22,41,58,0.55); }
+  #hudMini { font-size: 15px; font-weight:600; text-align:center; font-variant-numeric: tabular-nums; }
+  #sensorErr { background: #4a1518; border:1px solid var(--red); color:#ffd7d8; border-radius:12px; padding:10px 12px; font-size:14px; max-width: 340px; }
+
+  /* Knappar till höger */
+  #right { display:flex; flex-direction:column; gap:8px; padding:10px; }
+  #right button { flex:1; font-weight:700; font-size: 16px; }
+  #calBtn { background: #24476b; }
+  #brakeBtn { background: #6b2427; flex: 2 !important; }
+  #brakeBtn.on { background: var(--red); }
+  #right .ic { display: none; }
+  #micBtn .ic { display: inline; }
+
+  /* Spela på mobilen: smala reglage så att spelet får plats. Knapparna blir små runda ikoner
+     (texten visas inte), bara bromsen är stor. Spelets HUD (tv.html, body.embedded) räknar med
+     de här bredderna: 92 px till vänster och 64 px till höger. */
+  body.solo #app { grid-template-columns: 92px 1fr 64px; }
+  body.solo #throttle { width: 64px; }
+  body.solo #right { padding: 8px 8px 8px 4px; gap: 8px; justify-content: flex-start; }
+  body.solo #right button { flex: 1 1 0; width: 52px; min-height: 0; max-height: 48px; padding: 0; border-radius: 14px; font-size: 22px; line-height: 1; }
+  body.solo #right .ic { display: inline; }
+  body.solo #right .tx { display: none; }
+  body.solo #right #brakeBtn { flex: 2 1 0 !important; max-height: 110px; font-size: 13px; }
+  @media (max-height: 340px) { body.solo #right { gap: 6px; } body.solo #right button { font-size: 18px; border-radius: 11px; } }
+
+  /* Överlägg: start, meny, karta */
+  .overlay { position:absolute; inset:0; background: rgba(8,16,24,0.97); z-index: 10; display:flex; flex-direction:column; }
+  #start { align-items:center; justify-content:center; gap:12px; padding: 16px; text-align:center; overflow:auto; }
+  #start h1 { margin:0; font-size: 26px; display:flex; align-items:center; gap:10px; }
+  #start h1 img { width: 40px; height: 40px; border-radius: 9px; }
+  #startCols { display:flex; gap: 18px; align-items:stretch; justify-content:center; flex-wrap:wrap; }
+  .startCol { background: var(--panel); border-radius: 16px; padding: 14px 18px; display:flex; flex-direction:column; align-items:center; gap:10px; width: 250px; }
+  .startCol h2 { margin:0; font-size: 16px; color: var(--dim); font-weight: 600; }
+  #castBtn { font-size: 22px; padding: 18px 26px; width: 100%; }
+  #castSwitch { width: 100%; margin-top: 8px; }
+  #castNote, .startCol .note { color: var(--dim); font-size: 13px; line-height: 1.35; }
+  #code { font-size: 30px; letter-spacing: 8px; width: 210px; text-align:center; padding: 6px; border-radius: 12px; border: 2px solid var(--line); background: var(--bg); color: var(--text); -webkit-user-select: text; user-select: text; }
+  #startBtn { font-size: 18px; padding: 12px 34px; }
+  #startMsg { color: var(--dim); font-size: 13px; max-width: 600px; }
+  #startErr { color: #ff9a9d; font-size: 14px; max-width: 600px; }
+  #rotateHint { position:absolute; inset:0; z-index:30; background:var(--bg); display:none; align-items:center; justify-content:center; text-align:center; font-size:20px; padding:20px; }
+  @media (orientation: portrait) { body.running #rotateHint { display:flex; } }
+
+  #menu { padding: 0; background: var(--bg); }
+  #menuHead { display:flex; align-items:center; gap: 10px; padding: calc(6px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 0 calc(12px + env(safe-area-inset-left)); border-bottom: 1px solid var(--line); }
+  #menuHead h2 { margin: 0; font-size: 17px; white-space: nowrap; }
+  #menuHead #closeMenu { padding: 8px 16px; margin-bottom: 4px; }
+  #mTabs { display:flex; flex: 1; overflow-x: auto; touch-action: pan-x; scrollbar-width: none; }
+  #mTabs button { background: none; border-radius: 0; padding: 12px 12px 10px; font-size: 14px; color: var(--dim); border-bottom: 2px solid transparent; white-space: nowrap; }
+  #mTabs button.on { color: var(--text); border-bottom-color: var(--blue); }
+  #menuBody { flex: 1; overflow-y: auto; touch-action: pan-y; padding: 4px calc(16px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left)); }
+  .tab { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); column-gap: 28px; }
+  .row { display:flex; align-items:center; justify-content: space-between; gap:8px 10px; padding: 9px 0; margin: 0; flex-wrap: wrap; border-bottom: 1px solid #ffffff0d; }
+  .row > label { color: var(--text); font-size: 14px; display:flex; flex-direction: column; gap: 2px; max-width: 60%; }
+  .row > label .note { font-size: 11px; }
+  .row input[type=range] { flex: 1; min-width: 120px; }
+  .row input[type=text] { flex: 1; max-width: 220px; }
+  .tvrow { justify-content: flex-start; grid-column: 1 / -1; }
+  .srv { display:flex; justify-content:space-between; gap:10px; padding: 10px 4px; border-top: 1px solid #ffffff14; color:#fff; text-decoration:none; }
+  .srv:hover { background:#ffffff0d; }
+  .srv span { color:#9fb4c8; font-size: 14px; }
+  .srvNote { color:#9fb4c8; font-size: 13px; margin: 10px 0 4px; }
+  .seg { display:flex; gap:0; border-radius: 12px; overflow: hidden; background: var(--panel); }
+  .seg button { padding: 9px 11px; font-size: 14px; border-radius: 0; background: none; }
+  .seg button.sel { background: var(--blue); color:#fff; }
+  /* Av/på-reglage: knapparna syns inte, hela reglaget växlar */
+  .seg.sw { width: 52px; height: 30px; border-radius: 15px; position: relative; background: #33485c; flex: none; }
+  .seg.sw button { position:absolute; inset: 0; opacity: 0; padding: 0; }
+  .seg.sw button.sel { display: none; }
+  .seg.sw::after { content:""; position:absolute; left: 3px; top: 3px; width: 24px; height: 24px; border-radius: 50%; background:#fff; transition: left 0.15s; pointer-events: none; }
+  .seg.sw.on { background: var(--blue); }
+  .seg.sw.on::after { left: 25px; }
+  input[type=range] { flex:1; min-width: 160px; touch-action: pan-x; }
+  .val { width: 48px; text-align:right; font-variant-numeric: tabular-nums; }
+  .note { color: var(--dim); font-size: 12px; }
+
+  /* Spela på mobilen: spelet (TV-sidan) i en iframe under styrningen, som blir genomskinlig */
+  #gameFrame { position:absolute; inset:0; width:100%; height:100%; border:0; display:none; background:#000; }
+  body.solo #gameFrame { display:block; }
+  body.solo, body.solo #app { background: transparent; }
+  body.solo #app { pointer-events: none; }
+  body.solo #top, body.solo #throttleWrap, body.solo #right, body.solo #sensorErr, body.solo #yawWrap { pointer-events: auto; }
+  body.solo #top { background: rgba(8,16,24,0.5); border-bottom: 0; }
+  body.solo #gyroBox, body.solo #info, body.solo #hudMini { display: none; }
+  body.gpsMode #throttleWrap, body.gpsMode #brakeBtn, body.gpsMode #gyroBox, body.gpsMode #calBtn, body.gpsMode #yawWrap { display: none !important; }
+  body.solo #throttle { background: rgba(22,41,58,0.55); }
+  body.solo #right button { background-color: rgba(22,41,58,0.6); }
+  body.solo #right #brakeBtn { background-color: rgba(107,36,39,0.75); }
+  body.solo #right #brakeBtn.on { background-color: var(--red); }
+
+  #mapView { z-index: 20; }
+  #mapBar { display:flex; gap:8px; padding: 8px; align-items:center; }
+  #search { flex:1; font-size:16px; padding:10px; border-radius:10px; border:1px solid var(--line); background:var(--panel); color:var(--text); -webkit-user-select:text; user-select:text; }
+  #vadMeter { flex-basis: 100%; position:relative; height:14px; border-radius:7px; background:var(--panel); border:1px solid var(--line); overflow:hidden; margin-top:6px; }
+  #vadBar { position:absolute; left:0; top:0; bottom:0; width:0; background:#5a6b7d; transition:width 0.08s; }
+  #vadBar.open { background:#2fbf5b; }
+  #vadMark { position:absolute; top:-2px; bottom:-2px; width:3px; background:#fff; }
+  #micBtn.live { background:#2fbf5b; color:#fff; }
+  #micBtn.off { opacity:0.45; text-decoration: line-through; }
+  .note.err { color:#ff8a7a; }
+  #pname { width:100%; box-sizing:border-box; font-size:16px; padding:10px; border-radius:10px; border:1px solid var(--line); background:var(--panel); color:var(--text); -webkit-user-select:text; user-select:text; }
+  #map { flex:1; touch-action: none; }
+  #results { position:absolute; top:56px; left:8px; right:8px; z-index:1000; background: var(--panel); border-radius: 10px; max-height: 50%; overflow-y:auto; }
+  #results div { padding: 12px; border-bottom: 1px solid var(--line); font-size: 14px; }
+</style>
+</head>
+<body>
+
+<iframe id="gameFrame" title="Spelet" allow="fullscreen; autoplay"></iframe>
+
+<div id="app">
+  <div id="top">
+    <div id="dot"></div>
+    <div id="status">Inte ansluten</div>
+    <div id="lat"></div>
+    <button id="menuBtn">☰ Meny</button>
+  </div>
+
+  <div id="throttleWrap">
+    <div id="thLabel">0%</div>
+    <div id="throttle"><div id="thFill"></div><div id="thMid" class="hidden"></div></div>
+    <div class="note" id="thHint">Gas</div>
+  </div>
+
+  <div id="center">
+    <div id="sensorErr" class="hidden"></div>
+    <div id="gyroBox"><div id="dz"></div><div id="gyroDot"></div></div>
+    <div id="yawWrap" class="hidden">
+      <div id="yaw"><div id="yawFill"></div><div id="yawMid"></div><div id="yawLabel">◀ Gir ▶</div></div>
+    </div>
+    <div id="hudMini"></div>
+    <div id="info">Håll mobilen liggande som en ratt</div>
+  </div>
+
+  <div id="right">
+    <button id="calBtn" title="Nollställ"><span class="ic">⊕</span><span class="tx">Nollställ</span></button>
+    <button id="brakeBtn" class="hidden">Broms</button>
+    <button id="camBtn" title="Kamera"><span class="ic">📷</span><span class="tx">Kamera</span></button>
+    <button id="bigMapBtn" title="Karta"><span class="ic">🗺</span><span class="tx">Karta</span></button>
+    <button id="micBtn" title="Röstchatt"><span class="ic">🎤</span></button>
+    <button id="resetBtn" title="Omstart"><span class="ic">↺</span><span class="tx">Omstart</span></button>
+  </div>
+</div>
+
+<div id="rotateHint">↻ Vänd mobilen till liggande läge</div>
+
+<!-- Startskärm: casta spelet till TV:n, eller anslut till en TV som redan visar en kod.
+     Knapptrycket behövs också för sensorbehörigheten på iOS. -->
+<div id="start" class="overlay">
+  <h1><img src="icon.svg" alt="">Flyg & kör</h1>
+  <div id="startCols">
+    <div class="startCol" id="castCol">
+      <h2>Chromecast</h2>
+      <button id="castBtn" class="primary">📺 Starta på TV</button>
+      <button id="castSwitch" class="hidden">🔁 Välj en annan Chromecast</button>
+      <div id="castNote">Välj din Chromecast i listan. Spelet startar på TV:n och mobilen blir styrspaken.</div>
+    </div>
+    <div class="startCol">
+      <h2>Utan TV</h2>
+      <button id="soloBtn" class="primary">📱 Spela på mobilen</button>
+      <div class="note">Spelet visas i mobilen och du styr som vanligt genom att luta den. På en dator styr du med tangentbordet.</div>
+    </div>
+    <div class="startCol">
+      <h2>Visar TV:n redan en kod?</h2>
+      <input id="code" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" placeholder="0000">
+      <button id="startBtn">Anslut</button>
+      <div class="note" id="tvHint"></div>
+    </div>
+  </div>
+  <div id="startErr"></div>
+  <div id="startMsg">Flyg och kör över riktig terräng var som helst i världen. Luta mobilen för att styra.</div>
+</div>
+
+<!-- Meny med inställningar -->
+<div id="menu" class="overlay hidden">
+  <div id="menuHead">
+    <h2>Inställningar</h2>
+    <div id="mTabs">
+      <button data-tab="play" class="on">Spel</button><button data-tab="ctl">Styrning</button><button data-tab="gfx">Grafik</button><button data-tab="snd">Ljud &amp; chatt</button><button data-tab="view">Visning</button><button data-tab="tv">TV</button><button data-tab="srv">Servrar</button>
+    </div>
+    <button id="closeMenu" class="primary">Klar</button>
+  </div>
+  <div id="menuBody">
+  <div class="tab" data-tab="play">
+    <div class="row"><label>Fordon</label>
+      <div class="seg" data-key="vehicle"><button data-v="plane">✈ Flyg</button><button data-v="car">🚗 Bil</button><button data-v="heli">🚁 Heli</button><button data-v="gps">📍 GPS</button><button data-v="train">🚆 Tåg</button></div>
+    </div>
+    <div class="row" id="planeModeRow"><label>Flyghastighet</label>
+      <div class="seg" data-key="planeMode"><button data-v="slow">Sportplan</button><button data-v="jet">Jet</button><button data-v="super">Överljud</button><button data-v="extreme">Extrem</button></div>
+    </div>
+    <div class="row"><label>Startplats</label>
+      <button id="mapBtn">🗺 Välj på karta</button><span class="note" id="startTxt"></span>
+    </div>
+    <div class="row"><label>Ditt namn</label>
+      <input id="pname" type="text" maxlength="20" placeholder="Visas för andra spelare" autocomplete="nickname">
+    </div>
+    <div class="row"><label>Tid på dygnet</label>
+      <div class="seg" data-key="time"><button data-v="cycle">Dygnsrytm</button><button data-v="real">Klockan</button><button data-v="day">Dag</button><button data-v="night">Natt</button></div>
+    </div>
+    <div class="row"><label>Riktiga plan, fartyg, tåg</label><div class="seg sw" data-key="live"><button data-v="0">Av</button><button data-v="1">På</button></div></div>
+  </div>
+
+  <div class="tab hidden" data-tab="ctl">
+    <div class="row"><label>Känslighet</label><input type="range" id="sens" min="0.4" max="2.5" step="0.05"><span class="val" id="sensV"></span></div>
+    <div class="row"><label>Dödzon</label><input type="range" id="dead" min="0" max="0.25" step="0.01"><span class="val" id="deadV"></span></div>
+    <div class="row"><label>Utjämning</label><input type="range" id="smooth" min="0" max="0.9" step="0.05"><span class="val" id="smoothV"></span></div>
+    <div class="row"><label>Invertera pitch</label><div class="seg sw" data-local="invert"><button data-v="0">Nej</button><button data-v="1">Ja</button></div></div>
+    <div class="row"><label>Plan horisont<span class="note">Spel i mobilen: bilden hålls plan</span></label><div class="seg sw" data-local="level"><button data-v="0">Av</button><button data-v="1">På</button></div></div>
+  </div>
+
+  <div class="tab hidden" data-tab="gfx">
+    <div class="row"><label>Kvalitet</label>
+      <div class="seg" data-key="quality"><button data-v="low">Låg</button><button data-v="medium">Medel</button><button data-v="high">Hög</button></div>
+    </div>
+    <div class="row"><label>Siktavstånd</label>
+      <div class="seg" data-key="view"><button data-v="3">3</button><button data-v="6">6</button><button data-v="10">10</button><button data-v="20">20</button><button data-v="40">40 km</button></div>
+    </div>
+    <div class="row"><label>Marken</label>
+      <div class="seg" data-key="look"><button data-v="photo">Flygbilder</button><button data-v="sentinel">Satellit</button><button data-v="map">Karta</button><button data-v="colors">Färger</button></div>
+    </div>
+    <div class="row"><label>Ritade vägar</label><div class="seg sw" data-key="roadLayer"><button data-v="0">Av</button><button data-v="1">På</button></div></div>
+    <div class="row"><label>Träd</label><div class="seg sw" data-key="trees"><button data-v="0">Av</button><button data-v="1">På</button></div></div>
+    <div class="row"><label>Extrem sikt högt upp</label><div class="seg sw" data-key="far"><button data-v="0">Av</button><button data-v="1">På</button></div></div>
+    <div class="row"><label>Sänk kvalitet vid lagg</label><div class="seg sw" data-key="autoq"><button data-v="0">Av</button><button data-v="1">På</button></div></div>
+  </div>
+
+  <div class="tab hidden" data-tab="snd">
+    <div class="row"><label>Motorljud</label>
+      <div class="seg" data-key="sound"><button data-v="0">Av</button><button data-v="1">Normalt</button><button data-v="2">Högt</button></div>
+    </div>
+    <div class="row"><label>Röstchatt<span class="note">Spelare inom ~100 m hör dig</span></label><div class="seg sw" data-local="voice"><button data-v="0">Av</button><button data-v="1">På</button></div>
+      <span class="note err" id="voiceErr"></span>
+    </div>
+    <div class="row"><label>Mikrofonens brytpunkt<span class="note">Grönt = sänder. Bakgrundsljud ska stanna till vänster om strecket.</span></label>
+      <input type="range" id="vad" min="-65" max="-20" step="1"><span class="val" id="vadV"></span>
+      <div id="vadMeter"><div id="vadBar"></div><div id="vadMark"></div></div>
+    </div>
+    <div class="row"><label>Pratbubblor<span class="note">Tal blir text över fordonet</span></label><div class="seg sw" data-local="stt"><button data-v="0">Av</button><button data-v="1">På</button></div></div>
+  </div>
+
+  <div class="tab hidden" data-tab="view">
+    <div class="row"><label>Minikarta</label><div class="seg sw" data-key="minimap"><button data-v="0">Av</button><button data-v="1">På</button></div></div>
+    <div class="row"><label>Kartans zoom</label>
+      <div class="seg" data-key="mapZoom"><button data-v="0.4">Nära</button><button data-v="0.7">Lite nära</button><button data-v="1">Normal</button><button data-v="1.5">Lite ut</button><button data-v="2.5">Långt ut</button></div>
+    </div>
+    <div class="row"><label>FPS-mätare</label><div class="seg sw" data-key="fps"><button data-v="0">Av</button><button data-v="1">På</button></div></div>
+    <div class="row"><label>Testvy (gyrodata)</label><div class="seg sw" data-key="debug"><button data-v="0">Av</button><button data-v="1">På</button></div></div>
+  </div>
+
+  <div class="tab hidden" data-tab="srv"><div id="srvList" style="grid-column: 1 / -1"></div></div>
+
+  <div class="tab hidden" data-tab="tv">
+    <div class="row tvrow"><button id="castAgain">📺 Starta på TV igen</button><button id="castSwitch2">🔁 Byt Chromecast</button><button id="changeRoom">Byt TV / rum</button></div>
+  </div>
+  </div>
+</div>
+
+<!-- Karta för startplats -->
+<div id="mapView" class="overlay hidden">
+  <div id="mapBar">
+    <input id="search" type="search" placeholder="Sök plats…" autocomplete="off">
+    <button id="searchBtn">Sök</button>
+    <button id="mapOk" class="primary">Starta här</button>
+    <button id="mapCancel">Avbryt</button>
+  </div>
+  <div id="results" class="hidden"></div>
+  <div id="map"></div>
+</div>
+
+<script src="lib/leaflet/leaflet.js"></script>
+<script src="js/voice.js"></script>
+<script src="js/servers.js"></script>
+<script src="js/kontroll.js"></script>
+</body>
+</html>

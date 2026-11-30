@@ -1,0 +1,24 @@
+# Flyg & kör – spelserver. Läggs i /opt/stacks/vehicle-srv
+# Starta: docker compose up -d   ·   Loggar: docker compose logs -f
+# Cachen (tiles, byggnader) ligger i ./cache. Filer som inte använts på CACHE_TTL_MIN minuter raderas, och cachen hålls under CACHE_MAX_GB.
+services:
+  vehicle-srv:
+    image: node:22-alpine
+    container_name: vehicle-srv
+    restart: unless-stopped
+    working_dir: /app
+    command: sh -c "npm ci --omit=dev --no-audit --no-fund && node server.js"
+    environment:
+      PORT: "3088"
+      HOST: "0.0.0.0"          # inne i containern – utåt exponeras bara 127.0.0.1 nedan
+      CACHE_DIR: /app/cache
+      CACHE_TTL_MIN: "720"     # 12 h
+      CACHE_MAX_GB: "5"
+    # Hemligheter (AISSTREAM_KEY för fartygen) ligger bara i .env på servern – aldrig i koden
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "127.0.0.1:3088:3088"
+    volumes:
+      - ./:/app

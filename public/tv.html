@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d1b26">
+<title>Flyg & kör – TV</title>
+<meta name="description" content="Flyg plan och kör bil över verkligheten – riktig terräng, flygbilder och 3D-byggnader. Visas på TV:n och styrs genom att luta mobilen.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+  html, body { margin:0; height:100%; overflow:hidden; background:#9cc4e8; font-family: system-ui, "Segoe UI", Roboto, sans-serif; color:#fff; cursor:none; }
+  /* Spelet renderas i låg upplösning och skalas upp till hela skärmen */
+  #game { position:absolute; inset:0; width:100%; height:100%; display:block; image-rendering:auto; }
+  .hud { position:absolute; text-shadow: 0 0 4px #000, 0 1px 2px #000; pointer-events:none; }
+  .big { font-size: 7.5vh; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+  .sub { font-size: 2.3vh; opacity: 0.9; }
+  .box { background: rgba(0,0,0,0.35); border-radius: 1.2vh; padding: 1vh 1.6vh; }
+  #hLeft { left: 3vw; top: 4vh; }
+  #hRight { right: 3vw; top: 4vh; text-align: right; }
+  #hTop { left: 50%; top: 3vh; transform: translateX(-50%); text-align:center; }
+  #hHdg { font-size: 4.2vh; font-weight: 800; font-variant-numeric: tabular-nums; }
+  #hMode { font-size: 2.2vh; opacity: 0.85; }
+  #hBottom { left: 50%; bottom: 3vh; transform: translateX(-50%); text-align:center; }
+  #horizon { width: 20vh; height: 20vh; display:block; margin: 0 auto; }
+  #hThrWrap { width: 22vh; height: 0.9vh; background: rgba(255,255,255,0.25); border-radius: 1vh; margin: 0.8vh auto 0; overflow:hidden; }
+  #hThrBar { height: 100%; width: 0; background:#3fd27a; }
+  #hThr { font-size: 2.2vh; margin-top: 0.4vh; }
+  body[data-veh="car"] #horizon, body[data-veh="gps"] #horizon, body[data-veh="gps"] #hThrWrap, body[data-veh="gps"] #hThr,
+  body[data-veh="train"] #horizon, body[data-veh="train"] #hThrWrap, body[data-veh="train"] #hThr { display: none; }
+  #hAddr { left: 3vw; bottom: 4vh; font-size: 2.6vh; max-width: 30vw; }
+  #hWarn { left: 50%; top: 30vh; transform: translateX(-50%); font-size: 6vh; font-weight: 900; color: #ffdd33; letter-spacing: 0.3vh; }
+  #attrib { right: 1.5vw; bottom: 1vh; font-size: 1.4vh; opacity: 0.75; text-align:right; max-width: 45vw; }
+
+  #msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; flex-direction:column; pointer-events:none; }
+  #msgBig { font-size: 9vh; font-weight: 900; color:#ff4d3a; text-shadow: 0 0 10px #000; }
+  #msgSmall { font-size: 3vh; text-shadow: 0 0 6px #000; }
+
+  /* Ihopparning */
+  #pair { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background: rgba(8,20,32,0.82); }
+  #pairBox { display:flex; gap: 5vw; align-items:center; background:#10263a; padding: 4vh 4vw; border-radius: 2vh; box-shadow: 0 1vh 4vh #0008; }
+  #qr { width: 34vh; height: 34vh; background:#fff; border-radius: 1vh; padding: 1vh; box-sizing: border-box; }
+  #pairCode { font-size: 14vh; font-weight: 900; letter-spacing: 1.5vh; font-variant-numeric: tabular-nums; }
+  #pairUrl { font-size: 3vh; color:#9fd0ff; }
+  .pairTxt { font-size: 2.6vh; color:#c9d9e8; max-width: 34vw; line-height: 1.4; }
+  #pairSmall { position:absolute; right: 1.5vw; top: 1.5vh; font-size: 2vh; background: rgba(0,0,0,0.4); padding: 0.6vh 1.2vh; border-radius: 1vh; display:none; }
+  #pairSmall.on { display:block; }
+  #conn { font-size: 2.4vh; margin-top: 2vh; }
+
+  /* Minikarta nere till höger */
+  #bigmapBox { position: fixed; inset: 0; z-index: 30; background: #dfe6d8; }
+  #bigmapBox.hidden { display: none; }
+  #bigmap { width: 100%; height: 100%; display: block; }
+  #bigmapBar { position: absolute; left: 0; right: 0; top: 0; padding: 1.2vh 2vw; font: 600 2.2vh system-ui, sans-serif; color: #fff;
+    background: linear-gradient(#000a, #0000); text-shadow: 0 0.2vh 0.5vh #000; display: flex; gap: 1vw; align-items: baseline; }
+  #bigmapBar .k { margin-left: auto; font-weight: 500; opacity: 0.85; }
+  #minimap { right: 2vw; bottom: 10vh; width: 24vh; height: 24vh; border-radius: 50%; box-shadow: 0 0.4vh 2vh #0007; }
+  /* FPS och testvy */
+  #fps { left: 1vw; top: 50%; font: 1.8vh/1.35 monospace; background: rgba(0,0,0,0.6); padding: 0.8vh 1vh; border-radius: 0.8vh; white-space: pre; display:none; }
+  #debug { left: 50%; top: 16vh; transform: translateX(-50%); width: 46vh; font: 2.1vh/1.5 monospace; background: rgba(0,0,0,0.7); padding: 1.5vh; border-radius: 1vh; display:none; }
+  .bar { position:relative; height: 1.6vh; background:#ffffff22; margin: 0.4vh 0 1vh; border-radius: 0.4vh; }
+  .bar i { position:absolute; top:0; bottom:0; left:50%; background:#2a7fff; }
+  .hidden { display: none !important; }
+
+  /* Spela utan TV: i mobilen ligger styrningen ovanpå spelet (gas till vänster, knappar till höger) */
+  body.solo #pairSmall { display: none !important; }
+  /* Mobilen: spelytan ligger mellan gasreglaget (92 px) och knapparna (64 px), under mobilens list (44 px).
+     Kompakt HUD i spelytans hörn: fart och höjd uppe, karta nere till höger, plats och krediter nere. */
+  body.embedded .big { font-size: 5.2vh; }
+  body.embedded .sub { font-size: 1.9vh; }
+  body.embedded .box { padding: 0.6vh 1.4vh; border-radius: 1vh; background: rgba(0,0,0,0.45); }
+  body.embedded #hLeft { left: 100px; top: 52px; }
+  body.embedded #hRight { right: 72px; top: 52px; }
+  body.embedded #hTop { top: 50px; }
+  body.embedded #hHdg { font-size: 3.4vh; }
+  body.embedded #hMode { font-size: 1.8vh; }
+  body.embedded #hBottom { bottom: 16px; }
+  body.embedded #horizon { width: 15vh; height: 15vh; }
+  body.embedded #hThrWrap, body.embedded #hThr { display: none; }   /* gasen syns på mobilens reglage */
+  body.embedded #minimap { right: 72px; bottom: 16px; width: 24vh; height: 24vh; }
+  body.embedded #hAddr { left: 100px; bottom: 16px; font-size: 2.1vh; max-width: 22vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  body.embedded #attrib { left: 96px; right: 68px; bottom: 1px; max-width: none; font-size: 7px; line-height: 8px; text-align: center; opacity: 0.6;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  body.embedded #hWarn { font-size: 4.5vh; top: 34vh; }
+  body.embedded #fps { left: 100px; }
+  /* Meny när man spelar utan TV på datorn (i mobilen används mobilsidans meny) */
+  #menuBtn { position:absolute; left: 1.5vw; top: 1.5vh; display:none; font: 600 15px system-ui, sans-serif; color:#fff; background: rgba(8,16,24,0.6); border: 1px solid #ffffff33; border-radius: 10px; padding: 8px 14px; cursor: pointer; }
+  body.solo:not(.embedded) #menuBtn { display:block; }
+  body.solo:not(.embedded) { cursor: default; }
+  body.solo:not(.embedded) #hLeft { top: calc(1.5vh + 50px); }
+  #menu { position:absolute; inset:0; background: rgba(6,14,22,0.78); display:flex; justify-content:center; align-items:flex-start; overflow:auto; padding: 4vh 16px; box-sizing:border-box; font-size:15px; }
+  #menuBox { background:#10263a; border-radius: 14px; padding: 16px 20px; width: 100%; max-width: 600px; box-shadow: 0 10px 40px #0008; }
+  #menuBox h2 { margin: 0 0 12px; font-size: 20px; display:flex; justify-content:space-between; align-items:center; gap: 10px; flex-wrap: wrap; }
+  #menuBox h2 span { display:flex; gap: 6px; }
+  #mTabs { display:flex; gap: 2px; margin-bottom: 4px; border-bottom: 1px solid #ffffff22; overflow-x:auto; }
+  #menu #mTabs button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 12px; color:#9fb4c8; white-space: nowrap; }
+  #menu #mTabs button:hover { color:#fff; background: none; }
+  #menu #mTabs button.on { color:#fff; border-bottom-color:#2a7fff; background: none; }
+  .mrow { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap: 6px 12px; padding: 8px 0; border-top: 1px solid #ffffff0d; }
+  #mTabs + div .mrow:first-child, #mRows .mrow:first-child { border-top: 0; }
+  .mrow > label { color:#c9d9e8; }
+  .mseg { display:flex; flex-wrap:wrap; gap: 0; border-radius: 8px; overflow: hidden; border: 1px solid #ffffff22; }
+  #menu .mseg button { border: 0; border-radius: 0; padding: 6px 11px; border-left: 1px solid #ffffff14; }
+  #menu .mseg button:first-child { border-left: 0; }
+  .mfield { display:flex; gap: 6px; flex: 1; min-width: 220px; max-width: 380px; }
+  /* Av/på-reglage */
+  #menu button.sw { width: 46px; height: 26px; padding: 0; border-radius: 13px; position: relative; background:#33485c; border: 0; flex: none; }
+  #menu button.sw::after { content:""; position:absolute; left: 3px; top: 3px; width: 20px; height: 20px; border-radius: 50%; background:#fff; transition: left 0.15s; }
+  #menu button.sw.on { background:#2a7fff; }
+  #menu button.sw.on::after { left: 23px; }
+  .mkeys { width: 100%; border-collapse: collapse; font-size: 14px; margin: 6px 0 10px; }
+  .mkeys td { padding: 5px 0; border-top: 1px solid #ffffff0d; vertical-align: top; }
+  .mkeys td:first-child { color:#9fb4c8; width: 140px; padding-right: 10px; }
+  #menu button { font: inherit; color:#fff; background:#1b3a55; border: 1px solid #ffffff22; border-radius: 8px; padding: 6px 11px; cursor:pointer; }
+  #menu button:hover { background:#24506f; }
+  #menu button.on, #menu button.primary { background:#2a7fff; border-color:#2a7fff; }
+  #menu input { font: inherit; padding: 6px 10px; border-radius: 8px; border: 1px solid #ffffff33; background:#0b1c2b; color:#fff; flex: 1; min-width: 0; }
+  #mResults { width:100%; }
+  .srv { display:flex; justify-content:space-between; gap:10px; padding: 10px 4px; border-top: 1px solid #ffffff14; color:#fff; text-decoration:none; }
+  .srv:hover { background:#ffffff0d; }
+  .srv span { color:#9fb4c8; font-size: 14px; }
+  .srvNote { color:#9fb4c8; font-size: 13px; margin: 10px 0 4px; }
+  #mResults div { padding: 6px 8px; border-radius: 6px; cursor:pointer; color:#cfe6ff; }
+  #mResults div:hover { background:#ffffff14; }
+  .mnote { font-size: 13px; color:#9fb4c8; line-height: 1.5; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div class="hud box" id="hLeft"><div class="big" id="hSpeed">0</div><div class="sub" id="hSpeedSub">km/h</div></div>
+<div class="hud box" id="hRight"><div class="big" id="hAlt">0</div><div class="sub" id="hAltSub">m ö.h.</div></div>
+<div class="hud" id="hTop"><div id="hHdg">N 000°</div><div id="hMode"></div></div>
+<div class="hud" id="hBottom"><canvas id="horizon" width="160" height="160"></canvas><div id="hThrWrap"><div id="hThrBar"></div></div><div id="hThr"></div></div>
+<div class="hud box" id="hAddr"></div>
+<div class="hud" id="hWarn"></div>
+<div class="hud" id="attrib">Höjddata: Mapterhorn (Lantmäteriet m.fl.), AWS Terrain Tiles · Flygbilder: Sentinel-2 cloudless – s2maps.eu av EOX IT Services GmbH (modifierade Copernicus Sentinel-data 2020) · Byggnader & adresser: © OpenStreetMap-bidragsgivare</div>
+
+<div id="msg"><div id="msgBig"></div><div id="msgSmall"></div></div>
+
+<canvas class="hud" id="minimap"></canvas>
+<div id="bigmapBox" class="hidden"><canvas id="bigmap"></canvas>
+  <div id="bigmapBar">🗺 Karta · <span id="bigmapAddr"></span><span class="k">M / Esc stäng · + / − eller scrollhjul zoomar</span></div></div>
+<div class="hud" id="fps"></div>
+<div class="hud" id="debug"></div>
+
+<div id="pairSmall"></div>
+<div id="pair">
+  <div id="pairBox">
+    <img id="qr" alt="QR-kod">
+    <div>
+      <div class="pairTxt">Öppna på mobilen:</div>
+      <div id="pairUrl">…</div>
+      <div class="pairTxt" style="margin-top:2vh">eller skanna QR-koden – och ange rumskoden</div>
+      <div id="pairCode">····</div>
+      <div id="conn">Ansluter till servern…</div>
+      <div class="pairTxt" style="margin-top:2vh; font-size:1.9vh">Tangentbord: piltangenter/WASD styr (håll Shift = snabbare) · Q/E gas (flyg) · E/Q stig/sjunk, A/D åt sidan, ←/→ eller Z/X gir (helikopter) · mellanslag broms · 1 flyg · 2 bil · 3 GPS · 4 helikopter · 5 tåg (T nästa) · H flyghastighet · M karta · N minikarta · C kamera · R omstart · F FPS · G testvy · L marken · K kvalitet · V siktavstånd · P dölj denna ruta</div>
+    </div>
+  </div>
+</div>
+
+<button id="menuBtn">☰ Meny</button>
+<div id="menu" class="hidden">
+  <div id="menuBox">
+    <h2>Inställningar <span><button id="mReset" title="Starta om (R)">↺ Omstart</button> <button id="mCam" title="Byt kamera (C)">🎥</button> <button id="mFull" title="Helskärm">⛶</button> <button id="mClose" class="primary">Spela (Esc)</button></span></h2>
+    <div id="mTabs"></div>
+    <div id="mPlay">
+      <div class="mrow"><label>Startplats</label><div class="mfield"><input id="mSearch" type="search" placeholder="Sök plats, t.ex. Kiruna…" autocomplete="off"><button id="mSearchBtn">Sök</button></div><div id="mResults"></div></div>
+      <div class="mrow"><label>Ditt namn</label><div class="mfield"><input id="mName" type="text" maxlength="20" placeholder="Visas för andra spelare" autocomplete="nickname"></div></div>
+    </div>
+    <div id="mRows"></div>
+    <div id="mSrv" class="hidden"></div>
+    <div id="mHelp" class="hidden">
+      <table class="mkeys">
+        <tr><td>Styra</td><td>Piltangenter / WASD (håll Shift = snabbare)</td></tr>
+        <tr><td>Gas (flyg)</td><td>Q / E</td></tr>
+        <tr><td>Helikopter</td><td>E / Q stig–sjunk · A / D åt sidan · ← / → eller Z / X gir</td></tr>
+        <tr><td>Broms</td><td>Mellanslag</td></tr>
+        <tr><td>Fordon</td><td>1 flyg · 2 bil · 3 GPS · 4 helikopter · 5 tåg</td></tr>
+        <tr><td>Tåg</td><td>T nästa tåg · C utifrån/loket</td></tr>
+        <tr><td>Kamera / omstart</td><td>C / R</td></tr>
+        <tr><td>Kartor</td><td>N minikarta · M stor karta · + / − zoom</td></tr>
+        <tr><td>Meny</td><td>Esc</td></tr>
+      </table>
+      <div class="mnote">På mobilen: välj ”Spela på mobilen” på startsidan, så styr du med gyrot.</div>
+    </div>
+  </div>
+</div>
+
+<script src="js/voice.js"></script>
+<script src="js/servers.js"></script>
+<script type="module" src="js/tv/main.js"></script>
+</body>
+</html>
