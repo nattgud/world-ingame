@@ -73,6 +73,19 @@ Alla servrar visas under fliken **Servrar** i spelets meny, med huvudservern fö
 
 Utan `PUBLIC_URL` syns servern inte i listan, men du kan ändå bläddra bland de andra.
 
+## Status för tjänsterna (felsökning)
+
+Under **Servrar & status** i menyn visas varje extern tjänst som spelet använder: höjddata, flygbilder,
+byggnader, väder, flygplan, tåg, fartyg och träd. Samma uppgifter finns som JSON på `/api/status`.
+
+- **Grön:** senaste anropet lyckades.
+- **Röd:** senaste anropet misslyckades, med orsak. Det kan t.ex. vara *gränsen nådd (HTTP 429)*,
+  *nekad, kontrollera nyckeln* eller *svarar inte*.
+- **Gul:** pausad efter för många anrop. Servern försöker igen själv.
+- **Grå:** avstängd, för att nyckeln saknas, eller inte använd än.
+
+Siffrorna räknas från när servern startade. Håll musen över en rad för att se antalet anrop och senaste felet.
+
 ## Docker (valfritt)
 
 ```bash

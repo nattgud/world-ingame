@@ -766,7 +766,7 @@ const MENU_TABS = [
     ['mapZoom', 'Kartans zoom', MAP_ZOOM.map((z) => [z[0], z[1]])],
     ['fps', 'FPS-mätare', ONOFF],
   ]],
-  ['srv', 'Servrar', []],
+  ['srv', 'Servrar & status', []],
   ['help', 'Tangenter', []],
 ];
 let menuTab = 'play';

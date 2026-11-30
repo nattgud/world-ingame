@@ -25,5 +25,41 @@ window.showServers = function (el, page) {
     gh.textContent = 'github.com/nattgud/flyg-och-kor';
     p.appendChild(gh);
     el.appendChild(p);
+    var st = document.createElement('div');
+    el.appendChild(st);
+    window.showStatus(st);
   }).catch(function () { el.textContent = 'Kunde inte hämta serverlistan.'; });
+};
+
+// Status för de externa tjänsterna (API:erna) på den här servern, för felsökning.
+window.showStatus = function (el) {
+  function ago(s) { return s == null ? '' : s < 60 ? s + ' s sedan' : s < 3600 ? Math.round(s / 60) + ' min sedan' : Math.round(s / 3600) + ' h sedan'; }
+  var COL = { ok: '#4caf50', fel: '#f44336', pausad: '#ffb300', av: '#78909c', 'oanvänd': '#78909c' };
+  el.textContent = 'Hämtar status…';
+  fetch('api/status').then(function (r) { return r.json(); }).then(function (j) {
+    el.textContent = '';
+    var h = document.createElement('h3');
+    h.className = 'stHead';
+    h.textContent = 'Tjänster på den här servern';
+    el.appendChild(h);
+    j.apis.forEach(function (a) {
+      var row = document.createElement('div');
+      row.className = 'srv';
+      row.title = a.ok + ' lyckade, ' + a.err + ' misslyckade anrop' + (a.lastMsg ? '\nSenaste fel (' + ago(a.lastErr) + '): ' + a.lastMsg : '');
+      var name = document.createElement('b');
+      var dot = document.createElement('i');
+      dot.className = 'stDot'; dot.style.background = COL[a.state] || '#78909c';
+      name.appendChild(dot); name.appendChild(document.createTextNode(a.name));
+      var info = document.createElement('span');
+      info.textContent = a.state === 'ok' ? 'ok · ' + ago(a.lastOk) + (a.err ? ' · ' + a.err + ' fel' : '')
+        : a.state === 'oanvänd' ? 'inte använd än'
+        : a.note + (a.lastErr != null && a.state !== 'av' ? ' · ' + ago(a.lastErr) : '');
+      row.appendChild(name); row.appendChild(info);
+      el.appendChild(row);
+    });
+    var p = document.createElement('p');
+    p.className = 'srvNote';
+    p.textContent = 'Räknas sedan servern startade (' + ago(j.uptime).replace(' sedan', '') + '). Grön = fungerar, röd = senaste anropet misslyckades, gul = pausad för många anrop, grå = av eller inte använd.';
+    el.appendChild(p);
+  }).catch(function () { el.textContent = 'Kunde inte hämta status.'; });
 };

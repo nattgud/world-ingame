@@ -78,7 +78,9 @@ async function upFetch(url, opts) {
   } else st.active++;
   try {
     st.calls = (st.calls || 0) + 1;
-    const r = await fetch(url, opts);
+    let r;
+    try { r = await fetch(url, opts); } catch (e) { apiNote(url, false, e.name === 'TimeoutError' ? 'svarar inte (timeout)' : 'nås inte (' + (e.cause && e.cause.code || e.message) + ')'); throw e; }
+    apiNote(url, r.ok || r.status === 404 || r.status === 204, r.status === 429 ? 'gränsen nådd (HTTP 429)' : r.status === 401 || r.status === 403 ? 'nekad, kontrollera nyckeln (HTTP ' + r.status + ')' : 'HTTP ' + r.status);
     if (r.status === 429 || r.status === 503) {
       const ra = parseFloat(r.headers.get('retry-after'));
       st.strikes++;
@@ -91,6 +93,57 @@ async function upFetch(url, opts) {
     const next = st.queue.shift();
     if (next) next(); else st.active--;
   }
+}
+
+// ---------------------------------------------------------------------------
+// API-status: senaste lyckade och misslyckade anrop per extern tjänst (visas i menyn under "Status")
+// ---------------------------------------------------------------------------
+const API_NAMES = [
+  [/^s3\.amazonaws\.com$/, 'Höjd (AWS Terrain Tiles)'],
+  [/mapterhorn\.com$/, 'Höjd (Mapterhorn)'],
+  [/lantmateriet\.se$/, 'Flygbilder Sverige (Lantmäteriet)'],
+  [/virtualearth\.net$/, 'Flygbilder (Bing)'],
+  [/arcgisonline\.com$/, 'Flygbilder (Esri)'],
+  [/eox\.at$/, 'Satellit 10 m (EOX)'],
+  [/^tile\.openstreetmap\.org$/, 'Karta (OpenStreetMap)'],
+  [/openfreemap\.org$/, 'Byggnader och vägar (OpenFreeMap)'],
+  [/overturemaps\.org$/, 'Byggnader (Overture)'],
+  [/overpass|maps\.mail\.ru/, 'Overpass (OSM-data, reserv)'],
+  [/^nominatim\./, 'Adresser och sök (Nominatim)'],
+  [/open-meteo\.com$/, 'Väder (Open-Meteo)'],
+  [/met\.no$/, 'Väder (MET Norway)'],
+  [/adsb\.fi$/, 'Flygplan (adsb.fi)'],
+  [/adsb\.lol$/, 'Flygplan (adsb.lol)'],
+  [/trafikverket\.se$/, 'Tåg (Trafikverket)'],
+  [/aisstream\.io$/, 'Fartyg (AISStream)'],
+  [/dataforgood-fb-data/, 'Träd (Meta trädhöjd)'],
+];
+const apiStat = new Map();         // namn -> { ok, err, lastOk, lastErr, msg, host }
+for (const [, n] of API_NAMES) apiStat.set(n, { ok: 0, err: 0, lastOk: 0, lastErr: 0, msg: '', hosts: new Set() });
+function apiNote(url, ok, msg) {
+  let h;
+  try { h = new URL(url).hostname; } catch (e) { h = String(url); }
+  const hit = API_NAMES.find(([re]) => re.test(h));
+  const name = hit ? hit[1] : h;
+  let st = apiStat.get(name);
+  if (!st) apiStat.set(name, st = { ok: 0, err: 0, lastOk: 0, lastErr: 0, msg: '', hosts: new Set() });
+  st.hosts.add(h);
+  if (ok) { st.ok++; st.lastOk = Date.now(); } else { st.err++; st.lastErr = Date.now(); st.msg = String(msg || 'fel').slice(0, 160); }
+}
+function handleApiStatus(res) {
+  const now = Date.now(), list = [];
+  for (const [name, st] of apiStat) {
+    let state = st.lastErr > st.lastOk ? 'fel' : st.lastOk ? 'ok' : 'oanvänd';
+    let note = state === 'fel' ? st.msg : '';
+    const paused = [...st.hosts].some((h) => { const hs = hosts.get(/virtualearth.net$/.test(h) ? 'virtualearth.net' : h); return hs && hs.pauseUntil > now; });
+    if (paused) { state = 'pausad'; note = 'för många anrop, väntar' + (st.msg ? ' · ' + st.msg : ''); }
+    if (name === 'Fartyg (AISStream)' && !AIS_KEY) { state = 'av'; note = 'ingen nyckel (AISSTREAM_KEY)'; }
+    if (name === 'Tåg (Trafikverket)' && !TRV_KEY) { state = 'av'; note = 'ingen nyckel (TRAFIKVERKET_KEY)'; }
+    list.push({ name, state, note, ok: st.ok, err: st.err,
+      lastOk: st.lastOk ? Math.round((now - st.lastOk) / 1000) : null,
+      lastErr: st.lastErr ? Math.round((now - st.lastErr) / 1000) : null, lastMsg: st.msg });
+  }
+  sendJson(res, 200, { uptime: Math.round(process.uptime()), apis: list });
 }
 
 const PUBLIC = path.join(__dirname, 'public');
@@ -187,6 +240,7 @@ function serveStatic(req, res, pathname, search) {
     return res.end();
   }
   // Hälsokontroll för deploy-skriptet
+  if (pathname === '/api/status') return handleApiStatus(res);
   if (pathname === '/health') return sendJson(res, 200, { ok: true, game: 'flyg-och-kor', rooms: rooms.size, players: players.size, prefetchQueue: [...prefetch.players.values()].reduce((n, st) => n + st.jobs.length, 0), prefetched: prefetch.done, bgFetched: prefetch.bgDone, prefetchPlayers: [...prefetch.players.values()].map((st) => ({ level: st.level, reach: Math.round(Math.min(BG_MAX_REACH, st.view * 1.5 ** st.level)), fetched: st.fetched, queued: st.jobs.length })), cacheMB: Math.round(cacheBytes / 1048576), meta: metaStats, hosts: Object.fromEntries([...hosts].map(([h, st]) => [h, { active: st.active, queued: st.queue.length, paused: Math.max(0, Math.round((st.pauseUntil - Date.now()) / 1000)), refused: st.refused, calls: st.calls || 0 }])) });
   for (const [prefix, dir] of STATIC_ROOTS) {
     if (!pathname.startsWith(prefix)) continue;
@@ -1809,15 +1863,23 @@ function aisConnect() {
   const ws = new WsClient('wss://stream.aisstream.io/v0/stream', { headers: { 'User-Agent': USER_AGENT } });
   aisWs = ws; aisBoxesKey = '';
   ws.on('open', () => { aisFails = 0; aisSubscribe(); });
-  ws.on('message', (buf) => { try { aisMessage(JSON.parse(buf.toString())); } catch (e) { /* trasigt meddelande */ } });
+  let aisGot = false;
+  ws.on('message', (buf) => {
+    try {
+      const m = JSON.parse(buf.toString());
+      if (m.error) return apiNote('wss://stream.aisstream.io', false, String(m.error));
+      if (!aisGot) { aisGot = true; apiNote('wss://stream.aisstream.io', true); }
+      aisMessage(m);
+    } catch (e) { /* trasigt meddelande */ }
+  });
   const done = () => {
     if (aisWs !== ws) return;
     aisWs = null;
     aisFails++;
     aisRetryAt = Date.now() + Math.min(300000, 5000 * 2 ** Math.min(6, aisFails - 1));
   };
-  ws.on('close', done);
-  ws.on('error', () => { done(); try { ws.terminate(); } catch (e) { /* redan stängd */ } });
+  ws.on('close', (code) => { if (aisWs === ws && code !== 1000) apiNote('wss://stream.aisstream.io', false, 'anslutningen stängdes (kod ' + code + ')'); done(); });
+  ws.on('error', (e) => { apiNote('wss://stream.aisstream.io', false, 'nås inte (' + (e.code || e.message) + ')'); done(); try { ws.terminate(); } catch (e) { /* redan stängd */ } });
 }
 function aisMessage(m) {
   const md = m.MetaData || {}, msg = m.Message || {};
@@ -1913,6 +1975,7 @@ async function trvPoll() {
     trvLast = Date.now();
   } catch (e) {
     console.warn('Tåg:', e.message);
+    apiNote('https://api.trafikinfo.trafikverket.se', false, e.message.replace(/^Trafikverket: /, ''));
     trvErrAt = Date.now() + 30000;
   } finally { trvBusy = false; }
 }
@@ -1986,7 +2049,11 @@ function treeFile(x, y) { return path.join(CACHE_DIR, 'trees', String(TREE_Z), S
 async function buildTreeBand(x, y) {
   const qx = x >> 6, qy = y >> 6, row = y & 63;
   if (fs.existsSync(treeFile(x, y))) return;      // en annan förfrågan hann göra bandet
-  const r = await runTreeJob(CHM_BASE + quadKey(9, qx, qy) + '.tif', row);
+  let r;
+  try { r = await runTreeJob(CHM_BASE + quadKey(9, qx, qy) + '.tif', row); apiNote(CHM_BASE, true); } catch (e) {
+    if (!/404|not found/i.test(e.message)) apiNote(CHM_BASE, false, e.message);
+    throw e;
+  }
   if (r.bufs) console.log('Träd: band', qx, y, 'klart på', r.ms, 'ms');
   for (let i = 0; i < 64; i++) {
     await saveBuffer(treeFile(qx * 64 + i, y), r.bufs ? Buffer.from(r.bufs[i]) : Buffer.alloc(0));
