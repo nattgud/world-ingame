@@ -31,6 +31,9 @@ Spelet fungerar utan nycklar, men då visas inga fartyg och inga tåg. Båda nyc
 2. Öppna **API Keys** och skapa en ny nyckel.
 3. Kopiera nyckeln.
 
+AISStream visar bara fartyg där frivilliga har mottagare på land. Täckningen är god i t.ex. Europa och USA,
+men på vissa platser (t.ex. Bahamas) syns inga fartyg alls.
+
 **Tåg – Trafikverket** (bara Sverige)
 1. Gå till https://api.trafikinfo.trafikverket.se och välj **Registrera** / skapa konto.
 2. Bekräfta e-posten och logga in.

@@ -35,7 +35,7 @@ window.showServers = function (el, page) {
 window.showStatus = function (el) {
   function ago(s) { return s == null ? '' : s < 60 ? s + ' s sedan' : s < 3600 ? Math.round(s / 60) + ' min sedan' : Math.round(s / 3600) + ' h sedan'; }
   var COL = { ok: '#4caf50', fel: '#f44336', pausad: '#ffb300', av: '#78909c', 'oanvänd': '#78909c' };
-  el.textContent = 'Hämtar status…';
+  if (!el.firstChild) el.textContent = 'Hämtar status…';
   fetch('api/status').then(function (r) { return r.json(); }).then(function (j) {
     el.textContent = '';
     var h = document.createElement('h3');
@@ -51,7 +51,7 @@ window.showStatus = function (el) {
       dot.className = 'stDot'; dot.style.background = COL[a.state] || '#78909c';
       name.appendChild(dot); name.appendChild(document.createTextNode(a.name));
       var info = document.createElement('span');
-      info.textContent = a.state === 'ok' ? 'ok · ' + ago(a.lastOk) + (a.err ? ' · ' + a.err + ' fel' : '')
+      info.textContent = a.state === 'ok' ? 'ok · ' + ago(a.lastOk) + (a.count != null ? ' · ' + a.count + (a.name.indexOf('Fartyg') === 0 ? ' fartyg' : ' tåg') + ' kända' : '') + (a.err ? ' · ' + a.err + ' fel' : '')
         : a.state === 'oanvänd' ? 'inte använd än'
         : a.note + (a.lastErr != null && a.state !== 'av' ? ' · ' + ago(a.lastErr) : '');
       row.appendChild(name); row.appendChild(info);
@@ -59,7 +59,11 @@ window.showStatus = function (el) {
     });
     var p = document.createElement('p');
     p.className = 'srvNote';
-    p.textContent = 'Räknas sedan servern startade (' + ago(j.uptime).replace(' sedan', '') + '). Grön = fungerar, röd = senaste anropet misslyckades, gul = pausad för många anrop, grå = av eller inte använd.';
+    p.textContent = 'Uppdateras var 10:e sekund. Fartyg visas bara där AISStream har mottagare. Räknas sedan servern startade (' + ago(j.uptime).replace(' sedan', '') + '). Grön = fungerar, röd = senaste anropet misslyckades, gul = pausad för många anrop, grå = av eller inte använd.';
     el.appendChild(p);
-  }).catch(function () { el.textContent = 'Kunde inte hämta status.'; });
+  }).catch(function () { el.textContent = 'Kunde inte hämta status.'; }).then(function () {
+    // Uppdatera så länge listan syns
+    clearTimeout(el._stT);
+    el._stT = setTimeout(function () { if (el.isConnected && el.offsetParent) window.showStatus(el); }, 10000);
+  });
 };
