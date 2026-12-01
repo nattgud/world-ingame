@@ -16,7 +16,7 @@ import { Trees } from './trees.js';
 import { FarForest } from './farforest.js';
 import { Minimap, BigMap } from './minimap.js';
 import { Plane, PLANE_MODES } from './plane.js';
-import { Car } from './car.js';
+import { Car, POWER as CAR_POWER, FMAX as CAR_FMAX, DRAG as CAR_DRAG } from './car.js';
 import { Heli } from './heli.js';
 import { makePlane, makeCar, makeHeli, makeBlob, makeBoom, makeAirliner } from './models.js';
 import { Hud } from './hud.js';
@@ -1129,6 +1129,23 @@ function trainHud() {
 
 // Inställningar som en modd har låst (t.ex. fordonet när tredje-person är på): nyckel -> skäl som visas
 const lockedSettings = new Map();
+// Bilens färg och motor (moddar kan ge olika bilar olika egenskaper)
+const CAR_BASE = [0.15, 0.4, 0.85];
+let carColor = CAR_BASE;
+function setCarSpec(spec) {
+  const sp = spec || {};
+  const col = sp.color || CAR_BASE, c = carMesh.geometry && carMesh.geometry.getAttribute('color');
+  if (c && col !== carColor) {
+    const f = carColor;
+    for (let i = 0; i < c.count; i++) {
+      const sh = c.getX(i) / f[0];
+      if (sh > 0.3 && sh < 1.05 && Math.abs(c.getY(i) - f[1] * sh) < 0.01 && Math.abs(c.getZ(i) - f[2] * sh) < 0.01) c.setXYZ(i, col[0] * sh, col[1] * sh, col[2] * sh);
+    }
+    c.needsUpdate = true;
+    carColor = col;
+  }
+  car.power = sp.power || CAR_POWER; car.fmax = sp.fmax || CAR_FMAX; car.drag = sp.drag || CAR_DRAG;
+}
 function lockSetting(k, why) {
   if (why) lockedSettings.set(k, String(why)); else lockedSettings.delete(k);
   sendState();
@@ -1604,6 +1621,7 @@ const modHost = new ModHost(BASE, {
     showMsg, showBoom,
     setSetting: (k, v) => setSetting(k, v, true),     // moddar får ändra även låsta inställningar
     lockSetting,                                       // lockSetting(nyckel, 'skäl') låser, lockSetting(nyckel) låser upp
+    setCarSpec,                                        // setCarSpec({ color:[r,g,b], power, fmax, drag }) – bilens färg/motor, null = standard
     // Andra spelare: [{ id, name, lat, lon }] (serverns lista över alla, annars de som syns i närheten)
     players() {
       const out = [];

@@ -26,9 +26,23 @@ export default function (game) {
   const CAR_TILE_R = 1500;                //   – bilar (vägdata) bara närmare
 
   // --- Modeller i flera färger -----------------------------------------------------------------
+  // Bilmodeller: färg, motor (W), max dragkraft (N), luftmotstånd och hur vanliga de är. Ju snabbare, desto ovanligare.
+  const CARS = [
+    { name: 'brun', color: [0.4, 0.26, 0.15], power: 75000, fmax: 5200, drag: 0.46, w: 30 },
+    { name: 'grå', color: [0.55, 0.57, 0.6], power: 120000, fmax: 7000, drag: 0.42, w: 22 },
+    { name: 'gul', color: [0.9, 0.75, 0.15], power: 120000, fmax: 7000, drag: 0.42, w: 22 },
+    { name: 'grön', color: [0.12, 0.45, 0.2], power: 150000, fmax: 8800, drag: 0.42, w: 6 },
+    { name: 'röd', color: [0.7, 0.1, 0.1], power: 150000, fmax: 8800, drag: 0.42, w: 6 },
+    { name: 'blå', color: [0.15, 0.4, 0.85], power: 150000, fmax: 8800, drag: 0.42, w: 6 },
+    { name: 'vit', color: [0.9, 0.9, 0.92], power: 165000, fmax: 6500, drag: 0.36, w: 3.5 },
+    { name: 'svart', color: [0.08, 0.08, 0.09], power: 220000, fmax: 10500, drag: 0.38, w: 1.2 },
+  ];
+  const CAR_W = CARS.reduce((a, c) => a + c.w, 0);
+  const pickCar = (x) => { x *= CAR_W; for (let i = 0; i < CARS.length; i++) { x -= CARS[i].w; if (x < 0) return i; } return 0; };
+  let playerCar = 1;                   // spelarens bil börjar som en vanlig grå
   const BODY = { car: [0.15, 0.4, 0.85], plane: [0.85, 0.15, 0.12], heli: [0.92, 0.72, 0.1] };
   const COLORS = {
-    car: [[0.9, 0.9, 0.92], [0.08, 0.08, 0.09], [0.62, 0.64, 0.68], [0.7, 0.1, 0.1], [0.12, 0.2, 0.45], [0.15, 0.4, 0.85], [0.35, 0.36, 0.38], [0.85, 0.85, 0.8]],
+    car: CARS.map((c) => c.color),
     plane: [[0.85, 0.15, 0.12], [0.15, 0.35, 0.75], [0.92, 0.92, 0.94]],
     heli: [[0.92, 0.72, 0.1], [0.85, 0.15, 0.12], [0.15, 0.2, 0.3]],
     jet: [[0.12, 0.25, 0.55], [0.75, 0.1, 0.12], [0.1, 0.45, 0.3]],
@@ -221,7 +235,7 @@ export default function (game) {
     const put = (x, z, yaw) => {
       if (!free(x, z)) return;
       const k = cell(x, z); (grid.get(k) || grid.set(k, []).get(k)).push([x, z]);
-      out.push({ id: t.k + '/c' + n++, kind: 'car', v: Math.floor(r() * COLORS.car.length), lx: x, lz: z, yaw });
+      out.push({ id: t.k + '/c' + n++, kind: 'car', v: pickCar(r()), lx: x, lz: z, yaw });
     };
     const segs = [];                     // alla vägar (meter), för att inte ställa bilar på vägen
     for (const l of roads) {
@@ -395,10 +409,17 @@ export default function (game) {
       return h;
     },
     despawn(h) { dyn.delete(h); },
+    // Bilarnas egenskaper: carSpec(variant) → { name, color, power, fmax, drag }
+    carSpec: (v) => CARS[(v | 0) % CARS.length],
+    // Spelarens bil: drive(variant) ger den färg och motor, playerCar = nuvarande variant
+    drive(v) { playerCar = (v | 0) % CARS.length; if (game.setCarSpec) game.setCarSpec(CARS[playerCar]); },
+    get playerCar() { return playerCar; },
   };
+
+  if (game.setCarSpec) game.setCarSpec(CARS[playerCar]);
 
   return {
     api,
-    stop() { for (const p of allPools()) p.dispose(); tiles.clear(); dyn.clear(); },
+    stop() { if (game.setCarSpec) game.setCarSpec(null); for (const p of allPools()) p.dispose(); tiles.clear(); dyn.clear(); },
   };
 }

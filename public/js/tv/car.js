@@ -13,9 +13,9 @@ import * as THREE from '../../lib/three/three.module.js';
 const G = 9.81;
 const MASS = 1350;           // kg
 const WHEELBASE = 2.6;       // m
-const POWER = 120000;        // W (≈160 hk)
-const FMAX = 7000;           // N, max dragkraft
-const DRAG = 0.42;           // 0.5 · ρ · Cd · A
+export const POWER = 120000;        // W (≈160 hk)
+export const FMAX = 7000;           // N, max dragkraft
+export const DRAG = 0.42;           // 0.5 · ρ · Cd · A
 const ROLL = 0.015;          // rullmotstånd
 const MU = 1.0;              // däckfriktion (torr asfalt)
 const BRAKE = 9.5;           // m/s² vid full broms
@@ -40,6 +40,7 @@ export class Car {
     this.crashReason = '';
     this.spinVel = 0;           // snurr efter en krock (rad/s, positiv = vänster), dämpas av däcken
     this.damage = 0;            // 0..100 % skador – minskar motorkraften
+    this.power = POWER; this.fmax = FMAX; this.drag = DRAG;   // kan ändras per bil (setCarSpec)
   }
 
   reset(x, y, z, heading) {
@@ -86,7 +87,7 @@ export class Car {
       let engine = 0, brake = inp.brake ? 1 : 0;
       if (t > 0.02) {
         if (vf < -0.5) brake = Math.max(brake, t);                       // gas medan bilen backar = broms
-        else engine = t * Math.min(FMAX, POWER / Math.max(Math.abs(vf), 1)) * (1 - this.damage * 0.004);   // skadad bil: upp till 40 % svagare
+        else engine = t * Math.min(this.fmax, this.power / Math.max(Math.abs(vf), 1)) * (1 - this.damage * 0.004);   // skadad bil: upp till 40 % svagare
       } else if (t < -0.02) {
         if (vf > 0.5) brake = Math.max(brake, -t);                       // dra ned = broms
         else if (vf > -REV_MAX) engine = t * 3500;                       // stillastående: back
@@ -94,7 +95,7 @@ export class Car {
       this.braking = brake > 0.05;
       // Motorbroms när man släpper gasen (annars rullar bilen hundratals meter efter en smäll)
       const coast = Math.abs(t) < 0.02 ? 0.45 : 0;
-      let aLong = engine / MASS - Math.sign(vf) * (DRAG * vf * vf / MASS + ROLL * G + coast);
+      let aLong = engine / MASS - Math.sign(vf) * (this.drag * vf * vf / MASS + ROLL * G + coast);
 
       // --- Sidled: däcken försöker ta bort sidfarten ---
       let aLat = -vl * 14;
@@ -106,7 +107,7 @@ export class Car {
       if (total > grip) {
         const k = grip / total;
         aLat *= k; aBrake *= k;
-        if (engine) aLong = (engine / MASS) * k - Math.sign(vf) * (DRAG * vf * vf / MASS + ROLL * G);
+        if (engine) aLong = (engine / MASS) * k - Math.sign(vf) * (this.drag * vf * vf / MASS + ROLL * G);
         this.sliding = Math.min(1, this.sliding + dt * 4);
       } else {
         this.sliding = Math.max(0, this.sliding - dt * 2.5);

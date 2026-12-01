@@ -151,8 +151,9 @@ export default function (game) {
       }
       if (best) {
         // Det gamla fordonet blir parkerat där det står, det nya tas från parkeringen
-        if (!game.wrecked) F.park(game.kind === 'plane' ? (game.settings.planeMode === 'slow' ? 'plane' : 'jet') : game.kind, v.pos.x, v.pos.z, vehYaw());
+        if (!game.wrecked) F.park(game.kind === 'plane' ? (game.settings.planeMode === 'slow' ? 'plane' : 'jet') : game.kind, v.pos.x, v.pos.z, vehYaw(), game.kind === 'car' ? F.playerCar : 0);
         F.take(best.id);
+        if (best.kind === 'car' && F.drive) F.drive(best.variant);
         quiet = true;
         const kind = best.kind === 'jet' ? 'plane' : best.kind;
         if (best.kind === 'jet' && game.settings.planeMode === 'slow') game.setSetting('planeMode', 'jet');
