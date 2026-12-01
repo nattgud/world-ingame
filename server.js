@@ -1861,7 +1861,9 @@ async function handleWeather(res, lat, lon) {
         if (!d) throw new Error('met.no: ingen prognos');
         const f = (v) => (isFinite(v) ? Math.round(v) / 100 : 0);
         return { low: f(d.cloud_area_fraction_low), mid: f(d.cloud_area_fraction_medium), high: f(d.cloud_area_fraction_high),
-          total: f(d.cloud_area_fraction), fog: f(d.fog_area_fraction), windDir: d.wind_from_direction || 0, wind: d.wind_speed || 0,
+          total: f(d.cloud_area_fraction), fog: f(d.fog_area_fraction),
+          // Regn (mm kommande timme): 0..1, 1,5 mm/h = fullt regnväder
+          rain: Math.min(1, ((best.data.next_1_hours && best.data.next_1_hours.details && best.data.next_1_hours.details.precipitation_amount) || 0) / 1.5), windDir: d.wind_from_direction || 0, wind: d.wind_speed || 0,
           // Molnbas (m ö.h.): cumulusbasen ligger ~125 m per grad mellan temperatur och daggpunkt över marken
           base: isFinite(d.air_temperature) && isFinite(d.dew_point_temperature)
             ? Math.round(((j.geometry && j.geometry.coordinates && j.geometry.coordinates[2]) || 0) + Math.max(250, Math.min(2500, 125 * (d.air_temperature - d.dew_point_temperature))))

@@ -64,7 +64,7 @@ const EMBEDDED = window.self !== window.top;
 const SETTINGS_KEY = SOLO ? 'soloSettings' : 'tvSettings';
 if (SOLO) document.body.classList.add('solo');
 if (EMBEDDED) document.body.classList.add('embedded');
-const settings = { vehicle: 'plane', planeMode: 'jet', quality: 'high', autoq: '1', view: '10', far: '1', trees: '1', live: '1', roadLayer: '0', time: 'cycle', name: '', pcVoice: '0', pcStt: '0', sound: '1', minimap: '1', mapZoom: '1', look: 'photo', fps: '0', debug: '0', start: DEFAULT_START };
+const settings = { vehicle: 'plane', planeMode: 'jet', quality: 'high', autoq: '1', view: '10', far: '1', trees: '1', live: '1', roadLayer: '0', time: 'cycle', weather: 'real', name: '', pcVoice: '0', pcStt: '0', sound: '1', minimap: '1', mapZoom: '1', look: 'photo', fps: '0', debug: '0', start: DEFAULT_START };
 if (SOLO && EMBEDDED) { settings.quality = 'medium'; settings.view = '6'; }
 try { Object.assign(settings, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch (e) { /* ignorera */ }
 document.body.dataset.veh = settings.vehicle;      // rätt HUD för fordonet redan från start (hud.js håller den aktuell)
@@ -298,6 +298,7 @@ const lights = new StreetLights(scene, terrain);
 const farLights = new FarLights(scene, terrain);
 const signs = new SpeedSigns(scene, terrain);
 const clouds = new Clouds(scene);
+clouds.setMode(settings.weather);
 const live = new LiveTraffic(scene, terrain);
 live.setEnabled(settings.live !== '0' || settings.vehicle === 'train');
 const cloudSky = new THREE.Color();
@@ -804,6 +805,7 @@ const MENU_TABS = [
     ['vehicle', 'Fordon', [['plane', '✈ Flyg'], ['car', '🚗 Bil'], ['heli', '🚁 Heli'], ['gps', '📍 GPS'], ['train', '🚆 Tåg']]],
     ['planeMode', 'Flyghastighet', [['slow', 'Sportplan'], ['jet', 'Jet'], ['super', 'Överljud'], ['extreme', 'Extrem']]],
     ['time', 'Tid på dygnet', [['cycle', 'Dygnsrytm'], ['real', 'Klockan'], ['day', 'Dag'], ['night', 'Natt']]],
+    ['weather', 'Väder', [['real', 'Verkligt'], ['sun', 'Soligt'], ['cloudy', 'Molnigt'], ['rain', 'Regnigt']]],
     ['live', 'Riktiga plan, fartyg, tåg', ONOFF],
   ]],
   ['gfx', 'Grafik', [
@@ -1187,6 +1189,7 @@ function setSetting(k, v, force) {
   else if (k === 'autoq') setAutoLevel(0, performance.now());
   else if (k === 'quality' || k === 'look' || k === 'view' || k === 'far' || k === 'trees' || k === 'roadLayer') applyQuality();
   else if (k === 'time') lastLight = 0;
+  else if (k === 'weather') { clouds.setMode(v); lastLight = 0; }
   else if (k === 'live') live.setEnabled(v !== '0' || settings.vehicle === 'train');
   else if (k === 'name') sendName();
   else if (k === 'pcVoice') { if (v === '1') startPcVoice(); else if (pcCap) pcCap.stop(); }

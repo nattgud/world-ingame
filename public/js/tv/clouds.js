@@ -140,11 +140,19 @@ void main() {
   gl_FragColor = vec4(mix(uBase, uTop, smoothstep(0.3, 0.9, n)), a);
 }`;
 
+// Valbart väder (inställningen Väder); 'real' = prognosen från MET Norway
+const WEATHER = {
+  sun: { low: 0, mid: 0, high: 0.12, total: 0.05, fog: 0, rain: 0 },
+  cloudy: { low: 0.7, mid: 0.6, high: 0.4, total: 0.85, fog: 0, rain: 0 },
+  rain: { low: 1, mid: 0.9, high: 0.6, total: 1, fog: 0, rain: 1 },
+};
+
 export class Clouds {
   constructor(scene) {
     this.scene = scene;
     // Väder: aktuella (tonade) och mål-värden
-    this.w = { low: 0, mid: 0, high: 0, total: 0, fog: 0, wx: 0, wz: 0, base: LOW_BASE };
+    this.w = { low: 0, mid: 0, high: 0, total: 0, fog: 0, rain: 0, wx: 0, wz: 0, base: LOW_BASE };
+    this.mode = 'real';       // väderinställningen: real (prognosen), sun, cloudy, rain
     this.target = null;
     this.lastFetch = 0; this.fetchAt = null; this.fetching = false;
     this.cover = 0;           // total molnighet (påverkar ljuset)
@@ -236,11 +244,14 @@ export class Clouds {
         // Vid molnbasen (~1 km) blåser det ungefär 1,4 gånger mer än vid marken (prognosen gäller 10 m)
         const a = j.windDir * Math.PI / 180, s = Math.min(18, j.wind || 0) * 1.4;
         const base = isFinite(j.base) && j.base > 0 ? j.base : LOW_BASE;
-        this.target = { low: j.low, mid: j.mid, high: j.high, total: j.total, fog: j.fog || 0, wx: -Math.sin(a) * s, wz: Math.cos(a) * s, base };
+        this.target = { low: j.low, mid: j.mid, high: j.high, total: j.total, fog: j.fog || 0, rain: j.rain || 0, wx: -Math.sin(a) * s, wz: Math.cos(a) * s, base };
       })
       .catch(() => {})
       .finally(() => { this.fetching = false; });
   }
+
+  // Väderinställningen: valt väder byts direkt, vinden och molnbasen kommer fortfarande från prognosen
+  setMode(m) { this.mode = WEATHER[m] ? m : 'real'; this.w.init = false; }
 
   // p = kamerans position, light = dygnsrytmens ljus (tint), sky = himlens färg, far = synligt avstånd
   update(p, now, light, sky, far) {
@@ -251,13 +262,14 @@ export class Clouds {
 
     const dt = this.lastT ? Math.min(1, (now - this.lastT) / 1000) : 0;
     this.lastT = now;
-    if (this.target) {
+    const tg = WEATHER[this.mode] ? Object.assign({ wx: 0, wz: 0, base: LOW_BASE }, this.target, WEATHER[this.mode]) : this.target;
+    if (tg) {
       const k = Math.min(1, dt / 20);   // tonas in över ~20 s
-      for (const f of ['low', 'mid', 'high', 'total', 'fog', 'wx', 'wz', 'base']) this.w[f] += (this.target[f] - this.w[f]) * (this.w.init ? k : 1);
+      for (const f of ['low', 'mid', 'high', 'total', 'fog', 'rain', 'wx', 'wz', 'base']) this.w[f] += ((tg[f] || 0) - this.w[f]) * (this.w.init ? k : 1);
       this.w.init = true;
     }
     const w = this.w;
-    this.cover = w.total;
+    this.cover = w.total + 0.45 * w.rain;   // regn: mörkare himmel och ljus
     // Vindens förflyttning: läget börjar från klockan (spelare på samma plats ser ungefär samma moln) och
     // flyttas sedan med vinden varje bildruta – molnen rör sig alltid i vindens fart, även när vinden ändras
     if (!this.driftInit && this.target) {
@@ -269,8 +281,8 @@ export class Clouds {
 
     // Färger: ljus ovansida, mörkare undersida; på natten nästan himlens färg
     const top = this.layerU.uTop.value, bot = this.layerU.uBase.value;
-    top.copy(light).lerp(sky, 0.15);
-    bot.copy(top).multiplyScalar(0.68 - 0.2 * w.total).lerp(sky, 0.2);
+    top.copy(light).lerp(sky, 0.15).multiplyScalar(1 - 0.5 * w.rain);           // regnmoln: mörkgrå
+    bot.copy(top).multiplyScalar((0.68 - 0.2 * w.total) * (1 - 0.45 * w.rain)).lerp(sky, 0.2 * (1 - w.rain));
     this.puffU.uTop.value.copy(top);
     this.puffU.uBase.value.copy(bot);
     this.color.copy(top).lerp(bot, 0.5);

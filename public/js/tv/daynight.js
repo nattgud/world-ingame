@@ -88,7 +88,7 @@ export class DayNight {
     this.tint.copy(MOON).lerp(DAY, day).lerp(DUSK, dusk * 0.5);
     this.sky.copy(NIGHT_SKY).lerp(DAY_SKY, day).lerp(DUSK_SKY, dusk);
     if (cover > 0) {
-      this.sky.lerp(OVERCAST, cover * 0.85 * day);
+      this.sky.lerp(OVERCAST, Math.min(1, cover * 0.85) * day);   // cover kan vara > 1 vid regn
       this.tint.multiplyScalar(1 - 0.15 * cover * day);
     }
     return true;
