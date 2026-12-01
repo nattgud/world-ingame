@@ -18,7 +18,7 @@ import { makePlane, makeHeli, makeAirliner, makeShip, SHIP_SIZE, makeTrainCar, T
 
 const AIR_MS = 5000, SHIP_MS = 15000, TRAIN_MS = 5000;
 const TRAIN_NUDGE = 0.15;    // tågets fart ändras högst så mycket (andel) för att komma ikapp rapporten
-const TRAIN_JUMP = 1500;     // m: längre från rapporten än så flyttas ett synligt tåg direkt (lägena skakar ±300 m)
+const TRAIN_ACC = 0.7, TRAIN_BRAKE = 1.0;   // m/s²: så fort ett synligt tåg får öka och sänka farten
 const TRAIN_ACC_T = 40;     // s: så länge efter en rapport fortsätter tåget öka/minska farten
 const TRAIN_RANGE = 4000, LABEL_TRAIN = 1500;   // tåg ritas inom 4 km, skylt inom 1,5 km
 const RAIL_SNAP = 60;           // tåget dras till närmaste spår inom så här många meter
@@ -158,7 +158,9 @@ export class LiveTraffic {
   // tåget längs spåret (järnvägarna i vägdatan) med den rapporterade farten, och med samma acceleration
   // som mellan de två senaste rapporterna (bromsar tåget fortsätter det bromsa lika mycket, tills det
   // står still). Spelet hittar inte på någon egen gas: skiljer sig tåget från där rapporten säger att det
-  // är, rättas det bara med högst TRAIN_NUDGE av farten (märks inte), eller flyttas direkt när det inte syns.
+  // är, rättas det med farten: lite (högst TRAIN_NUDGE) vid små fel, mer vid stora, alltid inom ett tågs
+// acceleration och broms. Ligger tåget före väntar det, har det vänt bromsar det in och byter riktning.
+// Ett synligt tåg flyttas aldrig direkt, bara ett som inte syns.
   // Rapporternas tider skakar flera sekunder (lägena därför ±300 m) och ibland kommer en falsk fart
   // (0 mitt i 190 km/h): en enstaka fart som tåget inte kan ha hunnit få hoppas över.
   // Läget sparas i mercator (X, Y) så att det tål att världens origo flyttas.
@@ -190,9 +192,13 @@ export class LiveTraffic {
       const E = this.walkRail(px, pz, bx, bz, this.trainDist(o, now), near);
       const hx = (o.X - geo.X0) * M, hz = (o.Y - geo.Y0) * M;
       const turned = v > 0.5 && o.dir.x * bx + o.dir.z * bz < 0;         // vänt (ändstation)
-      if (o.fresh || !o.shown || turned || Math.hypot(E.x - hx, E.z - hz) > TRAIN_JUMP) {
-        o.X = E.x / M + geo.X0; o.Y = E.z / M + geo.Y0; o.dir = { x: E.dx, z: E.dz }; o.err = 0; o.fresh = false; o.vm = this.trainSpeed(o, now); o.cv = 0;
-      } else o.err = (E.x - hx) * o.dir.x + (E.z - hz) * o.dir.z;      // + = tåget borde vara längre fram
+      if (o.fresh || !o.shown) {
+        o.X = E.x / M + geo.X0; o.Y = E.z / M + geo.Y0; o.dir = { x: E.dx, z: E.dz }; o.err = 0; o.fresh = false;
+        o.vm = o.v = this.trainSpeed(o, now); o.rev = false;
+      } else {
+        o.err = (E.x - hx) * o.dir.x + (E.z - hz) * o.dir.z;            // + = tåget borde vara längre fram
+        o.rev = turned;                                                   // bromsa in och byt riktning
+      }
       o.seen = now;
     }
     for (const [k, o] of this.trains) if (!seen.has(k) && now - o.seen > 60000) { if (o.group) this.group.remove(o.group); this.trains.delete(k); }
@@ -277,21 +283,32 @@ export class LiveTraffic {
       let hx = (o.X - geo.X0) * M, hz = (o.Y - geo.Y0) * M;
       const s = this.railNear(hx, hz, RAIL_SNAP);
       if (s) { const sg = s.tx * o.dir.x + s.tz * o.dir.z < 0 ? -1 : 1; o.dir = { x: s.tx * sg, z: s.tz * sg }; }
-      // Farten följer modellen med som mest ett tågs acceleration (inga ryck när en ny rapport kommer)
+      // Modellens fart (rapporten + accelerationen), utjämnad så att en ny rapport inte ger ryck
       const tv = this.trainSpeed(o, now);
       if (o.vm == null) o.vm = tv;
+      if (o.v == null) o.v = o.vm;
       o.vm += Math.max(-1.5 * dt, Math.min(1.2 * dt, tv - o.vm));
-      // Rättningen mot rapportens läge: högst TRAIN_NUDGE av farten. Har tåget stannat enligt rapporten men
-      // står längre fram än här rullar det in dit och bromsar till stopp (som vid en perrong).
-      const m = TRAIN_NUDGE * o.vm;
-      const want = o.vm > 0.5 ? Math.max(-m, Math.min(m, o.err / 5)) : o.err > 3 ? Math.sqrt(1.2 * o.err) : 0;
-      o.cv = (o.cv || 0) + Math.max(-0.6 * dt, Math.min(0.6 * dt, want - (o.cv || 0)));
-      const c = Math.max(-o.vm, o.cv);
-      o.err -= c * dt;
-      o.v = o.vm + c;
+      // Felrättning: önskad fart = modellens + en del av felet. Små fel (rapporterna skakar ±300 m) högst
+      // TRAIN_NUDGE av farten, stora fel upp till 40 % + 5 m/s. Ligger tåget före saktar det in, eller står
+      // och väntar (backar aldrig). Har modellen stannat men tåget är bakom rullar det in som mot en perrong.
+      const e = o.err || 0;
+      let want;
+      if (o.rev) want = 0;                                           // vänt: bromsa till stopp först
+      else if (o.vm > 0.5) {
+        const cap = Math.max(TRAIN_NUDGE * o.vm, Math.min(0.4 * o.vm + 5, Math.abs(e) / 100));
+        want = Math.max(0, Math.min(70, o.vm + Math.max(-cap, Math.min(cap, e / 30))));
+      } else want = e > 3 ? Math.min(25, Math.sqrt(2 * 0.6 * e)) : 0;
+      o.v += Math.max(-TRAIN_BRAKE * dt, Math.min(TRAIN_ACC * dt, want - o.v));
+      if (o.rev && o.v < 0.05) {                                    // stillastående: byt riktning
+        o.v = 0; o.rev = false; o.dir = { x: -o.dir.x, z: -o.dir.z }; o.err = -e;
+      } else o.err = e - (o.v - o.vm) * dt;
       hx += o.dir.x * o.v * dt; hz += o.dir.z * o.v * dt;
+      // Dra tåget till spåret, men i sidled högst ~6 m/s (inga hopp mellan spår bredvid varandra)
       const s2 = this.railNear(hx, hz, RAIL_SNAP);
-      if (s2) { hx = s2.x; hz = s2.z; }
+      if (s2) {
+        const ox = s2.x - hx, oz = s2.z - hz, d = Math.hypot(ox, oz), lim = 0.05 + 6 * dt;
+        if (d <= lim) { hx = s2.x; hz = s2.z; } else { hx += ox * lim / d; hz += oz * lim / d; }
+      }
       o.X = hx / M + geo.X0; o.Y = hz / M + geo.Y0;
       const hd = Math.hypot(hx - cam.x, hz - cam.z);
       // Inget spår i närheten: tåget går i tunnel (tunnlar finns inte i spårdatan) eller spåren har inte laddats
