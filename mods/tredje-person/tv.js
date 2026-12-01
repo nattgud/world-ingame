@@ -2,13 +2,15 @@
  * tredje-person – kliv ur fordonet och gå, kliv in i parkerade fordon (modden fordon), hoppa på tåg
  * som står still eller kör långsamt, och skjut (servern avgör träffarna).
  *
- * Tangenter till fots: W/S eller ↑/↓ gå, A/D eller ←/→ svänga, Shift springa, Mellanslag hoppa,
- * G skjuta. F kliver ur och in (i fordonet eller ett parkerat fordon, eller på/av ett tåg).
+ * Till fots (som moderna tredjepersonsspel): musen styr kameran (klicka i spelet så fångas pekaren,
+ * Esc släpper den), figuren vänder sig dit kameran tittar, hårkorset i mitten är siktet. W/S framåt/bakåt,
+ * A/D i sidled, Shift springa, Mellanslag hoppa, vänsterklick (eller G) skjuta. ←/→ vrider kameran utan mus.
+ * F kliver ur och in (i fordonet eller ett parkerat fordon, eller på/av ett tåg).
  * Mobilen: styrspak och knappar (kontroll.js).
  */
 export default function (game) {
   const { THREE, scene, camera, terrain, renderer } = game;
-  const WALK = 1.8, RUN = 5.5, BACK = 1.2, TURN = 2.6, JUMP = 4.6, G = 9.81;
+  const WALK = 1.8, RUN = 5.5, BACK = 1.6, STRAFE = 1.7, TURN = 2.2, SENS = 0.0022, JUMP = 4.6, G = 9.81;
   const TRAIN_MAX = 2.8;                 // m/s: på och av tåget bara under ~10 km/h
   const fordon = () => game.mod('fordon');
 
@@ -56,18 +58,18 @@ export default function (game) {
     return g;
   }
   // Gång: benen och armarna pendlar efter farten; i luften böjda ben; med vapen pekar höger arm framåt
-  function animate(ch, speed, dt, air, gun) {
+  function animate(ch, speed, dt, air, gun, pitch) {
     const u = ch.userData, a = Math.min(1, Math.abs(speed) / 2) * (Math.abs(speed) > 3 ? 0.9 : 0.55);
     u.phase += dt * (2 + Math.abs(speed) * 1.6) * Math.sign(speed || 1);
     const s = Math.sin(u.phase) * a;
     u.legs[0].rotation.x = air ? -0.6 : s; u.legs[1].rotation.x = air ? 0.3 : -s;
     u.arms[0].rotation.x = -s * 0.8;
-    u.arms[1].rotation.x = gun ? -Math.PI / 2 + 0.1 : s * 0.8;
+    u.arms[1].rotation.x = gun ? -Math.PI / 2 + 0.1 - (pitch || 0) : s * 0.8;
     u.gun.visible = !!gun;
   }
 
   // --- Eget läge -----------------------------------------------------------------------------------
-  const me = { on: false, pos: new THREE.Vector3(), yaw: 0, v: 0, vy: 0, fx: 0, fz: 0, hurtT: 0, air: false, train: null, gun: true, sentT: 0, camYaw: 0 };
+  const me = { on: false, pos: new THREE.Vector3(), yaw: 0, v: 0, vy: 0, fx: 0, fz: 0, hurtT: 0, air: false, train: null, gun: true, sentT: 0, camYaw: 0, pitch: 0, wx: 0, wz: 0 };
   const myColor = () => Math.abs(game.playerId | 0);
   let body = null, quiet = false;
   const keys = new Set();
@@ -110,7 +112,7 @@ export default function (game) {
     const g = groundAt(me.pos.x, me.pos.z, v.pos.y + 2);
     me.pos.y = Math.max(g ?? -1e9, v.pos.y + (game.kind === 'car' ? 0 : 0.3));
     if (g == null) me.pos.y = v.pos.y;
-    me.yaw = yaw; me.camYaw = yaw; me.v = 0; me.train = null;
+    me.yaw = yaw; me.camYaw = yaw; me.pitch = -0.1; me.v = 0; me.wx = me.wz = 0; me.train = null;
     me.fx = vel.x; me.fz = vel.z; me.vy = vel.y;
     me.air = g == null || me.pos.y > g + 0.6 || Math.hypot(vel.x, vel.z) > 3;
     if (vehSpeed() > 3) game.showMsg('', 'Hoppade ut!');
@@ -129,8 +131,8 @@ export default function (game) {
       game.send({ t: 'off' });
     }
     game.sendControl({ foot: on });
-    setCursor(on);
-    if (!on) { mouseHold = false; clearInterval(fireTimer); turnDrag = null; }
+    if (!on) { mouseHold = false; clearInterval(fireTimer); if (locked()) document.exitPointerLock(); }
+    onLock();
   }
 
   // Kliv in: det egna fordonet, ett parkerat fordon eller ett tåg som står (nästan) still
@@ -203,26 +205,35 @@ export default function (game) {
   }
 
   function step(dt) {
+    // Kameran: ←/→ vrider den (utan mus), musen vrider den när pekaren är fångad (se nedan)
+    const turnK = (has('ArrowRight') ? 1 : 0) - (has('ArrowLeft') ? 1 : 0);
+    me.camYaw -= turnK * TURN * dt;
     if (me.train) {
       const t = me.train;
       if (!t.o.shown || !t.m.parent) { me.train = null; }
       else {
-        // Svänga går, annars följer man med tåget
-        const turn = (has('KeyD', 'ArrowRight') ? 1 : 0) - (has('KeyA', 'ArrowLeft') ? 1 : 0) || joy.x;
-        t.dyaw -= turn * TURN * dt;
         t.m.updateMatrixWorld();
         _v.copy(t.local); t.m.localToWorld(_v);
-        me.pos.copy(_v); me.yaw = t.m.rotation.y + t.dyaw; me.v = 0; me.air = false;
+        me.pos.copy(_v); me.yaw = me.camYaw; me.v = 0; me.wx = me.wz = 0; me.air = false;
         return;
       }
     }
-    const fw = ((has('KeyW', 'ArrowUp') ? 1 : 0) - (has('KeyS', 'ArrowDown') ? 1 : 0)) || joy.y;
-    const turn = ((has('KeyD', 'ArrowRight') ? 1 : 0) - (has('KeyA', 'ArrowLeft') ? 1 : 0)) || joy.x;
+    // Rörelse i förhållande till kameran: W/S framåt/bakåt, A/D i sidled. Figuren tittar dit kameran tittar.
+    // Mobilens spak: framåt/bakåt och sväng (där finns ingen mus för kameran).
+    let fw = (has('KeyW', 'ArrowUp') ? 1 : 0) - (has('KeyS', 'ArrowDown') ? 1 : 0);
+    let sd = (has('KeyD') ? 1 : 0) - (has('KeyA') ? 1 : 0);
+    if (!fw && !sd && (joy.x || joy.y)) { fw = joy.y; me.camYaw -= joy.x * TURN * dt; }
     const run = has('ShiftLeft', 'ShiftRight') || Math.hypot(joy.x, joy.y) > 0.85;
-    me.yaw -= turn * TURN * dt * (run ? 0.8 : 1);
+    let d = me.camYaw - me.yaw; d = Math.atan2(Math.sin(d), Math.cos(d));
+    me.yaw += d * Math.min(1, dt * 14);
     const water = terrain.isWaterAt && terrain.isWaterAt(me.pos.x, me.pos.z);
-    let target = fw > 0 ? fw * (run ? RUN : WALK) : fw * BACK;
-    if (water) target *= 0.4;
+    const f = fwdOf(me.camYaw), rx = -f.z, rz = f.x;                       // höger = (−fz, fx)
+    let sp = fw > 0 ? (run ? RUN : WALK) : fw < 0 ? BACK : (run ? Math.max(STRAFE, RUN * 0.7) : STRAFE);
+    if (water) sp *= 0.4;
+    let tx = f.x * fw + rx * sd, tz = f.z * fw + rz * sd;
+    const tl = Math.hypot(tx, tz);
+    if (tl > 1) { tx /= tl; tz /= tl; }
+    tx *= sp; tz *= sp;
     // Fart från fordonet man hoppat ur: luftmotstånd i luften, man rullar/glider av på marken
     let fh = Math.hypot(me.fx, me.fz);
     if (fh > 0) {
@@ -231,11 +242,17 @@ export default function (game) {
       me.fx *= k; me.fz *= k; fh *= k;
       if (fh < 0.3) { me.fx = me.fz = 0; fh = 0; }
     }
-    if (!me.air && fh < 1.5) me.v += Math.max(-14 * dt, Math.min(14 * dt, target - me.v));
-    const f = fwdOf(me.yaw), nx = me.pos.x + (f.x * me.v + me.fx) * dt, nz = me.pos.z + (f.z * me.v + me.fz) * dt;
+    if (!me.air && fh < 1.5) {
+      const a = 16 * dt;
+      me.wx += Math.max(-a, Math.min(a, tx - me.wx)); me.wz += Math.max(-a, Math.min(a, tz - me.wz));
+    }
+    // Animationens fart: framåt positiv, bakåt negativ (benen går baklänges)
+    const fy = fwdOf(me.yaw);
+    me.v = Math.hypot(me.wx, me.wz) * (me.wx * fy.x + me.wz * fy.z < -0.3 ? -1 : 1);
+    const nx = me.pos.x + (me.wx + me.fx) * dt, nz = me.pos.z + (me.wz + me.fz) * dt;
     // Hus: väggen stoppar (taket går att stå på om man kommer åt det). I hög fart in i en vägg gör ont.
     const b = game.world && game.world.buildingAt ? game.world.buildingAt(nx, nz, me.pos.y) : null;
-    if (b != null && b > me.pos.y + 0.7) { if (fh > 3) impact(0, fh / 0.7); me.v = 0; me.fx = me.fz = 0; }
+    if (b != null && b > me.pos.y + 0.7) { if (fh > 3) impact(0, fh / 0.7); me.wx = me.wz = 0; me.fx = me.fz = 0; }
     else { me.pos.x = nx; me.pos.z = nz; }
     const g = groundAt(me.pos.x, me.pos.z, me.pos.y + 0.7);
     if (jumpReq && !me.air) { me.vy = JUMP; me.air = true; }
@@ -252,10 +269,10 @@ export default function (game) {
   // --- Skott -----------------------------------------------------------------------------------
   let shotT = 0;
   const _ray = new THREE.Raycaster(), _ndc = new THREE.Vector2();
-  // Punkten under muspekaren: strålen från kameran genom pekaren, mot andra figurer, hus och mark (≤ 250 m)
-  function aimPoint(mx, my) {
-    const r = renderer.domElement.getBoundingClientRect();
-    _ndc.set(((mx - r.left) / r.width) * 2 - 1, -((my - r.top) / r.height) * 2 + 1);
+  // Strålen från kameran genom hårkorset, mot andra figurer, hus och mark (≤ 250 m)
+  // Punkten i hårkorset (mitt på skärmen)
+  function aimPoint() {
+    _ndc.set(0, 0);
     _ray.setFromCamera(_ndc, camera);
     const O = _ray.ray.origin, D = _ray.ray.direction;
     let best = 250;
@@ -280,7 +297,7 @@ export default function (game) {
     const o = new THREE.Vector3(me.pos.x, me.pos.y + 1.4, me.pos.z), f = fwdOf(me.yaw);
     const dir = new THREE.Vector3(f.x, 0, f.z);
     if (target) {
-      // Siktat med musen: rakt mot punkten under pekaren
+      // Rakt från vapnet mot punkten i hårkorset
       dir.copy(target).sub(o);
       if (dir.lengthSq() < 0.01) return;
       dir.normalize();
@@ -331,27 +348,37 @@ export default function (game) {
     } else if (d.t === 'shot') showShot(d);
   });
 
-  // --- Mus: vänsterklick skjuter dit pekaren pekar, höger knapp nedtryckt + dra vrider figuren --------
-  let mouseHold = false, fireTimer = null, mx = 0, my = 0, turnDrag = null;
+  // --- Mus: klick i spelet fångar pekaren (pointer lock), musen styr kameran, vänsterklick skjuter ------
+  let mouseHold = false, fireTimer = null;
+  const canvas = renderer.domElement;
+  const locked = () => document.pointerLockElement === canvas;
   const uiTarget = (e) => e.target && e.target.closest && e.target.closest('button,input,select,textarea,a,label,[role=button],.menu,#menu,#bigmapBox');
-  const fireOnce = () => { if (me.on && mouseHold) shoot(aimPoint(mx, my)); };
+  const fireOnce = () => { if (me.on && mouseHold && locked()) shoot(aimPoint()); };
   const onDown = (e) => {
-    if (!me.on || uiTarget(e) || e.pointerType === 'touch') return;
-    mx = e.clientX; my = e.clientY;
+    if (!me.on || e.pointerType === 'touch') return;
+    if (!locked()) { if (!uiTarget(e) && canvas.requestPointerLock) { try { const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch (err) { /* ej tillåtet */ } } return; }
     if (e.button === 0) { mouseHold = true; fireOnce(); clearInterval(fireTimer); fireTimer = setInterval(fireOnce, 230); }
-    else if (e.button === 2) turnDrag = e.clientX;
   };
   const onMove = (e) => {
-    mx = e.clientX; my = e.clientY;
-    if (me.on && turnDrag != null) { me.yaw -= (e.clientX - turnDrag) * 0.006; turnDrag = e.clientX; }
+    if (!me.on || !locked()) return;
+    me.camYaw -= (e.movementX || 0) * SENS;
+    me.pitch = Math.max(-1.2, Math.min(0.9, me.pitch - (e.movementY || 0) * SENS));
   };
-  const onUp = (e) => { if (e.button === 0) { mouseHold = false; clearInterval(fireTimer); } else if (e.button === 2) turnDrag = null; };
-  const onCtx = (e) => { if (me.on && !uiTarget(e)) e.preventDefault(); };
+  const onUp = (e) => { if (e.button === 0) { mouseHold = false; clearInterval(fireTimer); } };
+  const onLock = () => { cross.style.display = me.on ? 'block' : 'none'; hint.style.display = me.on && !locked() ? 'block' : 'none'; };
   window.addEventListener('pointerdown', onDown);
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp);
-  window.addEventListener('contextmenu', onCtx);
-  const setCursor = (on) => { renderer.domElement.style.cursor = on ? 'crosshair' : ''; document.body.style.cursor = on ? 'crosshair' : ''; };
+  document.addEventListener('pointerlockchange', onLock);
+  // Hårkors i mitten och en rad om att klicka för att styra med musen
+  const cross = document.createElement('div');
+  cross.style.cssText = 'position:fixed;left:50%;top:50%;width:22px;height:22px;margin:-11px 0 0 -11px;pointer-events:none;z-index:20;display:none;' +
+    'background:radial-gradient(circle,#fff 0 1.5px,transparent 2px),linear-gradient(#fff,#fff) 50% 0/2px 6px no-repeat,linear-gradient(#fff,#fff) 50% 100%/2px 6px no-repeat,' +
+    'linear-gradient(#fff,#fff) 0 50%/6px 2px no-repeat,linear-gradient(#fff,#fff) 100% 50%/6px 2px no-repeat;filter:drop-shadow(0 0 1px #000) drop-shadow(0 0 1px #000)';
+  const hint = document.createElement('div');
+  hint.textContent = 'Klicka för att styra med musen · Esc släpper';
+  hint.style.cssText = 'position:fixed;left:50%;top:calc(50% + 28px);transform:translateX(-50%);pointer-events:none;z-index:20;display:none;color:#fff;font:600 14px system-ui,sans-serif;text-shadow:0 0 3px #000,0 0 3px #000';
+  document.body.appendChild(cross); document.body.appendChild(hint);
 
   // Fordonet byts bara genom att gå till ett annat (inte i inställningarna) – annars vore modden meningslös
   const LOCK = 'Med tredje person byter du fordon genom att kliva ur och gå till ett annat (F)';
@@ -363,7 +390,7 @@ export default function (game) {
   game.on('key', (e) => {
     if (e.code === 'KeyF') { if (!e.repeat) { if (me.on) enter(); else exitVehicle(); } return true; }
     if (!me.on) return false;
-    if (e.code === 'KeyG') { shoot(); return true; }
+    if (e.code === 'KeyG') { shoot(game.renderer && !('ontouchstart' in window) ? aimPoint() : undefined); return true; }
     if (e.code === 'Space') { if (!e.repeat) jumpReq = true; e.preventDefault(); return true; }
     if (/^(Key[WASD]|Arrow|Shift)/.test(e.code)) { keys.add(e.code); e.preventDefault(); return true; }
     return false;
@@ -383,9 +410,9 @@ export default function (game) {
     input.pitch = 0; input.roll = 0; input.yaw = 0; input.throttle = 0; input.brake = vehSpeed() < 1 ? 1 : 0;
     if (performance.now() - joy.t > 1500) joy = { x: 0, y: 0, t: 0 };
     step(Math.min(dt, 0.1));
-    game.setFocus(me.pos, -me.yaw);
+    game.setFocus(me.pos, -me.camYaw);
     body.position.copy(me.pos); body.rotation.y = me.yaw;
-    animate(body, me.v, dt, me.air, me.gun);
+    animate(body, me.v, dt, me.air, me.gun, me.pitch);
     // Efter en hård landning, eller medan man rullar av farten, ligger gubben ned en stund
     if (me.hurtT > 0) me.hurtT -= dt;
     body.rotation.x = me.hurtT > 0 || (!me.air && Math.hypot(me.fx, me.fz) > 4) ? -1.3 : 0;
@@ -397,18 +424,22 @@ export default function (game) {
     }
   });
   // Kameran bakom och lite ovanför figuren
-  game.on('camera', (dt) => {
+  game.on('camera', () => {
     if (!me.on) return;
-    let d = me.yaw - me.camYaw; d = Math.atan2(Math.sin(d), Math.cos(d));
-    me.camYaw += d * Math.min(1, dt * 5);
-    const f = fwdOf(me.camYaw), D = 4.4;
-    const cx = me.pos.x - f.x * D, cz = me.pos.z - f.z * D;
-    let cy = me.pos.y + 2.1;
-    const g = terrain.heightAt(cx, cz);
-    if (g != null && cy < g + 0.6) cy = g + 0.6;
-    camera.position.set(cx, cy, cz);
+    // Över axeln: kameran bakom och lite till höger om figuren, tittar dit musen styr (yaw + pitch)
+    const cp = Math.cos(me.pitch), f = fwdOf(me.camYaw);
+    const dx = f.x * cp, dy = Math.sin(me.pitch), dz = f.z * cp, rx = -f.z, rz = f.x;
+    const hx = me.pos.x + rx * 0.55, hy = me.pos.y + 1.65, hz = me.pos.z + rz * 0.55;
+    let D = 3.6;
+    // Kameran får inte hamna under marken eller inne i ett hus: korta avståndet
+    for (let t = 0.5; t <= D; t += 0.4) {
+      const x = hx - dx * t, y = hy - dy * t, z = hz - dz * t;
+      const g = terrain.heightAt(x, z), b = game.world && game.world.buildingAt ? game.world.buildingAt(x, z, y) : null;
+      if ((g != null && y < g + 0.3) || (b != null && y < b)) { D = Math.max(0.4, t - 0.4); break; }
+    }
+    camera.position.set(hx - dx * D, hy - dy * D, hz - dz * D);
     camera.up.set(0, 1, 0);
-    camera.lookAt(me.pos.x + f.x * 2, me.pos.y + 1.5, me.pos.z + f.z * 2);
+    camera.lookAt(camera.position.x + dx, camera.position.y + dy, camera.position.z + dz);
   });
   game.on('frame', (dt) => {
     const now = performance.now();
@@ -444,8 +475,9 @@ export default function (game) {
       window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('contextmenu', onCtx);
-      clearInterval(fireTimer); setCursor(false);
+      document.removeEventListener('pointerlockchange', onLock);
+      clearInterval(fireTimer); cross.remove(); hint.remove();
+      if (locked()) document.exitPointerLock();
       if (body) scene.remove(body);
       for (const r of others.values()) scene.remove(r.ch);
       for (const t of tracers) scene.remove(t.l);
