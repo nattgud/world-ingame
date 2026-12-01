@@ -67,7 +67,7 @@ export default function (game) {
   }
 
   // --- Eget läge -----------------------------------------------------------------------------------
-  const me = { on: false, pos: new THREE.Vector3(), yaw: 0, v: 0, vy: 0, air: false, train: null, gun: true, sentT: 0, camYaw: 0 };
+  const me = { on: false, pos: new THREE.Vector3(), yaw: 0, v: 0, vy: 0, fx: 0, fz: 0, hurtT: 0, air: false, train: null, gun: true, sentT: 0, camYaw: 0 };
   const myColor = () => Math.abs(game.playerId | 0);
   let body = null, quiet = false;
   const keys = new Set();
@@ -80,16 +80,40 @@ export default function (game) {
     const f = new THREE.Vector3(0, 0, -1).applyQuaternion(v.q); return Math.atan2(-f.x, -f.z);
   };
   const vehSpeed = () => { const v = game.vehicle; return v.speed ? v.speed() : 0; };
+  const vehVel = () => {
+    const v = game.vehicle;
+    if (game.kind === 'car') return { x: v.vx || 0, y: v.vy || 0, z: v.vz || 0 };
+    return v.vel ? { x: v.vel.x, y: v.vel.y, z: v.vel.z } : { x: 0, y: 0, z: 0 };
+  };
+
+  // Fallskada: hur hårt man tar i marken (eller en vägg). Lodrät fart räknas fullt, vågrät till 70 %
+  // (man rullar). Under ~7 m/s klarar man sig, sedan ökar skadan snabbt: 5 m fall ≈ 20, 100 km/h ur en
+  // bil ≈ 90, 25 m fall eller 120 km/h dödar. Servern drar av hälsan (och avgör om man dör).
+  function impact(vy, vh) {
+    const I = Math.hypot(vy, 0.7 * vh);
+    if (I < 7) return;
+    const n = Math.min(100, Math.round((I - 7) * 7.5));
+    if (n < 1) return;
+    game.send({ t: 'fall', n });
+    game.showMsg('', n >= 60 ? 'Aj! Det där gjorde riktigt ont' : 'Aj!');
+    me.hurtT = 0.6;
+  }
 
   function exitVehicle() {
     if (game.state !== 'play' || !['car', 'plane', 'heli'].includes(game.kind)) return;
+    if (game.wrecked) return;
     const v = game.vehicle;
-    if (vehSpeed() > 3 || (game.kind !== 'car' && !v.onGround)) { game.showMsg('', 'Stanna först'); return; }
-    const yaw = vehYaw(), side = game.kind === 'plane' ? 7 : game.kind === 'heli' ? 3 : 1.9;
-    me.pos.set(v.pos.x + Math.cos(yaw) * side * -1, 0, v.pos.z - Math.sin(yaw) * side * -1);
+    // Man kan hoppa ur i vilken fart som helst – man får fordonets fart med sig och tar skada när man landar
+    const yaw = vehYaw(), side = game.kind === 'plane' ? 7 : game.kind === 'heli' ? 3 : 1.9, vel = vehVel();
     // vänster sida (förarsidan): höger = (cos yaw, −sin yaw)
-    me.pos.y = groundAt(me.pos.x, me.pos.z, v.pos.y + 2) ?? v.pos.y;
-    me.yaw = yaw; me.camYaw = yaw; me.v = 0; me.vy = 0; me.train = null;
+    me.pos.set(v.pos.x + Math.cos(yaw) * side * -1, 0, v.pos.z - Math.sin(yaw) * side * -1);
+    const g = groundAt(me.pos.x, me.pos.z, v.pos.y + 2);
+    me.pos.y = Math.max(g ?? -1e9, v.pos.y + (game.kind === 'car' ? 0 : 0.3));
+    if (g == null) me.pos.y = v.pos.y;
+    me.yaw = yaw; me.camYaw = yaw; me.v = 0; me.train = null;
+    me.fx = vel.x; me.fz = vel.z; me.vy = vel.y;
+    me.air = g == null || me.pos.y > g + 0.6 || Math.hypot(vel.x, vel.z) > 3;
+    if (vehSpeed() > 3) game.showMsg('', 'Hoppade ut!');
     setOn(true);
   }
 
@@ -112,7 +136,7 @@ export default function (game) {
     const v = game.vehicle, P = me.pos;
     if (me.train) { leaveTrain(); return; }
     const reach = { car: 4, heli: 6, plane: 10 }[game.kind] || 4;
-    if (Math.hypot(v.pos.x - P.x, v.pos.z - P.z) < reach + 1.5 && Math.abs(v.pos.y - P.y) < 4) { setOn(false); return; }
+    if (!game.wrecked && vehSpeed() < 3 && Math.hypot(v.pos.x - P.x, v.pos.z - P.z) < reach + 1.5 && Math.abs(v.pos.y - P.y) < 4) { setOn(false); return; }
     const F = fordon();
     if (F) {
       let best = null, bd = Infinity;
@@ -123,7 +147,7 @@ export default function (game) {
       }
       if (best) {
         // Det gamla fordonet blir parkerat där det står, det nya tas från parkeringen
-        F.park(game.kind === 'plane' ? (game.settings.planeMode === 'slow' ? 'plane' : 'jet') : game.kind, v.pos.x, v.pos.z, vehYaw());
+        if (!game.wrecked) F.park(game.kind === 'plane' ? (game.settings.planeMode === 'slow' ? 'plane' : 'jet') : game.kind, v.pos.x, v.pos.z, vehYaw());
         F.take(best.id);
         quiet = true;
         const kind = best.kind === 'jet' ? 'plane' : best.kind;
@@ -165,7 +189,7 @@ export default function (game) {
     const m = t.m, side = t.local.x >= 0 ? 1 : -1;
     _v.set(side * 3.4, 0, t.local.z); m.localToWorld(_v);
     me.pos.set(_v.x, groundAt(_v.x, _v.z, _v.y + 1) ?? _v.y, _v.z);
-    me.train = null; me.v = 0; me.vy = 0;
+    me.train = null; me.v = 0; me.vy = 0; me.fx = me.fz = 0;
   }
 
   // --- Mark och hus ----------------------------------------------------------------------------
@@ -197,11 +221,19 @@ export default function (game) {
     const water = terrain.isWaterAt && terrain.isWaterAt(me.pos.x, me.pos.z);
     let target = fw > 0 ? fw * (run ? RUN : WALK) : fw * BACK;
     if (water) target *= 0.4;
-    if (!me.air) me.v += Math.max(-14 * dt, Math.min(14 * dt, target - me.v));
-    const f = fwdOf(me.yaw), nx = me.pos.x + f.x * me.v * dt, nz = me.pos.z + f.z * me.v * dt;
-    // Hus: väggen stoppar (taket går att stå på om man kommer åt det)
+    // Fart från fordonet man hoppat ur: luftmotstånd i luften, man rullar/glider av på marken
+    let fh = Math.hypot(me.fx, me.fz);
+    if (fh > 0) {
+      const dec = me.air ? Math.min(fh, 0.004 * fh * fh * dt) : Math.min(fh, (fh > 6 ? 14 : 9) * dt);
+      const k = fh > 0.05 ? (fh - dec) / fh : 0;
+      me.fx *= k; me.fz *= k; fh *= k;
+      if (fh < 0.3) { me.fx = me.fz = 0; fh = 0; }
+    }
+    if (!me.air && fh < 1.5) me.v += Math.max(-14 * dt, Math.min(14 * dt, target - me.v));
+    const f = fwdOf(me.yaw), nx = me.pos.x + (f.x * me.v + me.fx) * dt, nz = me.pos.z + (f.z * me.v + me.fz) * dt;
+    // Hus: väggen stoppar (taket går att stå på om man kommer åt det). I hög fart in i en vägg gör ont.
     const b = game.world && game.world.buildingAt ? game.world.buildingAt(nx, nz, me.pos.y) : null;
-    if (b != null && b > me.pos.y + 0.7) me.v = 0;
+    if (b != null && b > me.pos.y + 0.7) { if (fh > 3) impact(0, fh / 0.7); me.v = 0; me.fx = me.fz = 0; }
     else { me.pos.x = nx; me.pos.z = nz; }
     const g = groundAt(me.pos.x, me.pos.z, me.pos.y + 0.7);
     if (jumpReq && !me.air) { me.vy = JUMP; me.air = true; }
@@ -210,7 +242,7 @@ export default function (game) {
     if (me.air || me.pos.y > g + 0.6) {
       me.air = true;
       me.vy -= G * dt; me.pos.y += me.vy * dt;
-      if (me.pos.y <= g) { me.pos.y = g; me.vy = 0; me.air = false; }
+      if (me.pos.y <= g) { impact(me.vy, Math.hypot(me.fx, me.fz)); me.pos.y = g; me.vy = 0; me.air = false; }
     } else me.pos.y = g;                                                   // steg upp/ned till marken
   }
   const has = (...c) => c.some((k) => keys.has(k));
@@ -286,12 +318,16 @@ export default function (game) {
   // Till fots: fordonet får ingen styrning (står kvar där det är)
   game.on('input', (dt, input) => {
     if (!me.on) return;
-    input.pitch = 0; input.roll = 0; input.yaw = 0; input.throttle = 0; input.brake = 1;
+    // Ingen förare: noll gas. Står fordonet nästan still bromsar det (så det inte rullar iväg).
+    input.pitch = 0; input.roll = 0; input.yaw = 0; input.throttle = 0; input.brake = vehSpeed() < 1 ? 1 : 0;
     if (performance.now() - joy.t > 1500) joy = { x: 0, y: 0, t: 0 };
     step(Math.min(dt, 0.1));
     game.setFocus(me.pos, -me.yaw);
     body.position.copy(me.pos); body.rotation.y = me.yaw;
     animate(body, me.v, dt, me.air, me.gun);
+    // Efter en hård landning, eller medan man rullar av farten, ligger gubben ned en stund
+    if (me.hurtT > 0) me.hurtT -= dt;
+    body.rotation.x = me.hurtT > 0 || (!me.air && Math.hypot(me.fx, me.fz) > 4) ? -1.3 : 0;
     const now = performance.now();
     if (now - me.sentT > 120) {
       me.sentT = now;
@@ -334,6 +370,8 @@ export default function (game) {
     for (const t of tracers) { t.l.position.x -= dx; t.l.position.z -= dz; }
   });
   // Kraschar fordonet, eller dör man (hälsan 0), eller startar om: tillbaka i fordonet
+  // Fordonet kraschar efter att man hoppat ur: det blir ett vrak, man fortsätter till fots (men inte om man själv dog)
+  game.on('wreck', () => me.on && !(game.hp && game.hp.dead));
   game.on('crash', () => { if (me.on) setOn(false); });
   game.on('respawn', () => { if (me.on && !quiet) setOn(false); });
 

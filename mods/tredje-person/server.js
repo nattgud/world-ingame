@@ -3,6 +3,7 @@
 // Från spelet:  { t: 'p', lat, lon, alt, yaw, s, g }   läge till fots (s = fart, g = vapen framme), ~8/s
 //               { t: 'off' }                           tillbaka i ett fordon
 //               { t: 'shoot', lat, lon, alt, dx, dy, dz }  ett skott (riktning i världen: x öster, y upp, z söder)
+//               { t: 'fall', n }                        fallskada (hoppat ur i fart, fallit) – spelaren skadar bara sig själv
 // Till spelet:  { t: 'p', id, … } / { t: 'off', id } / { t: 'shot', id, lat, lon, alt, dx, dy, dz, len, hit }
 const RANGE = 1500;          // m: så långt bort syns andra till fots
 const SHOT_RANGE = 250;      // m
@@ -30,6 +31,12 @@ module.exports = function (api) {
       const o = foot.get(pl.id);
       foot.delete(pl.id);
       if (o) api.sendNear(o, RANGE + 500, { t: 'off', id: pl.id });
+    } else if (d.t === 'fall' && fin(d.n)) {
+      const now = Date.now(), o = foot.get(pl.id);
+      if (o && now - (o.fallT || 0) < 300) return;
+      if (o) o.fallT = now;
+      const n = Math.max(1, Math.min(100, Math.round(d.n)));
+      api.health.damage('p:' + pl.id, n, { by: 'p:' + pl.id, kind: 'fall' });
     } else if (d.t === 'shoot' && fin(d.lat, d.lon, d.alt, d.dx, d.dy, d.dz)) shoot(pl, d);
   });
 

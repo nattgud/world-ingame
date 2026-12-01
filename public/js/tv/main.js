@@ -414,6 +414,7 @@ function recordTrail(now) {
 
 // here = återuppstå nära där man var (efter krasch); annars vid startplatsen
 function respawn(here) {
+  wrecked = false;
   const now = performance.now();
   let at = null;
   if (here === true && pickVehicle() === vehicle) {
@@ -473,7 +474,15 @@ function tryPlace() {
   showMsg('', '');
 }
 
+let wrecked = false;       // fordonet har kraschat utan förare (en modd har hoppat ur): det ligger kvar som vrak
 function crash(reason) {
+  // En modd kan ta hand om kraschen (t.ex. tredje-person när spelaren redan har hoppat ur): då blir fordonet
+  // ett vrak som ligger kvar, och spelet fortsätter utan krasch-skärm och omstart
+  if (modHost.any && modHost.emit('wreck', reason) === true) {
+    wrecked = true;
+    showBoom({ x: vehicle.pos.x, y: vehicle.pos.y, z: vehicle.pos.z, r: vehicle === plane ? 14 : vehicle === heli ? 10 : 7 });
+    return;
+  }
   state = 'crash';
   crashTimer = 2.6;
   boom.position.copy(vehicle.pos);
@@ -1308,13 +1317,14 @@ function frame(now) {
     let steps = 0;
     if (settings.vehicle === 'gps') { gpsStep(dt); acc = 0; }
     else if (settings.vehicle === 'train') { trainStep(dt); acc = 0; }
+    if (wrecked) acc = 0;
     while (acc >= STEP && steps < 12) {
       const r = vehicle.step(STEP, input, world);
       acc -= STEP; steps++;
       if (r === 'crash') { crash(vehicle.crashReason); break; }
     }
     if (steps >= 12) acc = 0;              // för långsam dator: hoppa över istället för att spiralera
-    if (state === 'play' && settings.vehicle !== 'gps' && settings.vehicle !== 'train') collidePlayers(now);
+    if (state === 'play' && !wrecked && settings.vehicle !== 'gps' && settings.vehicle !== 'train') collidePlayers(now);
     recordTrail(now);
   } else if (state === 'crash') {
     crashTimer -= dt;
@@ -1574,6 +1584,7 @@ const modHost = new ModHost(BASE, {
     get camMode() { return camMode; },
     get playerId() { return mp.id; },
     get hp() { return myHp; },
+    get wrecked() { return wrecked; },
     showMsg, setSetting, showBoom,
     respawn: (here) => respawn(here && here.x != null ? here : undefined),
     live,
