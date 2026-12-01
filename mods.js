@@ -16,7 +16,9 @@ const MOD_API = 1;                                // höjs när moddarnas API ä
 const ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const REPO = 'nattgud/flyg-och-kor';
 const REPO_ZIP = 'https://codeload.github.com/' + REPO + '/zip/refs/heads/main';
-const REPO_INDEX = 'https://raw.githubusercontent.com/' + REPO + '/main/mods/index.json';
+// Listan hämtas via GitHubs API: raw.githubusercontent.com cachar filen i minuter, så nya versioner syntes inte
+const REPO_INDEX = 'https://api.github.com/repos/' + REPO + '/contents/mods/index.json?ref=main';
+const REPO_INDEX_RAW = 'https://raw.githubusercontent.com/' + REPO + '/main/mods/index.json';
 const MAX_ZIP = 30 * 1024 * 1024, MAX_UNZIPPED = 60 * 1024 * 1024, MAX_FILES = 3000;
 const EARTH_C = 40075016.686;
 
@@ -384,8 +386,9 @@ module.exports = function createMods(core) {
     }
   }
   async function available() {
-    if (repoIndex && Date.now() - repoIndexT < 10 * 60000) return repoIndex;
-    const r = await fetch(REPO_INDEX, { signal: AbortSignal.timeout(10000), headers: { 'User-Agent': 'flyg-och-kor-server' } });
+    if (repoIndex && Date.now() - repoIndexT < 2 * 60000) return repoIndex;
+    let r = await fetch(REPO_INDEX, { signal: AbortSignal.timeout(10000), headers: { 'User-Agent': 'flyg-och-kor-server', Accept: 'application/vnd.github.raw+json' } }).catch(() => null);
+    if (!r || !r.ok) r = await fetch(REPO_INDEX_RAW, { signal: AbortSignal.timeout(10000), headers: { 'User-Agent': 'flyg-och-kor-server' } });   // API:t begränsat: den cachade filen
     if (!r.ok) throw new Error('kunde inte hämta listan (HTTP ' + r.status + ')');
     const j = await r.json();
     repoIndex = (Array.isArray(j.moddar) ? j.moddar : []).filter((x) => x && ID_RE.test(x.id)).map((x) => ({
@@ -442,6 +445,7 @@ module.exports = function createMods(core) {
           if (!ID_RE.test(b.repo)) throw new Error('ogiltigt id');
           m = installZip(await download(REPO_ZIP), b.repo);
         } else m = installZip(await download(String(b.url || '')), b.id && ID_RE.test(b.id) ? b.id : null);
+        repoIndex = null;                                  // listan hämtas på nytt (visa rätt version)
         return core.sendJson(res, 200, { ok: true, id: m.id, moddar: adminState() });
       }
       if (p === '/api/admin/moddar/avinstallera') {
