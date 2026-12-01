@@ -99,6 +99,7 @@ export class Minimap {
         this.drawTile(z, ((tx % n) + n) % n, ty, x, y, px, now);
       }
     }
+    if (this.liveFn) this.drawLive(ctx, pos, w, h, mpp);
     if (this.others) this.drawOthers(ctx, pos, w, h, mpp);
     ctx.restore();
 
@@ -129,6 +130,39 @@ export class Minimap {
     ctx.strokeText('N', w / 2, w * 0.12); ctx.fillText('N', w / 2, w * 0.12);
 
     if (this.images.size > MAX_IMAGES) this.prune();
+  }
+
+  // Riktiga flygplan, fartyg och tåg: små symboler som pekar i färdriktningen (bara de som syns på kartan)
+  drawLive(ctx, pos, w, h, mpp) {
+    const items = this.liveFn();
+    if (!items.length) return;
+    const cx = w / 2, cy = h / 2, R2 = this.round ? (cx * cx) : 0;
+    const s = Math.max(3.5, Math.min(w, h) / (this.round ? 34 : this.target ? 40 : 90));
+    const COL = ['#f4f6f8', '#1d5fa8', '#3b3f46'];
+    ctx.lineWidth = Math.max(1, s / 3.5); ctx.lineJoin = 'round';
+    for (const [x, z, k, a] of items) {
+      const ex = (x - pos.x) / mpp, ey = (z - pos.z) / mpp;
+      if (this.round ? ex * ex + ey * ey > R2 : Math.abs(ex) > cx || Math.abs(ey) > cy) continue;
+      ctx.save();
+      ctx.translate(cx + ex, cy + ey); ctx.rotate(a);
+      ctx.beginPath();
+      if (k === 0) {         // flygplan: kropp, vingar och stjärt
+        ctx.moveTo(0, -s * 1.3); ctx.lineTo(s * 0.25, -s * 0.4); ctx.lineTo(s * 1.3, s * 0.15); ctx.lineTo(s * 1.3, s * 0.45); ctx.lineTo(s * 0.25, s * 0.2);
+        ctx.lineTo(s * 0.2, s * 0.85); ctx.lineTo(s * 0.6, s * 1.15); ctx.lineTo(-s * 0.6, s * 1.15); ctx.lineTo(-s * 0.2, s * 0.85);
+        ctx.lineTo(-s * 0.25, s * 0.2); ctx.lineTo(-s * 1.3, s * 0.45); ctx.lineTo(-s * 1.3, s * 0.15); ctx.lineTo(-s * 0.25, -s * 0.4);
+        ctx.strokeStyle = '#333';
+      } else if (k === 1) {  // fartyg: spetsig för
+        ctx.moveTo(0, -s * 1.3); ctx.lineTo(s * 0.55, -s * 0.4); ctx.lineTo(s * 0.55, s * 1.1); ctx.lineTo(-s * 0.55, s * 1.1); ctx.lineTo(-s * 0.55, -s * 0.4);
+        ctx.strokeStyle = '#fff';
+      } else {               // tåg: lång rektangel
+        ctx.rect(-s * 0.45, -s * 1.5, s * 0.9, s * 3);
+        ctx.strokeStyle = '#ffd34d';
+      }
+      ctx.closePath();
+      ctx.fillStyle = COL[k];
+      ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
   }
 
   // Andra spelare: prick i spelarens färg när de syns på kartan, annars en pil vid kanten som pekar

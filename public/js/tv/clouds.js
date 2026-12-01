@@ -110,6 +110,9 @@ void main() {
   vec4 mv = viewMatrix * w;
   vD = length(mv.xyz);
   gl_Position = projectionMatrix * mv;
+  // Molntäcket når längre än kamerans far-plan: lägg det precis innanför i stället för att klippa bort det
+  // (annars slutar molnen i en skarp kant mot himlen). Marken och husen ligger närmare och skymmer det ändå.
+  gl_Position.z = min(gl_Position.z, gl_Position.w * 0.99999);
 }`;
 const LAYER_FS = `
 varying vec2 vP;

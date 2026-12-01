@@ -434,6 +434,16 @@ export class LiveTraffic {
   }
 
   // Varje bildruta ------------------------------------------------------------
+  // Lägena för kartorna (det som redan hämtats – inga extra anrop): [x, z, typ 0 flyg/1 fartyg/2 tåg, kurs rad]
+  mapItems() {
+    const out = [];
+    if (!this.enabled) return out;
+    for (const o of this.air.values()) if (o.disp && !o.ground) out.push([o.disp.x, o.disp.z, 0, (o.trk || 0) * Math.PI / 180]);
+    for (const o of this.ships.values()) if (o.disp) out.push([o.disp.x, o.disp.z, 1, (o.hdg || 0) * Math.PI / 180]);
+    for (const o of this.trains.values()) if (o.X != null && o.dir) out.push([(o.X - geo.X0) * geo.M, (o.Y - geo.Y0) * geo.M, 2, Math.atan2(o.dir.x, -o.dir.z)]);
+    return out;
+  }
+
   update(p, camera, now, dt, night, active) {
     if (!this.enabled) return;
     const t = Date.now();

@@ -15,8 +15,8 @@ import * as THREE from '../../lib/three/three.module.js';
 const VMAX = 72;          // m/s framåt (≈260 km/h)
 const VBACK = 12;         // m/s bakåt
 const ACC = 6.5;          // m/s² största acceleration i sidled/framåt
-const CLIMB = 12;         // m/s stighastighet vid full spak
-const SINK = 9;           // m/s sjunkhastighet vid full spak nedåt
+const CLIMB = 22;         // m/s stighastighet vid full spak
+const SINK = 16;          // m/s sjunkhastighet vid full spak nedåt
 const YAW = 1.25;         // rad/s girhastighet med pedalerna (sväva)
 const VSIDE = 20;         // m/s största fart rakt åt sidan (≈72 km/h)
 const TURN = 0.7;         // rad/s sväng av full sidlutning i full fart (krängande sväng)
@@ -100,7 +100,7 @@ export class Heli {
     const agl = below == null ? 1e9 : this.pos.y - below;
     const sinkMax = Math.min(SINK, 1.2 + agl * 0.35);
     const targetV = this.collective >= 0 ? this.collective * CLIMB : this.collective * sinkMax;
-    let vy = this.vel.y + clamp((targetV - this.vel.y) * 2.2, -12, 9) * dt;
+    let vy = this.vel.y + clamp((targetV - this.vel.y) * 2.6, -20, 16) * dt;
     if (this.pos.y > CEIL && vy > 0) vy *= 0.9;
 
     // Mark: står helikoptern på marken och spaken inte dras uppåt så står den still

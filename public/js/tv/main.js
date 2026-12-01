@@ -400,7 +400,7 @@ function setOrigin() {
 // Spår: var fordonet har varit (en punkt per sekund, i lat/lon så att flytande origo inte stör).
 // Efter en krasch återuppstår man där man var ~3 s innan – nära kraschen men inte inne i huset.
 const trail = [];
-let spawnHdg = 0, lastTrailT = 0;
+let spawnHdg = 0, spawnAlt = null, lastTrailT = 0;
 function recordTrail(now) {
   if (state !== 'play' || now - lastTrailT < 1000) return;
   if (vehicle === car && car.airborne) return;
@@ -426,8 +426,9 @@ function respawn(here) {
   vehicle = pickVehicle();
   gps.fix = null;
   plane.setMode(settings.planeMode);
-  const w = at ? geo.toWorld(at.lat, at.lon) : geo.toWorld(settings.start.lat, settings.start.lon);
-  spawnHdg = at ? at.hdg : 0;
+  const w = here && here.x != null ? here : at ? geo.toWorld(at.lat, at.lon) : geo.toWorld(settings.start.lat, settings.start.lon);
+  spawnHdg = here && here.x != null ? here.hdg : at ? at.hdg : 0;
+  spawnAlt = here && here.x != null ? here.y : null;
   spawnPos.set(w.x, 0, w.z);
   state = 'loading';
   showMsg('', 'Laddar terräng…');
@@ -436,13 +437,21 @@ function respawn(here) {
   modHost.emit('respawn');
 }
 
+// Servern har flyttat fordonet vidare medan spelet låg i bakgrunden: fortsätt därifrån
+function onSelf(m) {
+  if (state !== 'play' || !isFinite(m.X) || !isFinite(m.Y) || settings.vehicle === 'gps' || settings.vehicle === 'train') return;
+  respawn({ x: (m.X - geo.X0) * geo.M, y: m.alt, z: (m.Y - geo.Y0) * geo.M, hdg: vehicle === car ? car.headingCompass() : vehicle.heading() });
+}
+
 // Placera fordonet när marken under startpunkten är laddad
 function tryPlace() {
   if (!terrain.ready(spawnPos)) return;
   const gh = terrain.heightAt(spawnPos.x, spawnPos.z);
   if (gh == null) return;
-  if (vehicle === plane) plane.reset(spawnPos.x, gh + 350, spawnPos.z, spawnHdg);
-  else if (vehicle === heli) heli.reset(spawnPos.x, gh + 40, spawnPos.z, spawnHdg);
+  // Byte av fordon i luften: samma höjd (flygplanet minst 200 m över marken så det hinner ta fart)
+  const a = spawnAlt;
+  if (vehicle === plane) plane.reset(spawnPos.x, a != null ? Math.max(a, gh + 200) : gh + 350, spawnPos.z, spawnHdg);
+  else if (vehicle === heli) heli.reset(spawnPos.x, a != null ? Math.max(a, gh + 40) : gh + 40, spawnPos.z, spawnHdg);
   else car.reset(spawnPos.x, gh, spawnPos.z, spawnHdg);
   pcoll.reset(performance.now());
   state = 'play';
@@ -694,6 +703,7 @@ function connect() {
       return;
     }
     let m; try { m = JSON.parse(s); } catch (e) { return; }
+    if (m.t === 'mpSelf') { onSelf(m); return; }
     if (typeof m.t === 'string' && m.t.startsWith('mp') && mp.onJson(m)) return;
     if (m.t === 'mod') return modHost.emitTo(m.m, m.f === 'ctl' ? 'control' : 'server', m.d);
     if (m.t === 'boom') { showBoom(m); return; }
@@ -1100,11 +1110,19 @@ function setSetting(k, v) {
     return;
   }
   v = String(v);
+  const old = settings[k];
   if (k === 'name') v = v.replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 20);
   settings[k] = v;
   saveSettings();
   sendState();
-  if (k === 'vehicle') { rideReset(); live.setEnabled(settings.live !== '0' || v === 'train'); respawn(); localGps(); }
+  if (k === 'vehicle') {
+    // Byte mellan flyg, bil och helikopter: det nya fordonet hamnar där man är, åt samma håll
+    const free = (x) => x === 'plane' || x === 'car' || x === 'heli';
+    const here = state === 'play' && free(old) && free(v)
+      ? { x: vehicle.pos.x, y: vehicle.pos.y, z: vehicle.pos.z, hdg: vehicle === car ? car.headingCompass() : vehicle.heading() } : undefined;
+    rideReset(); live.setEnabled(settings.live !== '0' || v === 'train'); respawn(here); localGps();
+    modHost.emit('vehicle', v, old);
+  }
   else if (k === 'planeMode') plane.setMode(v);
   else if (k === 'autoq') setAutoLevel(0, performance.now());
   else if (k === 'quality' || k === 'look' || k === 'view' || k === 'far' || k === 'trees' || k === 'roadLayer') applyQuality();
@@ -1372,6 +1390,7 @@ function frame(now) {
       }
     }
     minimap.others = bigmap.others = list.length ? list : null;
+    if (!minimap.liveFn) minimap.liveFn = bigmap.liveFn = () => live.mapItems();
   }
   const tOn = settings.trees === '1' && !autoM.treeOff && (vehicle === car || agl < 1500) && q.tBudget > 0;
   const tRad = q.tRadius * autoM.tree;

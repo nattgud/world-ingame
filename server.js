@@ -2613,11 +2613,32 @@ function mpState(p, buf) {
   const now = Date.now();
   if (now - p.lastT < 40) return;              // högst 25 paket/s
   p.lastT = now;
+  if (p.ext) {
+    // Servern har flyttat spelaren medan spelet låg i bakgrunden. Spelet skickar sitt gamla läge tills
+    // det fått det nya (mpSelf): godta paket först när de är nära serverns läge (eller efter 3 s).
+    const X = buf.readUInt32LE(2) / 4294967296, Y = buf.readUInt32LE(6) / 4294967296;
+    const M = 40075016.7 * Math.cos(Math.atan(Math.sinh(Math.PI * (1 - 2 * p.Y))));
+    const d = Math.hypot((X - p.X) * M, (Y - p.Y) * M, buf.readFloatLE(10) - p.state.readFloatLE(9));
+    if (!p.resumeT) p.resumeT = now;
+    if (d > 8 && now - p.resumeT < 3000) {
+      if (now - (p.selfT || 0) > 500) {
+        p.selfT = now;
+        send(p.ws, { t: 'mpSelf', X: p.X, Y: p.Y, alt: p.state.readFloatLE(9), v: [p.state.readInt16LE(21) / 10, p.state.readInt16LE(23) / 10, p.state.readInt16LE(25) / 10] });
+      }
+      return;
+    }
+    p.ext = 0; p.resumeT = 0;
+  }
+  p.rxT = now;
   p.state = Buffer.from(buf.subarray(1));
   p.ver++;
   p.kind = buf[1] & 0x7f;
   p.X = buf.readUInt32LE(2) / 4294967296;
   p.Y = buf.readUInt32LE(6) / 4294967296;
+  mpCell(p);
+}
+// Rätt ruta i rutnätet efter att spelaren flyttat sig
+function mpCell(p) {
   const n = 1 << MP_Z, key = mpCellKey(Math.floor(p.X * n), Math.floor(p.Y * n));
   if (key !== p.cell) {
     if (p.cell) { const c = mpGrid.get(p.cell); if (c) { c.delete(p); if (!c.size) mpGrid.delete(p.cell); } }
@@ -2627,6 +2648,47 @@ function mpState(p, buf) {
     p.cell = key;
   }
 }
+// Spelaren rör sig vidare på servern när spelet slutat skicka (fliken i bakgrunden, mobilen låst): samma
+// riktning, farten avtar tills fordonet står still. Bilen bromsar, helikoptern stannar och svävar,
+// flygplanet flyger rakt fram i samma höjd och tappar fart sakta. Andra spelare ser rörelsen, och när
+// spelet vaknar igen får det sitt nya läge (mpSelf).
+const MP_DECEL = [1.5, 6, 0];                 // m/s² (helikoptern: exponentiellt, se nedan)
+setInterval(() => {
+  const now = Date.now();
+  for (const p of players.values()) {
+    if (!p.state || (p.state[0] & 128) || now - (p.rxT || now) < 400) continue;
+    if (!p.ext) {
+      // Ett fordon som står still skickar bara 1 gång/s – först efter 2,5 s tyst räknas det som borta
+      const st0 = p.state, moving = Math.hypot(st0.readInt16LE(21), st0.readInt16LE(23), st0.readInt16LE(25)) > 3;
+      if (!moving && now - p.rxT < 2500) continue;
+      p.ext = now; p.extT = p.rxT;
+    }
+    const dt = Math.min(5, (now - p.extT) / 1000);
+    p.extT = now;
+    const st = p.state, kind = st[0] & 127;
+    let vx = st.readInt16LE(21) / 10, vy = st.readInt16LE(23) / 10, vz = st.readInt16LE(25) / 10;
+    const s = Math.hypot(vx, vz);
+    if (s < 0.05 && Math.abs(vy) < 0.05) {
+      if (now - (p.keepT || 0) > 1000) { p.keepT = now; p.ver++; }     // stilla: "lever" för de andra
+      continue;
+    }
+    const s2 = kind === 2 ? (s * Math.exp(-dt / 1.5) < 0.3 ? 0 : s * Math.exp(-dt / 1.5)) : Math.max(0, s - MP_DECEL[kind] * dt);
+    const k = s > 0 ? s2 / s : 0;
+    const vy2 = kind === 1 ? 0 : Math.abs(vy) < 0.2 ? 0 : vy * Math.exp(-dt / (kind === 2 ? 0.7 : 1.5));
+    const M = 40075016.7 * Math.cos(Math.atan(Math.sinh(Math.PI * (1 - 2 * p.Y))));
+    p.X += vx * (1 + k) / 2 * dt / M;
+    p.Y += vz * (1 + k) / 2 * dt / M;
+    const alt = Math.max(-500, st.readFloatLE(9) + (vy + vy2) / 2 * dt);
+    vx *= k; vz *= k;
+    const cl = (v) => Math.max(-32767, Math.min(32767, Math.round(v * 10)));
+    st.writeUInt32LE(Math.max(0, Math.min(4294967295, Math.round(p.X * 4294967296))), 1);
+    st.writeUInt32LE(Math.max(0, Math.min(4294967295, Math.round(p.Y * 4294967296))), 5);
+    st.writeFloatLE(alt, 9);
+    st.writeInt16LE(cl(vx), 21); st.writeInt16LE(cl(vy2), 23); st.writeInt16LE(cl(vz), 25);
+    p.ver++;
+    mpCell(p);
+  }
+}, 100);
 function mpLeave(p) {
   mods.onLeave(p);
   players.delete(p.id);
