@@ -68,6 +68,10 @@
         <div>Visas i serverlistan<div class="note" id="listNote"></div></div>
         <label class="sw"><input type="checkbox" id="listed"><span></span></label>
       </div>
+      <div class="row">
+        <div>Starta om spelservern<div class="note" id="restartNote">Bara spelprogrammet, inte datorn. Behövs t.ex. efter ändringar i moddar. Spelarna kopplas bort några sekunder och återansluter själva.</div></div>
+        <button id="restart">Starta om</button>
+      </div>
     </section>
 
     <section>
@@ -255,7 +259,29 @@
   }
 
   $('loginForm').onsubmit = function (e) { e.preventDefault(); key = $('key').value; $('loginErr').textContent = ''; start(); };
-  $('saveName').onclick = function () { save({ name: $('name').value }); };
+  $('restart').onclick = function () {
+    if (!confirm('Starta om spelservern? Alla spelare kopplas bort en kort stund.')) return;
+    var b = $('restart'), note = $('restartNote'), old = note.textContent, t0 = Date.now();
+    b.disabled = true; clearInterval(timer); timer = null;
+    note.textContent = 'Startar om…';
+    api('/omstart', {}).catch(function () { }).then(function () {
+      // Vänta tills servern svarar igen (npm ci + start tar några sekunder)
+      (function poll() {
+        setTimeout(function () {
+          api('').then(function (j) {
+            render(j); b.disabled = false; timer = setInterval(load, 5000);
+            note.textContent = 'Klart! Servern startades om på ' + Math.round((Date.now() - t0) / 1000) + ' s.';
+            setTimeout(function () { note.textContent = old; }, 8000);
+          }).catch(function (e) {
+            if (e.status === 401) return fail(e);
+            if (Date.now() - t0 > 120000) { b.disabled = false; note.textContent = 'Servern svarar inte än. Ladda om sidan om en stund.'; return; }
+            poll();
+          });
+        }, 2000);
+      })();
+    });
+  };
+  $('saveName').onclick =function () { save({ name: $('name').value }); };
   $('listed').onchange = function () { save({ listed: $('listed').checked }); };
   $('showRepo').onclick = showRepo;
   $('installUrl').onclick = function () {

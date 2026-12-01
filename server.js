@@ -2592,6 +2592,17 @@ async function handleAdmin(req, res, p) {
     }
     return sendJson(res, 200, adminState());
   }
+  if (p === '/api/admin/omstart') {
+    // Startar om bara spelserverns program: processen avslutas och Docker (restart: unless-stopped) startar
+    // den igen, så att ändrade moddar och inställningar läses in. Spelarna återansluter av sig själva.
+    sendJson(res, 200, { ok: true });
+    console.log('Omstart begärd från adminsidan');
+    setTimeout(() => {
+      for (const pl of players.values()) { try { pl.ws.close(1012, 'Servern startas om'); } catch (e) { /* stängd */ } }
+      setTimeout(() => process.exit(0), 300);
+    }, 200);
+    return;
+  }
   if (p === '/api/admin/avblockera') {
     settings.blocked = settings.blocked.filter((x) => x.ip !== b.ip);
     saveSettings();
