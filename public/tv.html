@@ -37,6 +37,12 @@
   #msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; flex-direction:column; pointer-events:none; }
   #msgBig { font-size: 9vh; font-weight: 900; color:#ff4d3a; text-shadow: 0 0 10px #000; }
   #msgSmall { font-size: 3vh; text-shadow: 0 0 6px #000; }
+  /* Korta notiser: en diskret rad upptill under kompassen, inte över siktet. Tonar bort av sig själv. */
+  #note { position:absolute; left:50%; top: 14vh; transform: translateX(-50%); max-width: 70vw; padding: 0.5vh 1.4vh; border-radius: 1.2vh;
+    background: rgba(0,0,0,0.3); font-size: 2vh; text-align:center; text-shadow: 0 0 4px #000; pointer-events:none;
+    opacity: 0; transition: opacity 0.4s; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #note.on { opacity: 0.9; }
+  body.embedded #note { top: 112px; font-size: 1.8vh; }
 
   /* Ihopparning */
   #pair { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background: rgba(8,20,32,0.82); }
@@ -144,6 +150,7 @@
 <div class="hud" id="attrib">Höjddata: Mapterhorn (Lantmäteriet m.fl.), AWS Terrain Tiles · Flygbilder: Sentinel-2 cloudless – s2maps.eu av EOX IT Services GmbH (modifierade Copernicus Sentinel-data 2020) · Byggnader & adresser: © OpenStreetMap-bidragsgivare</div>
 
 <div id="msg"><div id="msgBig"></div><div id="msgSmall"></div></div>
+<div id="note"></div>
 
 <canvas class="hud" id="minimap"></canvas>
 <div id="bigmapBox" class="hidden"><canvas id="bigmap"></canvas>

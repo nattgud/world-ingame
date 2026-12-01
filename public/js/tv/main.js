@@ -66,6 +66,9 @@ if (SOLO) document.body.classList.add('solo');
 if (EMBEDDED) document.body.classList.add('embedded');
 const settings = { vehicle: 'plane', planeMode: 'jet', quality: 'high', autoq: '1', view: '10', far: '1', trees: '1', live: '1', roadLayer: '0', time: 'cycle', weather: 'real', name: '', pcVoice: '0', pcStt: '0', sound: '1', minimap: '1', mapZoom: '1', look: 'photo', fps: '0', debug: '0', start: DEFAULT_START };
 if (SOLO && EMBEDDED) { settings.quality = 'medium'; settings.view = '6'; }
+// Smart-TV/TV-boxar (webbläsaren i TV:n): börja på Medel – den automatiska kvaliteten höjer om det finns marginal
+const TV_BOX = /SmartTV|SMART-TV|Tizen|Web0S|webOS|CrKey|AFT|BRAVIA|Android TV|GoogleTV|HbbTV|NetCast|Viera|Roku|PhilipsTV|VIDAA/i.test(navigator.userAgent);
+if (TV_BOX && !SOLO) settings.quality = 'medium';
 try { Object.assign(settings, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch (e) { /* ignorera */ }
 document.body.dataset.veh = settings.vehicle;      // rätt HUD för fordonet redan från start (hud.js håller den aktuell)
 // Tidigare standardstartpunkter byts mot den nya – egna val behålls
@@ -73,6 +76,9 @@ if (settings.start && ((settings.start.lat === 56.164 && settings.start.lon === 
     (settings.start.lat === 56.157853 && settings.start.lon === 13.763581))) settings.start = DEFAULT_START;
 if (location.search.includes('fps')) settings.fps = '1';
 if (!QUALITY[settings.quality]) settings.quality = 'high';
+if (!['0', '1', '30'].includes(settings.autoq)) settings.autoq = '1';
+// autoq: '1' = full fps (skärmens takt), '30' = minst 30 bilder/s och snyggare bild, '0' = av
+const autoOn = () => settings.autoq !== '0';
 
 // ---------------------------------------------------------------------------
 // Automatisk kvalitet: när bildrutorna blir för långa sänks kvaliteten ett steg i taget, och när det
@@ -84,11 +90,13 @@ if (!QUALITY[settings.quality]) settings.quality = 'high';
 //   6  siktavstånd 70 %                       7  inga ljus långt bort, inga träd, inga övertoningar
 //   8  grövre terräng, byggnader på halva avståndet
 //   9  upplösning 70 %                        10 upplösning 55 %, siktavstånd 50 %
+//  11  terräng som Låg, upplösning 45 %, siktavstånd 40 %, byggnader 35 %
+//  12  upplösning 38 %                        13 upplösning 30 %, siktavstånd 30 %  (svaga TV-apparater)
 // Dessutom: steg 2 tar bort den extra täta terrängen närmast (Hög), steg 4 laddar skarpa flygbilder
 // på kortare försprång framför fordonet, steg 7 ritar kyrkor (m.fl. typer) som vanliga hus.
 // Tidsbudgeten för bakgrundsjobb (work.js) följer också med: mindre när det är trångt, mer när det finns tid.
 // ---------------------------------------------------------------------------
-const AUTO_MAX = 10;
+const AUTO_MAX = 13;
 const auto = { level: 0, buf: [], lastEval: 0, settleUntil: 0, upWait: 10000, goodSince: 0, raisedAt: 0, playSince: 0, base: 1000 / 60, minMed: 1e9 };
 function autoMods(L) {
   const m = { far: 1, keep: 1, fade: 1, tree: 1, ext: 1, aniso: 16, bld: 1, res: 1, view: 1, lods: false, treeOff: false, water: true, fine: true, lead: 1, bdetail: true };
@@ -102,6 +110,9 @@ function autoMods(L) {
   if (L >= 8) { m.lods = true; m.bld = 0.5; }
   if (L >= 9) m.res = 0.7;
   if (L >= 10) { m.res = 0.55; m.view = 0.5; }
+  if (L >= 11) { m.lods = 2; m.res = 0.45; m.view = 0.4; m.bld = 0.35; }
+  if (L >= 12) m.res = 0.38;
+  if (L >= 13) { m.res = 0.3; m.view = 0.3; }
   return m;
 }
 let autoM = autoMods(0);
@@ -115,11 +126,13 @@ function autoTerrain() {
   };
 }
 function setAutoLevel(L, now) {
-  if (settings.autoq !== '1') L = 0;
+  if (!autoOn()) L = 0;
   L = Math.max(0, Math.min(AUTO_MAX, L));
+  // Kom ihåg nivån till nästa gång (per kvalitet), så att en svag TV inte hackar i början varje gång
+  try { localStorage.setItem(SETTINGS_KEY + 'Auto', JSON.stringify({ q: settings.quality, a: settings.autoq, L })); } catch (e) { /* ignorera */ }
   const old = autoM;
   auto.level = L; autoM = autoMods(L);
-  if (L > 0 || settings.autoq !== '1') auto.bStep = 0;   // byggnadsökningen börjar om från noll
+  if (L > 0 || !autoOn()) auto.bStep = 0;   // byggnadsökningen börjar om från noll
   auto.settleUntil = now + 1200;        // låt ändringen sätta sig innan nästa mätning räknas
   auto.buf.length = 0; auto.goodSince = 0;
   if (old.lods !== autoM.lods) { applyQuality(); auto.settleUntil = now + 4000; }   // terrängen byggs om (bara steg 8)
@@ -148,8 +161,12 @@ function autoQuality(now, interval, cpuMs) {
   const p90 = b[Math.floor(b.length * 0.9)], mean = b.reduce((x, y) => x + y, 0) / b.length;
   // Skärmens takt: 60 Hz (16,7 ms) eller 50 Hz (20 ms, vanligt på TV). Snabbaste medianen hittills avgör;
   // mer än 60 bilder/s eftersträvas aldrig, och under 50 räknas alltid som för långsamt.
-  auto.minMed = Math.min(auto.minMed, b[b.length >> 1]);
-  const T = auto.base = auto.minMed < 18.3 ? 1000 / 60 : 20;
+  const med = b[b.length >> 1];
+  auto.minMed = Math.min(auto.minMed, med);
+  // Lägsta nivån och ändå runt 30 bilder/s: skärmen/webbläsaren visar bara 30 (vanligt i TV-apparater) –
+  // då är 30 målet, och kvaliteten får höjas igen så länge 30 hålls
+  if (auto.level >= AUTO_MAX && med > 24) auto.floorHit = true;
+  const T = auto.base = settings.autoq === '30' ? 1000 / 30 : auto.minMed < 18.3 ? 1000 / 60 : auto.minMed < 24 || !auto.floorHit ? 20 : 1000 / 30;
   auto.last = { p90: Math.round(p90 * 10) / 10, mean: Math.round(mean * 10) / 10, cpu: Math.round(cpuMs * 10) / 10, n: b.length };
   (auto.log = auto.log || []).push([Math.round(now / 1000), auto.level, auto.last.p90, auto.last.mean]);
   if (auto.log.length > 60) auto.log.shift();
@@ -157,7 +174,7 @@ function autoQuality(now, interval, cpuMs) {
   const good = p90 < T * 1.08 && mean < T * 1.045 && cpuMs < T * 0.55;
   // Bakgrundsjobbens budget: 2–6 ms
   workMs = slow ? 2 : good ? Math.min(6, workMs + 1) : 4;
-  if (settings.autoq !== '1') return;
+  if (!autoOn()) return;
   if (slow) {
     // Byggnadsökningen (nedan) tas bort först, ett steg i taget
     if (auto.bStep > 0) {
@@ -181,7 +198,7 @@ function autoQuality(now, interval, cpuMs) {
 // men småhus hoppas över långt bort, så den behöver inte växa lika mycket.
 const B_BOOST = [1, 1.5, 2, 3, 4, 5];
 auto.bStep = 0; auto.bWait = 6000; auto.bRaisedAt = 0;
-const bBoost = () => (settings.autoq === '1' && auto.level === 0 ? B_BOOST[auto.bStep] : 1);
+const bBoost = () => (autoOn() && auto.level === 0 ? B_BOOST[auto.bStep] : 1);
 if (!VIEW_KM.includes(settings.view)) settings.view = '10';
 function saveSettings() { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (e) { /* ignorera */ } }
 
@@ -353,7 +370,7 @@ function applyQuality() {
   // Marken: 'photo' = högupplösta flygbilder (Bing/Esri), 'map' = vanlig karta (Lantmäteriet/OSM), 'sentinel' = Sentinel-2 (10 m), 'colors' = färger
   const photo = settings.look !== 'colors' && !!q.tex;
   // Automatisk kvalitet, sista stegen: grövre terräng (som Medel) när Hög är vald
-  const lq = autoM.lods && settings.quality === 'high' ? QUALITY.medium : q;
+  const lq = autoM.lods === 2 ? QUALITY.low : autoM.lods && settings.quality === 'high' ? QUALITY.medium : q;
   terrain.configure({ lods: lq.lods, farRes: lq.farRes, split: lq.split, photo, ...autoTerrain(), texLevels: q.tex || [0], farTex: q.farTex, fineGrid: q.fineGrid || 65, maxTex: renderer.capabilities.maxTextureSize, roads: settings.roadLayer === '1', extreme: settings.far !== '0', source: settings.look === 'sentinel' ? 's2' : settings.look === 'map' ? 'street' : 'hires' });
   $('attrib').textContent = 'Höjddata: Mapterhorn (Lantmäteriet m.fl.), AWS Terrain Tiles · ' +
     (!photo ? '' : settings.look === 'map' ? 'Karta: © Lantmäteriet, © OpenStreetMap-bidragsgivare · ' : settings.look === 'sentinel'
@@ -372,7 +389,19 @@ const world = {
   buildingAt: (x, z, y) => (buildingsActive ? buildings.hit(x, z, y) : null),
   // Närmaste plats utanför husen om (x, z) ligger i ett, annars null (för moddar: figuren till fots)
   freeSpot: (x, z, y) => freeSpot(x, z, y),
-  waterAt: (x, z) => terrain.isWaterAt(x, z) && terrain.bridgeAt(x, z, vehicle.pos.y) == null,
+  // Vatten (inte under en bro man kör/står på). y: höjden att fråga för (standard: fordonets)
+  // Väggens normal (ut från byggnaden) vid en punkt i eller vid en byggnad: riktningarna runt punkten som är fria
+  wallNormal: (x, z, y) => {
+    let nx = 0, nz = 0;
+    for (let i = 0; i < 16; i++) {
+      const a = i * Math.PI / 8, dx = Math.cos(a), dz = Math.sin(a);
+      const t = world.buildingAt(x + dx * 1.5, z + dz * 1.5, y);
+      if (t == null || y >= t) { nx += dx; nz += dz; }
+    }
+    const L = Math.hypot(nx, nz);
+    return L > 0.01 ? { x: nx / L, z: nz / L } : null;
+  },
+  waterAt: (x, z, y = vehicle.pos.y) => terrain.waterAt(x, z) && terrain.bridgeAt(x, z, y) == null,
   normalAt(x, z) {
     const h0 = terrain.heightAt(x, z), hx = terrain.heightAt(x + 1.5, z), hz = terrain.heightAt(x, z + 1.5);
     if (h0 == null || hx == null || hz == null) return null;
@@ -420,7 +449,8 @@ function respawn(here) {
   wrecked = false;
   const now = performance.now();
   let at = null;
-  if (here === true && pickVehicle() === vehicle) {
+  showPicker(false);
+  if (here === true && ['car', 'plane', 'heli'].includes(settings.vehicle)) {
     // Senaste punkten som är minst ~1,2 s före kraschen (2,6 s kraschtid) och minst 15 m från kraschplatsen
     for (let i = trail.length - 1; i >= 0; i--) {
       const w = geo.toWorld(trail[i].lat, trail[i].lon);
@@ -447,6 +477,8 @@ function respawn(here) {
 
 // Servern har flyttat fordonet vidare medan spelet låg i bakgrunden: fortsätt därifrån
 function onSelf(m) {
+  // Till fots (en modd följer figuren) eller vraket ligger kvar: servern får inte flytta tillbaka spelaren till fordonet
+  if (wrecked || focusPos) return;
   if (state !== 'play' || !isFinite(m.X) || !isFinite(m.Y) || settings.vehicle === 'gps' || settings.vehicle === 'train') return;
   respawn({ x: (m.X - geo.X0) * geo.M, y: m.alt, z: (m.Y - geo.Y0) * geo.M, hdg: vehicle === car ? car.headingCompass() : vehicle.heading(), vel: Array.isArray(m.v) ? m.v : null });
 }
@@ -465,7 +497,7 @@ function freeSpot(x, z, y) {
     const n = Math.ceil(Math.PI * r / 2);
     for (let i = 0; i < n; i++) {
       const a = i / n * Math.PI * 2, px = x + Math.cos(a) * r, pz = z + Math.sin(a) * r, h = terrain.heightAt(px, pz);
-      if (h != null && !terrain.isWaterAt(px, pz) && !inBuilding(px, pz, h + 0.5)) return { x: px, z: pz };
+      if (h != null && !terrain.waterAt(px, pz) && !inBuilding(px, pz, h + 0.5)) return { x: px, z: pz };
     }
   }
   return null;
@@ -509,12 +541,42 @@ function tryPlace() {
   showMsg('', '');
 }
 
+// Kraschat eller dött: välj fordon till nästa start (klick eller 1–4). Inget val = samma fordon igen.
+const PICK = [['car', '', '🚗', 'Bil'], ['plane', 'slow', '🛩️', 'Sportplan'], ['plane', 'jet', '✈️', 'Jet'], ['heli', '', '🚁', 'Helikopter']];
+let pickEl = null;
+function showPicker(on) {
+  if (!on) { if (pickEl) pickEl.style.display = 'none'; return; }
+  if (!pickEl) {
+    pickEl = document.createElement('div');
+    pickEl.style.cssText = 'position:absolute;left:50%;top:60%;transform:translateX(-50%);display:flex;gap:10px;flex-wrap:wrap;justify-content:center;z-index:30;width:min(92vw,640px)';
+    PICK.forEach((p, i) => {
+      const b = document.createElement('button');
+      b.textContent = (i + 1) + '  ' + p[2] + ' ' + p[3];
+      b.style.cssText = 'font:600 16px system-ui,sans-serif;padding:10px 16px;border-radius:12px;border:0;background:rgba(18,22,30,.85);color:#fff;cursor:pointer';
+      b.onclick = () => chooseVehicle(i);
+      pickEl.appendChild(b);
+    });
+    document.body.appendChild(pickEl);
+  }
+  PICK.forEach((p, i) => { pickEl.children[i].style.outline = p[0] === settings.vehicle && (!p[1] || p[1] === settings.planeMode) ? '2px solid #fff' : 'none'; });
+  pickEl.style.display = 'flex';
+}
+function chooseVehicle(i) {
+  const p = PICK[i];
+  if (!p || state !== 'crash') return;
+  if (p[1] && settings.planeMode !== p[1]) setSetting('planeMode', p[1], true);   // förbi låset (tredje-person): vid död får man välja
+  if (settings.vehicle !== p[0]) setSetting('vehicle', p[0], true);         // startar om vid kraschplatsen
+  else respawn(true);
+}
+
 let wrecked = false;       // fordonet har kraschat utan förare (en modd har hoppat ur): det ligger kvar som vrak
 function crash(reason) {
   // En modd kan ta hand om kraschen (t.ex. tredje-person när spelaren redan har hoppat ur): då blir fordonet
   // ett vrak som ligger kvar, och spelet fortsätter utan krasch-skärm och omstart
   if (modHost.any && modHost.emit('wreck', reason) === true) {
     wrecked = true;
+    // Vraket står still (annars tror servern att det flyger vidare och flyttar tillbaka spelaren dit)
+    if (vehicle === car) { car.vx = car.vz = car.vy = 0; } else vehicle.vel.set(0, 0, 0);
     showBoom({ x: vehicle.pos.x, y: vehicle.pos.y, z: vehicle.pos.z, r: vehicle === plane ? 14 : vehicle === heli ? 10 : 7 });
     return;
   }
@@ -524,6 +586,7 @@ function crash(reason) {
   boom.visible = true;
   sound.boom(vehicle === plane ? 1.3 : 1);
   showMsg('KRASCH!', reason || '');
+  showPicker(true);
   sendTv({ t: 'ev', e: 'crash' });
   modHost.emit('crash', reason);
 }
@@ -555,9 +618,17 @@ function collidePlayers(now) {
   else sendTv({ t: 'ev', e: 'bump', s: Math.round(pcoll.lastDv) });
 }
 
+// Stora meddelanden (KRASCH!) i mitten; korta notiser i en diskret rad upptill som tonar bort efter
+// några sekunder (pågående "Laddar …" ligger kvar tills de töms)
+let noteT = 0;
 function showMsg(big, small) {
   $('msgBig').textContent = big;
-  $('msgSmall').textContent = small;
+  $('msgSmall').textContent = big ? small : '';
+  const n = $('note'), text = big ? '' : small || '';
+  clearTimeout(noteT);
+  if (text) { n.textContent = text; n.classList.add('on'); }
+  else n.classList.remove('on');
+  if (text && !text.endsWith('…')) noteT = setTimeout(() => n.classList.remove('on'), 3000);
 }
 
 // Flytande origo: håll fordonet nära (0,0) så att flyttalsprecisionen räcker
@@ -644,6 +715,7 @@ window.addEventListener('keydown', (e) => {
   kb.last = performance.now();
   if (e.repeat) return;
   if (e.ctrlKey || e.metaKey || e.altKey) return;                 // Ctrl+R osv. byter inget i spelet
+  if (state === 'crash' && pickEl && pickEl.style.display !== 'none' && /^Digit[1-4]$/.test(e.code)) { chooseVehicle(+e.code.slice(5) - 1); return; }
   switch (e.code) {
     case 'Digit1': setSetting('vehicle', 'plane'); break;
     case 'Digit2': setSetting('vehicle', 'car'); break;
@@ -720,7 +792,7 @@ function readInput(dt) {
   if (useKb) {
     input.roll = kb.roll; input.yaw = 0;
     if (vehicle === heli) { input.roll = kb.side; input.yaw = kb.yaw; }
-    if (vehicle === plane) { input.pitch = kb.pitch; input.throttle = kb.throttle; input.brake = 0; }
+    if (vehicle === plane) { input.pitch = kb.pitch; input.throttle = kb.throttle; input.brake = key('Space') ? 1 : 0; }
     else if (vehicle === heli) { input.pitch = kb.pitch; input.throttle = kb.coll; input.brake = 0; }
     else { input.pitch = 0; input.throttle = kb.car; input.brake = key('Space') ? 1 : 0; }
   } else {
@@ -849,7 +921,7 @@ const MENU_TABS = [
     ['roadLayer', 'Ritade vägar', ONOFF],
     ['trees', 'Träd', ONOFF],
     ['far', 'Extrem sikt högt upp', ONOFF],
-    ['autoq', 'Sänk kvalitet vid lagg', ONOFF],
+    ['autoq', 'Bildflyt', [['1', 'Full FPS'], ['30', 'Minst 30 FPS, snyggare'], ['0', 'Av']]],
   ]],
   ['sound', 'Ljud & chatt', [
     ['sound', 'Motorljud', [['0', 'Av'], ['1', 'Normalt'], ['2', 'Högt']]],
@@ -1214,7 +1286,7 @@ function setSetting(k, v, force) {
   if (k === 'vehicle') {
     // Byte mellan flyg, bil och helikopter: det nya fordonet hamnar där man är, åt samma håll
     const free = (x) => x === 'plane' || x === 'car' || x === 'heli';
-    const here = state === 'play' && free(old) && free(v)
+    const here = state === 'crash' && free(v) ? true : state === 'play' && free(old) && free(v)
       ? { x: vehicle.pos.x, y: vehicle.pos.y, z: vehicle.pos.z, hdg: vehicle === car ? car.headingCompass() : vehicle.heading() } : undefined;
     rideReset(); live.setEnabled(settings.live !== '0' || v === 'train'); respawn(here); localGps();
     modHost.emit('vehicle', v, old);
@@ -1396,6 +1468,16 @@ function frame(now) {
       acc -= STEP; steps++;
       if (r === 'crash') { crash(vehicle.crashReason); break; }
     }
+    // Smäll mot en vägg som inte kraschade: skador (samma mätare som krockar med andra spelare) och vibration
+    if (state === 'play' && vehicle.wallHit) {
+      const dv = vehicle.wallHit; vehicle.wallHit = 0;
+      if (dv > 2) {
+        pcoll.damage = Math.min(100, pcoll.damage + Math.max(0, dv - 3) * (vehicle === car ? 4 : 12));
+        if (vehicle === car) car.damage = pcoll.damage;
+        if (pcoll.damage >= 100) crash('Fordonet förstördes mot väggen');
+        else sendTv({ t: 'ev', e: 'bump', s: Math.round(dv) });
+      }
+    }
     if (steps >= 12) acc = 0;              // för långsam dator: hoppa över istället för att spiralera
     if (state === 'play' && !wrecked && settings.vehicle !== 'gps' && settings.vehicle !== 'train') collidePlayers(now);
     if (settings.vehicle !== 'gps' && settings.vehicle !== 'train') keepOutOfBuildings(now);
@@ -1405,7 +1487,7 @@ function frame(now) {
     const t = 2.6 - crashTimer;
     boom.scale.setScalar(2 + t * (vehicle === plane ? 30 : vehicle === heli ? 16 : 10));
     boom.material.opacity = Math.max(0, 0.9 - t * 0.5);
-    if (crashTimer <= 0) respawn(true);
+    if (crashTimer <= (pickEl && pickEl.style.display !== 'none' ? -3.4 : 0)) respawn(true);   // med fordonsvalet: 6 s att välja
   } else if (state === 'loading') {
     vehicle.pos.copy(spawnPos);
     vehicle.pos.y = (terrain.heightAt(spawnPos.x, spawnPos.z) || 0) + (vehicle === plane ? 350 : vehicle === heli ? 40 : 2);
@@ -1582,7 +1664,7 @@ function frame(now) {
         'Draw calls ' + info.calls + '\nTrianglar ' + info.triangles + '\n' +
         'Chunks ' + terrain.stats.chunks + ' · z' + terrain.shownZ + '\nByggnader ' + buildings.tris + ' tri' + (bBoost() > 1 ? ' (×' + bBoost() + ')' : '') + ' · Träd ' + trees.count + ' + ' + farForest.count + '\n' +
         'Upplösning ' + canvas.width + '×' + canvas.height + ' · ' + settings.quality +
-        (settings.autoq === '1' ? ' · auto steg ' + auto.level + '/' + AUTO_MAX : '') + ' · budget ' + workMs + ' ms';
+        (autoOn() ? ' · auto steg ' + auto.level + '/' + AUTO_MAX + (settings.autoq === '30' ? ' (30 fps)' : '') : '') + ' · budget ' + workMs + ' ms';
     }
   }
   // Testvy: gyrodata live
@@ -1651,11 +1733,20 @@ const modHost = new ModHost(BASE, {
     models: { makeCar, makePlane, makeHeli, makeAirliner },
     get kind() { return settings.vehicle; },           // 'plane' | 'car' | 'heli' | 'gps' | 'train'
     get vehicle() { return vehicle; },                 // fordonet (har .pos m.m.)
+    // Det egna fordonets riktning (kvaternion, som modellen ritas) och de andra spelarnas fordon som syns
+    get vehicleQ() { return vehicle === plane ? planeMesh.quaternion : vehicle === heli ? heliMesh.quaternion : carMesh.quaternion; },
+    vehicles() {
+      const out = [];
+      for (const [id, o] of mp.others) if (o.mesh && !o.hidden && !o.fresh && o.kind >= 0) out.push({ id, kind: ['plane', 'car', 'heli'][o.kind], pos: o.disp, q: o.dq });
+      return out;
+    },
     get state() { return state; },                     // 'loading' | 'play' | 'crash'
     get camMode() { return camMode; },
     get playerId() { return mp.id; },
     get hp() { return myHp; },
     get wrecked() { return wrecked; },
+    // Fordonet förstörs (t.ex. sprängt): som en krasch – utan förare (modden har hoppat ur) blir det ett vrak
+    wreckVehicle(reason) { if (state === 'play' && !wrecked) crash(reason || 'Fordonet förstördes'); },
     showMsg, showBoom,
     setSetting: (k, v) => setSetting(k, v, true),     // moddar får ändra även låsta inställningar
     lockSetting,                                       // lockSetting(nyckel, 'skäl') låser, lockSetting(nyckel) låser upp
@@ -1679,7 +1770,13 @@ const modHost = new ModHost(BASE, {
 });
 modHost.reload();
 
+// Sparad automatisk nivå från förra gången (ett steg lägre – den höjs igen om det finns marginal)
+try {
+  const sa = JSON.parse(localStorage.getItem(SETTINGS_KEY + 'Auto') || 'null');
+  if (sa && sa.q === settings.quality && sa.a === settings.autoq && sa.L > 0) { auto.level = Math.max(0, Math.min(AUTO_MAX, sa.L - 1)); autoM = autoMods(auto.level); }
+} catch (e) { /* ignorera */ }
 applyQuality();
+setAutoLevel(auto.level, performance.now());
 setOrigin();
 respawn();
 localGps();

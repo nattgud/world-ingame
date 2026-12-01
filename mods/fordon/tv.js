@@ -132,7 +132,19 @@ export default function (game) {
     });
   }
   const lowPools = COLORS.car.map((col) => new Pool(lowCar(col)));
-  const allPools = () => [...Object.values(pools).flat(), ...lowPools];
+  // Utbrända vrak (sprängda fordon): samma modell, svedd grå-svart
+  const wreckPools = {};
+  for (const kind of Object.keys(pools)) {
+    const src = pools[kind][0], g = src.geom.clone(), c = g.getAttribute('color');
+    for (let i = 0; i < c.count; i++) {
+      const l = (c.getX(i) + c.getY(i) + c.getZ(i)) / 3, k = 0.05 + l * 0.22;
+      c.setXYZ(i, k * 1.05, k, k * 0.95);
+    }
+    wreckPools[kind] = new Pool(new THREE.Mesh(g, src.mat.clone()));
+  }
+  const allPools = () => [...Object.values(pools).flat(), ...lowPools, ...Object.values(wreckPools)];
+  const wrecks = new Map();              // id -> { srv } (sprängda fordon, samma för alla)
+  const keyOf = (v) => v.sid || v.id;
 
   // --- Slump med rutan som frö -----------------------------------------------------------------
   const rng = (seed) => () => {
@@ -346,6 +358,7 @@ export default function (game) {
         if (!b || (checkHouses && now - b[0] > 5000)) { b = [now, game.world.buildingAt(x, z, y + 1) != null]; blocked.set(o.id, b); }
         if (b[1]) return;
       }
+      if (wrecks.has(keyOf(o))) { wreckPools[o.kind].add(x, y - 0.25, z, o.yaw, 0.04, 0.06); return; }
       (o.kind === 'car' && Math.abs(x - cx) + Math.abs(z - cz) > CAR_NEAR * 1.2 && Math.hypot(x - cx, z - cz) > CAR_NEAR ? lowPools : pools[o.kind])[o.v].add(x, y, z, o.yaw);
     };
     for (const t of tiles.values()) {
@@ -394,7 +407,10 @@ export default function (game) {
       synced = true;
       for (const id of d.taken || []) taken.set(id, { srv: true });
       for (const p of d.parks || []) addPark(p);
-    } else if (d.t === 'take') {
+      for (const id of d.wrecks || []) wrecks.set(id, { srv: true });
+    } else if (d.t === 'wreck') { for (const id of d.ids || []) wrecks.set(id, { srv: true }); }
+    else if (d.t === 'unwreck') wrecks.delete(d.id);
+    else if (d.t === 'take') {
       const p = taken.get(d.id);
       if (p) p.srv = true; else taken.set(d.id, { srv: true });
     } else if (d.t === 'free') taken.delete(d.id);
@@ -423,10 +439,10 @@ export default function (game) {
         const o = geo.tileOrigin(Z, t.tx, t.ty);
         for (const list of [t.air, t.cars]) if (list) for (const v of list) {
           const px = o.x + v.lx, pz = o.z + v.lz;
-          if (!taken.has(v.id) && Math.hypot(px - x, pz - z) <= r) out.push({ id: v.id, kind: v.kind, variant: v.v, x: px, y: terrain.heightAt(px, pz), z: pz, yaw: v.yaw });
+          if (!taken.has(v.id) && !wrecks.has(v.id) && Math.hypot(px - x, pz - z) <= r) out.push({ id: v.id, kind: v.kind, variant: v.v, x: px, y: terrain.heightAt(px, pz), z: pz, yaw: v.yaw });
         }
       }
-      for (const v of extra) if (Math.hypot(v.x - x, v.z - z) <= r) out.push({ id: v.id, kind: v.kind, variant: v.v, x: v.x, y: terrain.heightAt(v.x, v.z), z: v.z, yaw: v.yaw });
+      for (const v of extra) if (!wrecks.has(keyOf(v)) && Math.hypot(v.x - x, v.z - z) <= r) out.push({ id: v.id, kind: v.kind, variant: v.v, x: v.x, y: terrain.heightAt(v.x, v.z), z: v.z, yaw: v.yaw });
       return out;
     },
     take(id) {
@@ -459,6 +475,26 @@ export default function (game) {
       return h;
     },
     despawn(h) { dyn.delete(h); },
+    // Explosion: parkerade/lämnade fordon inom r m (närmast först, högst max) blir vrak för alla.
+    // Returnerar [{ x, z, kind }] för de som sprängdes.
+    blast(x, z, r, max = 6) {
+      const hits = [];
+      for (const t of tiles.values()) {
+        const o = geo.tileOrigin(Z, t.tx, t.ty);
+        for (const list of [t.air, t.cars]) if (list) for (const v of list) {
+          const px = o.x + v.lx, pz = o.z + v.lz, d = Math.hypot(px - x, pz - z);
+          if (d <= r + (v.kind === 'car' ? 1.5 : 5) && !taken.has(v.id) && !wrecks.has(v.id)) hits.push({ id: v.id, x: px, z: pz, kind: v.kind, d });
+        }
+      }
+      for (const v of extra) { const d = Math.hypot(v.x - x, v.z - z); if (d <= r + 2 && !wrecks.has(keyOf(v))) hits.push({ id: keyOf(v), x: v.x, z: v.z, kind: v.kind, d }); }
+      hits.sort((a, b) => a.d - b.d);
+      const out = hits.slice(0, max);
+      if (!out.length) return out;
+      for (const h of out) wrecks.set(h.id, { srv: false });
+      game.send({ t: 'wreck', list: out.map((h) => { const ll = game.toLatLon(new THREE.Vector3(h.x, 0, h.z)); return { id: h.id, lat: ll.lat, lon: ll.lon, alt: terrain.heightAt(h.x, h.z) ?? 0 }; }) });
+      dirty = true;
+      return out.map((h) => ({ x: h.x, z: h.z, kind: h.kind }));
+    },
     // Bilarnas egenskaper: carSpec(variant) → { name, color, power, fmax, drag }
     carSpec: (v) => CARS[(v | 0) % CARS.length],
     // Spelarens bil: drive(variant) ger den färg och motor, playerCar = nuvarande variant

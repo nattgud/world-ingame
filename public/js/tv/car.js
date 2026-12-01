@@ -17,6 +17,7 @@ export const POWER = 120000;        // W (≈160 hk)
 export const FMAX = 7000;           // N, max dragkraft
 export const DRAG = 0.42;           // 0.5 · ρ · Cd · A
 const CRASH_V = 19.5;          // m/s (70 km/h): långsammare än så studsar bilen i stället för att krascha
+const WALL_CRASH = 17;        // m/s (≈60 km/h) rakt in i en vägg: krasch. Snett in räknas bara farten mot väggen
 const ROLL = 0.015;          // rullmotstånd
 const MU = 1.0;              // däckfriktion (torr asfalt)
 const BRAKE = 9.5;           // m/s² vid full broms
@@ -141,7 +142,7 @@ export class Car {
     }
 
     // --- Förflyttning och markkontakt ---
-    const ox = this.pos.x, oz = this.pos.z, oyPrev = this.pos.y;
+    const ox = this.pos.x, oz = this.pos.z, oyPrev = this.pos.y, wasAir = this.airborne;
     const nx = ox + this.vx * dt, nz = oz + this.vz * dt;
     const gh = world.groundAt(nx, nz);
     if (gh == null) {                       // terrängen inte laddad: stå still
@@ -217,6 +218,17 @@ export class Car {
       }
     }
 
+    // --- Vatten: kör eller landar bilen i vattnet går den sönder ---
+    // (Står bilen redan i vattnet – start eller vattenmask som ändrats – kan den köra upp på land.)
+    if (world.waterAt && !this.airborne) {
+      if (wasAir) { if (world.waterAt(nx, nz)) return this.crash('Landade i vattnet'); }
+      else if (!world.waterAt(ox, oz)) {
+        const hv = Math.hypot(this.vx, this.vz);
+        // Fronten kör ut i vattnet: bilen går sönder (ingen studs mot stranden)
+        if (hv > 0.5 && world.waterAt(nx + this.vx / hv * 2.2, nz + this.vz / hv * 2.2)) return this.crash('Körde ner i vattnet');
+      }
+    }
+
     // --- Byggnader: testa bilens fyra hörn och mitten ---
     // (Startar bilen inuti ett hus är den ett "spöke" tills den kommit ut, annars blir det kraschloop)
     const corners = [[0, 0], [-0.8, -1.85], [0.8, -1.85], [-0.8, 1.85], [0.8, 1.85]];
@@ -227,11 +239,25 @@ export class Car {
       if (top != null && this.pos.y < top) {
         inside = true;
         if (this.ghost) continue;
-        if (Math.hypot(this.vx, this.vz) > CRASH_V) return this.crash('Krockade med en byggnad');
-        // I lägre fart: bilen studsar tillbaka från väggen
-        // (även riktningen: annars sitter ett hörn kvar i väggen när bilen svängt in mot den, och bilen fastnar)
-        this.pos.x = ox; this.pos.z = oz; this.heading = oHead; this.yawRate = 0;
-        this.vx *= -0.25; this.vz *= -0.25; this.spinVel = 0;
+        // Väggens normal vid hörnet: bara farten rakt in i väggen räknas som smäll – snuddar bilen
+        // väggen glider den längs med den (skrapar och tappar lite fart)
+        let n = world.wallNormal ? world.wallNormal(px, pz, this.pos.y) : null;
+        const hv = Math.hypot(this.vx, this.vz);
+        if (!n) n = hv > 0.01 ? { x: -this.vx / hv, z: -this.vz / hv } : { x: -fx, z: -fz };
+        const vn = -(this.vx * n.x + this.vz * n.z);                     // fart in i väggen
+        if (vn > WALL_CRASH) return this.crash('Krockade med en byggnad');
+        // Tillbaka till förra läget (även riktningen: annars sitter ett hörn kvar i väggen när bilen svängt
+        // in mot den), en bit ut från väggen
+        this.pos.x = ox + n.x * 0.05; this.pos.z = oz + n.z * 0.05; this.heading = oHead; this.yawRate = 0;
+        if (vn > 0) {
+          const tx = this.vx + vn * n.x, tz = this.vz + vn * n.z;        // farten längs väggen
+          const keep = 1 - Math.min(0.6, vn * 0.05);                      // skrap: hårdare smäll, mer tapp
+          this.vx = tx * keep + n.x * vn * 0.2; this.vz = tz * keep + n.z * vn * 0.2;   // lite studs
+          // Snurr av en träff vid ett hörn (vridimpuls kring bilens mitt)
+          const cx = px - this.pos.x, cz = pz - this.pos.z;
+          this.spinVel = clamp(this.spinVel + (cz * n.x - cx * n.z) * vn * 0.06, -2.5, 2.5);
+          this.wallHit = Math.max(this.wallHit || 0, vn);                // main.js: skador och vibration
+        }
         inside = false;
         break;
       }

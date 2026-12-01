@@ -335,6 +335,8 @@ export class LiveTraffic {
         bx = fx - dx * TRAIN_CAR; bz = fz - dz * TRAIN_CAR;
         const by = this.trainY(bx, bz, fy);
         const m = o.group.children[i];
+        // Vagnen bortom spårets ände: inne i en tunnel (tunnlarna finns inte i spårdatan) – syns inte
+        m.visible = !!this.railNear((fx + bx) / 2, (fz + bz) / 2, 8);
         m.position.set((fx + bx) / 2, (fy + by) / 2, (fz + bz) / 2);
         // Modellens front är åt −z; sista vagnen (hytt) vänd bakåt
         const yaw = Math.atan2(-dx, -dz) + (i === o.cars - 1 && i > 0 ? Math.PI : 0);

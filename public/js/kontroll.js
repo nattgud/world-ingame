@@ -217,6 +217,7 @@
     var r = thEl.getBoundingClientRect();
     var f = 1 - (e.clientY - r.top) / r.height;      // 0 nederst, 1 överst
     f = Math.max(0, Math.min(1, f));
+    if (!centeredTh() && f < 0.08) f = 0;              // flygplan: nedersta biten = gasen helt av
     throttle = centeredTh() ? (f * 2 - 1) : f;
     drawThrottle();
   }
@@ -628,7 +629,7 @@
     var plane = game.vehicle === 'plane', heli = game.vehicle === 'heli', gps = game.vehicle === 'gps', train = game.vehicle === 'train', car = !plane && !heli && !gps && !train;
     updateGps();
     $('planeModeRow').classList.toggle('hidden', !plane);
-    $('brakeBtn').classList.toggle('hidden', !car);
+    $('brakeBtn').classList.toggle('hidden', !car && !plane);     // flygplan: hjulbroms vid landning
     // GPS-läge: bilen följer mobilens position – inga reglage för gas, broms eller styrning
     document.body.classList.toggle('gpsMode', gps || train);
     if (gps) $('info').textContent = '📍 GPS-läge: bilen följer din position';

@@ -6,7 +6,7 @@
  * studsar utan att något extra skickas över nätet.
  *
  * - Krocklådor som följer modellerna (models.js): varje fordon är en eller flera lådor som vrids med
- *   fordonets kurs (lutning ignoreras). Bil: karossen. Helikopter: kabin, stjärtbom och rotorskiva.
+ *   fordonets kurs (lutning ignoreras). Bil: karossen. Helikopter: kabin och stjärtbom.
  *   Flygplan: kropp, vingar och stjärt. Lådorna testas med separerande axlar (SAT) i planet plus
  *   överlapp i höjdled; minsta överlappet ger krockytans normal (även uppifrån, t.ex. landa på en bil).
  *   En träff utanför mitten får bilen att snurra.
@@ -25,8 +25,7 @@ const MASS = { car: 1350, heli: 2500, plane: 1100 };
 const BOXES = {
   car: [[CAR_HW, CAR_HL, 0, 0, 1.4]],
   heli: [[0.9, 2.1, -0.7, 0, 2.7],          // kabin, medar till motorkåpa
-    [0.35, 2.4, 3.8, 1.4, 3.0],             // stjärtbom med fena
-    [4.3, 4.3, 0, 2.95, 3.3]],              // rotorskiva (10 m)
+    [0.35, 2.4, 3.8, 1.4, 3.0]],            // stjärtbom med fena (rotorn har ingen kollisionslåda)
   plane: [[0.65, 4.75, 1.2, -0.7, 1.1],     // kropp med cockpit
     [5.7, 0.95, 0.2, -0.35, 0.05],          // vingar
     [1.9, 0.55, 5.4, 0, 1.9]],              // höjdroder och fena

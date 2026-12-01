@@ -1,7 +1,8 @@
-// tredje-person – handkontrollen: kliv ur/in, skjut, hoppa, och en styrspak när man går till fots.
+// tredje-person – handkontrollen: kliv ur/in, skjut, byt vapen, hoppa, och en styrspak när man går till fots.
 export default function (ctl) {
   ctl.addButton('🚪', { title: 'Kliv ur / in', down: () => ctl.send({ t: 'f' }) });
   const shootB = ctl.addButton('🔫', { title: 'Skjut', down: () => ctl.send({ t: 'shoot' }) });
+  const weaponB = ctl.addButton('🔄', { title: 'Byt vapen', down: () => ctl.send({ t: 'weapon' }) });
   const jumpB = ctl.addButton('⤴', { title: 'Hoppa', down: () => ctl.send({ t: 'jump' }) });
 
   // Styrspak (vänster nere): upp = gå framåt, sidorna = sväng, långt ut = spring
@@ -33,8 +34,12 @@ export default function (ctl) {
   pad.addEventListener('pointerup', end); pad.addEventListener('pointercancel', end);
 
   // Spaken och skott/hopp visas bara till fots
-  const show = (on) => { pad.style.display = on ? 'block' : 'none'; for (const b of [shootB, jumpB]) if (b) b.style.display = on ? '' : 'none'; };
+  const show = (on) => { pad.style.display = on ? 'block' : 'none'; for (const b of [shootB, weaponB, jumpB]) if (b) b.style.display = on ? '' : 'none'; };
   show(false);
-  ctl.on('game', (d) => { if (d && typeof d.foot === 'boolean') show(d.foot); });
+  ctl.on('game', (d) => {
+    if (!d) return;
+    if (typeof d.foot === 'boolean') show(d.foot);
+    if (typeof d.icon === 'string' && shootB) shootB.textContent = d.icon;      // skjutknappen visar vapnet
+  });
   return { stop() { clearInterval(timer); } };
 }

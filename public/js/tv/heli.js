@@ -21,6 +21,7 @@ const YAW = 1.25;         // rad/s girhastighet med pedalerna (sväva)
 const VSIDE = 20;         // m/s största fart rakt åt sidan (≈72 km/h)
 const TURN = 0.7;         // rad/s sväng av full sidlutning i full fart (krängande sväng)
 const CEIL = 6000;        // m, max höjd
+const HELI_WALL = 8;      // m/s (≈30 km/h) rakt in i en vägg: krasch, långsammare ger en stöt
 
 const _e = new THREE.Euler();
 const fwd = new THREE.Vector3();
@@ -137,7 +138,21 @@ export class Heli {
     if (top != null && top > gh) {
       if (ny < top) {
         if (oy >= top - 0.3) { floor = top; roof = true; }
-        else return this.crash('Flög in i en byggnad');
+        else {
+          // Mot en vägg i sidled: långsamt = en stöt bort från väggen (skador), snabbt = krasch
+          let n = world.wallNormal ? world.wallNormal(nx, nz, ny) : null;
+          if (!n) n = hs > 0.01 ? { x: -this.vel.x / hs, z: -this.vel.z / hs } : { x: 1, z: 0 };
+          const vn = -(this.vel.x * n.x + this.vel.z * n.z);
+          if (vn > HELI_WALL) return this.crash('Flög in i en byggnad');
+          this.pos.set(ox + n.x * 0.1, ny, oz + n.z * 0.1);
+          if (vn > 0) {
+            this.vel.x += vn * n.x * 1.3; this.vel.z += vn * n.z * 1.3;    // bort från väggen, lite studs
+            this.vel.x *= 0.7; this.vel.z *= 0.7;
+            this.wallHit = Math.max(this.wallHit || 0, vn);
+          }
+          this.updateQ();
+          return null;
+        }
       } else if (ny < top + 0.5) { floor = top; roof = true; }
     }
 

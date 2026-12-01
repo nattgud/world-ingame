@@ -134,7 +134,8 @@ module.exports = function createMods(core) {
   }
   function playerInfo(p) {
     const q = pPos(p), ll = q ? posToLL(q) : null;
-    return { id: p.id, name: p.name || '', lat: ll && ll.lat, lon: ll && ll.lon, alt: ll && ll.alt, kind: ['plane', 'car', 'heli'][p.kind] || null, alive: !!p.state };
+    const st = p.state, rq = st && st.length >= 21 ? { x: st.readInt16LE(13) / 32767, y: st.readInt16LE(15) / 32767, z: st.readInt16LE(17) / 32767, w: st.readInt16LE(19) / 32767 } : null;
+    return { id: p.id, name: p.name || '', lat: ll && ll.lat, lon: ll && ll.lon, alt: ll && ll.alt, kind: ['plane', 'car', 'heli'][p.kind] || null, alive: !!p.state, q: rq };
   }
   function near(pos, r) {
     const out = [];

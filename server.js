@@ -2819,7 +2819,7 @@ const mpDecel = (kind, s) => kind === 1 ? 0.6 + 0.42 * s * s / 1350 : 0.8;   // 
 setInterval(() => {
   const now = Date.now();
   for (const p of players.values()) {
-    if (!p.state || (p.state[0] & 128) || now - (p.rxT || now) < 400) continue;
+    if (!p.state || (p.state[0] & 128) || now - (p.rxT || now) < 2000) continue;   // 2 s: ett hack i en långsam TV räknas inte som borta
     if (!p.ext) {
       // Ett fordon som står still skickar bara 1 gång/s – först efter 2,5 s tyst räknas det som borta
       const st0 = p.state, moving = Math.hypot(st0.readInt16LE(21), st0.readInt16LE(23), st0.readInt16LE(25)) > 3;

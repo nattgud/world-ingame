@@ -1432,6 +1432,12 @@ export class Terrain {
     return !!(e && e.flat);
   }
 
+  // Vatten under punkten för fysiken: OSM-ytorna där de finns (exakta stränder), annars höjddatans vattenmask
+  waterAt(x, z) {
+    const t = geo.worldToTile(14, x, z);
+    return this.waterData.has(t.tx + '/' + t.ty) ? this.inWaterPoly(x, z) : this.isWaterAt(x, z);
+  }
+
   // Ligger världspunkten i en vattenyta från OSM (hav, sjö, å, kanal)? Saknas ytorna: false.
   inWaterPoly(x, z) {
     const t = geo.worldToTile(14, x, z), ws = this.waterData.get(t.tx + '/' + t.ty);

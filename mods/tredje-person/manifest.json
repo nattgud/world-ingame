@@ -1,11 +1,13 @@
 {
   "id": "tredje-person",
   "namn": "Tredje person",
-  "version": "1.7.1",
-  "beskrivning": "Kliv ur fordonet (F eller 🚪) och gå, spring och hoppa. Kliv in i parkerade bilar, flygplan och helikoptrar, hoppa på tåg som står still, och skjut (G eller 🔫) – servern avgör träffarna.",
-  "ikon": "🚶",
+  "version": "1.9.3",
+  "beskrivning": "Kliv ur fordonet (F eller ðŸšª) och gÃ¥, spring och hoppa. Kliv in i parkerade bilar, flygplan och helikoptrar, hoppa pÃ¥ tÃ¥g som stÃ¥r still. Hoppa ur flygplanet och dra fallskÃ¤rmen med Mellanslag. Vapen: pistol, bazooka och granater (1/2/3, Q eller ðŸ”„ byter) â€“ raketer och granater sprÃ¤nger hus och fordon. Servern avgÃ¶r trÃ¤ffarna.",
+  "ikon": "ðŸš¶",
   "api": 1,
-  "kraver": ["fordon"],
+  "kraver": [
+    "fordon"
+  ],
   "server": "server.js",
   "spel": "tv.js",
   "kontroll": "kontroll.js"

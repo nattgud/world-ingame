@@ -93,6 +93,7 @@ const FIX_R = 400;          // m: dörrar och skyltar ritas inom detta avstånd
 const CUT_UNDER = 1.6;      // m under däckets ovansida (däcket är 1,1 m tjockt)
 const CUT_OVER = 6;         // fri höjd över däcket
 const CUT_MIN = 3;          // tunnare överdel än så ritas inte
+const RAIL_CLEAR = 7;       // m fri höjd i tunneln där ett spår går genom ett hus
 
 export class Buildings {
   constructor(scene, terrain) {
@@ -111,6 +112,48 @@ export class Buildings {
     this.tris = 0;
     this.loading = 0;
     this.detail = true;         // typberoende utseende (kyrktorn m.m.) – av när den automatiska kvaliteten sparar
+    this.ruins = new Set();     // sprängda hus ("tx/ty/n", n = husets nummer i serverns lista): ritas som ruiner
+  }
+
+  // --- Sprängda hus (moddar): ruinerna är låga, svedda väggrester utan kollision ---
+  setRuin(id, on = true) {
+    id = String(id);
+    if (on) this.ruins.add(id); else this.ruins.delete(id);
+    const m = /^(-?\d+)\/(-?\d+)\/(\d+)$/.exec(id);
+    const t = m && this.tiles.get(m[1] + '/' + m[2]);
+    if (t) for (const b of t.list) if (b.col === +m[3]) { b.ruin = on; this.dirty = true; }
+  }
+
+  // Hus (inte ruiner) vars grundyta ligger inom r m från punkten och som inte är helt under den.
+  // [{ id, d (m till väggen, 0 = inuti), vol (m³ ungefär), x, z, top }], närmast först, högst max st.
+  blastNear(x, z, y, r, max = 3) {
+    const out = [], s = geo.tileSize(BZ), seen = new Set();
+    const a = geo.worldToTile(BZ, x - r, z - r), c = geo.worldToTile(BZ, x + r, z + r);
+    for (let ty = a.ty; ty <= c.ty; ty++) for (let tx = a.tx; tx <= c.tx; tx++) {
+      const t = this.tiles.get(tx + '/' + ty);
+      if (!t || t.state !== 'ok') continue;
+      const o = geo.tileOrigin(BZ, tx, ty), lx = x - o.x, lz = z - o.z;
+      for (let gy = Math.floor((lz - r) / CELL); gy <= Math.floor((lz + r) / CELL); gy++) {
+        for (let gx = Math.floor((lx - r) / CELL); gx <= Math.floor((lx + r) / CELL); gx++) {
+          const cell = t.grid.get(gx + gy * 1000);
+          if (!cell) continue;
+          for (const b of cell) {
+            if (seen.has(b) || b.ruin) continue;
+            seen.add(b);
+            if (lx < b.minx - r || lx > b.maxx + r || lz < b.minz - r || lz > b.maxz + r) continue;
+            const d = pointInPoly(b.pts, lx, lz) ? 0 : edgeDist(b.pts, lx, lz);
+            if (d > r) continue;
+            const base = b.base != null ? b.base : (this.terrain.heightAt(o.x + b.cx, o.z + b.cz) || 0);
+            const top = base + b.h + (b.gable ? b.gable.rise : 0);
+            if (y != null && y > top + r * 0.5) continue;                 // smällen var ovanför taket
+            const vol = (b.maxx - b.minx) * (b.maxz - b.minz) * 0.75 * Math.max(3, b.h);
+            out.push({ id: tx + '/' + ty + '/' + b.col, d, vol, x: o.x + b.cx, z: o.z + b.cz, top });
+          }
+        }
+      }
+    }
+    out.sort((p, q) => p.d - q.d);
+    return out.slice(0, max);
   }
 
   setDetail(on) {
@@ -218,7 +261,7 @@ export class Buildings {
         if (z < minz) minz = z; if (z > maxz) maxz = z;
         cx += x; cz += z;
       }
-      const b = { pts, h: a[0], minx, maxx, minz, maxz, cx: cx / cnt, cz: cz / cnt, roof: null, base: null, baseZ: -1, col: n, cls: cls.get(n) || null, church: undefined, style: null, poi: null, pname: null, design: null, ent: null, front: null };
+      const b = { pts, h: a[0], minx, maxx, minz, maxz, cx: cx / cnt, cz: cz / cnt, roof: null, base: null, baseZ: -1, col: n, cls: cls.get(n) || null, church: undefined, style: null, poi: null, pname: null, design: null, ent: null, front: null, ruin: this.ruins.has(t.tx + '/' + t.ty + '/' + n) };
       const pp = poi.get(n);
       b.style = (b.cls && STYLE_OF[b.cls]) || null;
       if (pp) {
@@ -232,6 +275,17 @@ export class Buildings {
       const des = b.design;
       if (des && des.win && !(b.cls && CHURCH.has(b.cls))) b.style = { ...STYLES.civic, wall: des.wall || STYLES.civic.wall, roof: des.roof || STYLES.civic.roof };
       if (b.style && b.style.minH && b.h < b.style.minH) b.h = b.style.minH;
+      // Dubblett (samma hus två gånger: konturen och en byggnadsdel, eller OSM + Overture): bara ett ritas,
+      // det högsta, med typ och verksamhet från det som har dem
+      const dup = (t.grid.get(Math.floor(b.cx / CELL) + Math.floor(b.cz / CELL) * 1000) || []).find((o) =>
+        Math.abs(o.cx - b.cx) < 1.5 && Math.abs(o.cz - b.cz) < 1.5 &&
+        Math.abs((o.maxx - o.minx) - (maxx - minx)) < 2 && Math.abs((o.maxz - o.minz) - (maxz - minz)) < 2);
+      if (dup) {
+        if (b.h > dup.h) dup.h = b.h;
+        if (!dup.cls && b.cls) { dup.cls = b.cls; dup.style = b.style; }
+        if (!dup.poi && b.poi) { dup.poi = b.poi; dup.pname = b.pname; dup.design = b.design; }
+        continue;
+      }
       t.list.push(b);
       // Lägg in i kollisionsrutnätet
       for (let gy = Math.floor(minz / CELL); gy <= Math.floor(maxz / CELL); gy++) {
@@ -290,10 +344,10 @@ export class Buildings {
     const c = t.grid.get(Math.floor(lx / CELL) + Math.floor(lz / CELL) * 1000);
     if (!c) return null;
     for (const b of c) {
-      if (lx < b.minx || lx > b.maxx || lz < b.minz || lz > b.maxz) continue;
+      if (b.ruin || lx < b.minx || lx > b.maxx || lz < b.minz || lz > b.maxz) continue;
       if (pointInPoly(b.pts, lx, lz)) {
         const base = b.base != null ? b.base : (this.terrain.heightAt(x, z) || 0);
-        const cut = this.bridgeCut(b, t);
+        const cut = this.cutFor(b, t, base);
         if (cut && base + b.h + 0.5 + (b.gable ? b.gable.rise : 0) > cut[0][0]) {
           const P = Buildings.pieces(base, base + b.h + 0.5, cut);
           if (!P.length) continue;
@@ -360,6 +414,38 @@ export class Buildings {
     return m;
   }
 
+  // Går ett spår (i marknivå, ingen bro) genom huset? Då får det en tunnel: en öppning från marken upp
+  // RAIL_CLEAR m, som där en bro går igenom (tåget kör under resten av huset). Sparas tills vägdatan byts.
+  railThrough(b, t) {
+    const r = this.terrain.roadData && this.terrain.roadData.get(t.tx + '/' + t.ty);
+    if (!r) return !!b.rail;
+    if (b.railOf === r) return b.rail;
+    b.railOf = r; b.rail = false;
+    const sc = geo.tileSize(BZ) / 4096;
+    for (const l of r) {
+      if ((l[0] & 15) !== 8 || l[0] & 0x200) continue;
+      for (let i = 1; i + 3 < l.length; i += 2) {
+        const ax = l[i] * sc, az = l[i + 1] * sc, ex = l[i + 2] * sc - ax, ez = l[i + 3] * sc - az;
+        if (Math.max(ax, ax + ex) < b.minx || Math.min(ax, ax + ex) > b.maxx || Math.max(az, az + ez) < b.minz || Math.min(az, az + ez) > b.maxz) continue;
+        const L = Math.hypot(ex, ez) || 1;
+        for (let d = 0; d <= L; d += 2) if (pointInPoly(b.pts, ax + ex * d / L, az + ez * d / L)) return (b.rail = true);
+      }
+    }
+    return false;
+  }
+
+  // Öppningarna i huset: broar som går igenom (bridgeCut) och tunneln för ett spår. base: husets fot.
+  cutFor(b, t, base) {
+    const bc = this.bridgeCut(b, t);
+    if (!this.railThrough(b, t)) return bc;
+    if (b.cfB === bc && b.cfBase === base) return b.cf;
+    const all = [[base - 1, base + RAIL_CLEAR], ...(bc || [])].sort((p, q) => p[0] - q[0]);
+    const m = [all[0].slice()];
+    for (const g of all) { const l = m[m.length - 1]; if (g[0] <= l[1]) l[1] = Math.max(l[1], g[1]); else m.push(g.slice()); }
+    b.cfB = bc; b.cfBase = base; b.cf = m;
+    return m;
+  }
+
   // Delarna [y0, y1] av byggnaden mellan base och top som finns kvar när bröppningarna (cut) tagits bort.
   // Den nedersta delen behöver vara minst 1 m, de andra CUT_MIN.
   static pieces(base, top, cut) {
@@ -386,6 +472,9 @@ export class Buildings {
         t.blSeen = e.list;
         if (e.list.length || t.hadCut) stale = true;
       }
+      // Vägdatan (spåren) kom eller byttes: hus med spår genom sig får sin tunnel
+      const r = this.terrain.roadData && this.terrain.roadData.get(t.tx + '/' + t.ty);
+      if (r && r !== t.rdSeen) { t.rdSeen = r; if (r.some((l) => (l[0] & 15) === 8)) stale = true; }
     }
     return stale;
   }
@@ -486,7 +575,21 @@ export class Buildings {
       };
 
       let segs;                         // väggarna i marknivå (för dörrar och skyltar)
-      const cut = this.bridgeCut(b, c.t);
+      if (b.ruin) {
+        // Sprängt: svedda väggrester i olika höjd och en låg grushög, inga fönster eller skyltar
+        const dk = [wc[0] * 0.3 + 0.04, wc[1] * 0.28 + 0.04, wc[2] * 0.26 + 0.04];
+        for (let i = 0; i < n; i++) {
+          const j = (i + 1) % n, r = Math.abs(Math.sin(b.col * 12.9898 + i * 78.233) * 43758.5) % 1;
+          wallQuad(wall, x0, z0, b.pts[i * 2], b.pts[i * 2 + 1], b.pts[j * 2], b.pts[j * 2 + 1], y0, y0 + 1.1 + r * Math.min(6, b.h * 0.45), dk, 0, 0);
+        }
+        for (const tri of b.roof) for (let k = 0; k < 3; k++) {
+          wall.P.push(x0 + b.pts[tri[k] * 2], y0 + 1.2, z0 + b.pts[tri[k] * 2 + 1]);
+          wall.C.push(dk[0] * 0.7, dk[1] * 0.7, dk[2] * 0.7);
+          wall.U.push(PLAIN_U, PLAIN_V); wall.T.push(0, 1);
+        }
+        continue;
+      }
+      const cut = this.cutFor(b, c.t, y0);
       if (cut) c.t.hadCut = true;
       if (cut && y1 + (b.gable ? b.gable.rise : 0) > cut[0][0]) {
         // En bro går igenom: nedre delen upp till däcket, övre delen från öppningen (platta tak)

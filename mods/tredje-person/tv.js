@@ -2,15 +2,18 @@
  * tredje-person – kliv ur fordonet och gå, kliv in i parkerade fordon (modden fordon), hoppa på tåg
  * som står still eller kör långsamt, och skjut (servern avgör träffarna).
  *
- * Till fots (som moderna tredjepersonsspel): musen styr kameran (klicka i spelet så fångas pekaren,
- * Esc släpper den), figuren vänder sig dit kameran tittar, hårkorset i mitten är siktet. W/S framåt/bakåt,
+ * Till fots (som moderna tredjepersonsspel): musen styr kameran (pekaren fångas när man kliver ur med F,
+ * annars genom att klicka i spelet; Esc släpper den), figuren vänder sig dit kameran tittar, hårkorset i mitten är siktet. W/S framåt/bakåt,
  * A/D i sidled, Shift springa, Mellanslag hoppa, vänsterklick (eller G) skjuta. ←/→ vrider kameran utan mus.
+ * Vapen: 1 pistol, 2 bazooka, 3 granat (Q eller mushjulet byter). Raketer och granater spränger hus och fordon.
  * F kliver ur och in (i fordonet eller ett parkerat fordon, eller på/av ett tåg).
  * Mobilen: styrspak och knappar (kontroll.js).
  */
 export default function (game) {
   const { THREE, scene, camera, terrain, renderer } = game;
   const WALK = 1.8, RUN = 5.5, BACK = 1.6, STRAFE = 1.7, TURN = 2.2, SENS = 0.0022, JUMP = 4.6, G = 9.81;
+  // Fallskärm: fritt fall högst ~200 km/h, under skärmen sjunker man 5 m/s och glider framåt (W fortare, S långsammare)
+  const FALL_MAX = 55, CHUTE_VY = 5, GLIDE = 6, CHUTE_MIN = 8;
   const TRAIN_MAX = 2.8;                 // m/s: på och av tåget bara under ~10 km/h
   const fordon = () => game.mod('fordon');
 
@@ -31,6 +34,30 @@ export default function (game) {
   const mat = new THREE.MeshBasicMaterial({ vertexColors: true });
   const SHIRTS = [[0.8, 0.2, 0.15], [0.15, 0.5, 0.3], [0.2, 0.35, 0.8], [0.9, 0.65, 0.1], [0.55, 0.25, 0.7], [0.1, 0.6, 0.7], [0.9, 0.9, 0.9]];
   const SKIN = [0.93, 0.76, 0.62], PANTS = [0.18, 0.2, 0.28], SHOE = [0.08, 0.08, 0.08], HAIR = [0.25, 0.17, 0.1], GUN = [0.1, 0.1, 0.11];
+  const OLIVE = [0.3, 0.34, 0.2], NADE_C = [0.22, 0.3, 0.16];
+  // Vilket vapen som syns: gun = 1 pistol, 2 bazooka, 3 granat (true från äldre versioner = pistol)
+  const showWeapon = (u, gun) => { u.gun.visible = !!gun; const n = gun === true ? 1 : gun | 0; if (u.wpn) u.wpn.forEach((w, i) => { w.visible = i + 1 === n; }); };
+  // Fallskärmen: en välvd kupol i två färger med linor ned till axlarna
+  function makeChute() {
+    const g = new THREE.Group();
+    const cols = [0xe8452c, 0xf2f2f2];
+    for (let i = 0; i < 8; i++) {
+      const geo = new THREE.SphereGeometry(3.4, 4, 6, i * Math.PI / 4, Math.PI / 4, 0, Math.PI / 2.4);
+      const m = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: cols[i % 2], emissive: cols[i % 2], emissiveIntensity: 0.3, side: THREE.DoubleSide }));
+      g.add(m);
+    }
+    g.children.forEach((m) => { m.scale.y = 0.5; m.position.y = 4.2; });
+    const pts = [], R = 3.4 * Math.sin(Math.PI / 2.4), Y = 4.2 + 3.4 * Math.cos(Math.PI / 2.4) * 0.5;
+    for (let i = 0; i < 8; i++) {
+      const a = i * Math.PI / 4;
+      pts.push(new THREE.Vector3(Math.sin(a) * R, Y, Math.cos(a) * R), new THREE.Vector3((i < 4 ? 0.22 : -0.22), 1.55, 0));
+    }
+    g.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0x333333 })));
+    g.visible = false;
+    return g;
+  }
+  function chuteOf(ch) { if (!ch.userData.chute) { ch.userData.chute = makeChute(); ch.add(ch.userData.chute); } return ch.userData.chute; }
+
   function makeChar(colorIdx) {
     const shirt = SHIRTS[colorIdx % SHIRTS.length];
     const root = new THREE.Group(), fig = new THREE.Group();
@@ -42,10 +69,18 @@ export default function (game) {
     part(mergeTwo(box(0.24, 0.26, 0.24, SKIN, 0.13), box(0.25, 0.08, 0.25, HAIR, 0.27)), 0, 1.55, 0);   // huvud
     const arm = () => mergeTwo(box(0.12, 0.5, 0.13, shirt, -0.25), box(0.1, 0.12, 0.11, SKIN, -0.56));
     const arms = [part(arm(), -0.3, 1.48, 0), part(arm(), 0.3, 1.48, 0)];
-    const gun = new THREE.Mesh(mergeTwo(box(0.06, 0.1, 0.38, GUN, 0), box(0.05, 0.14, 0.06, GUN, -0.1)), mat);
+    // Vapnen i handen (ett syns åt gången): pistol, bazooka (rör över axeln), granat
+    const gun = new THREE.Group();
+    const wpn = [
+      new THREE.Mesh(mergeTwo(box(0.06, 0.1, 0.38, GUN, 0), box(0.05, 0.14, 0.06, GUN, -0.1)), mat),
+      new THREE.Mesh(mergeTwo(box(0.15, 0.15, 1.15, OLIVE, 0.12), box(0.06, 0.16, 0.08, GUN, -0.06)), mat),
+      new THREE.Mesh(box(0.1, 0.12, 0.1, NADE_C, 0), mat),
+    ];
+    wpn[1].position.z = 0.1;
+    for (const w of wpn) gun.add(w);
     gun.position.set(0, -0.6, -0.12); gun.rotation.x = Math.PI / 2;
     arms[1].add(gun);
-    root.userData = { legs, arms, gun, phase: 0, fig, colorIdx };
+    root.userData = { legs, arms, gun, wpn, phase: 0, fig, colorIdx };
     root.traverse((o) => { o.frustumCulled = false; });
     if (human) upgrade(root); else waiting.add(root);
     return root;
@@ -123,7 +158,7 @@ export default function (game) {
     u.legs[0].rotation.x = air ? -0.6 : s; u.legs[1].rotation.x = air ? 0.3 : -s;
     u.arms[0].rotation.x = -s * 0.8;
     u.arms[1].rotation.x = gun ? -Math.PI / 2 + 0.1 - (pitch || 0) : s * 0.8;
-    u.gun.visible = !!gun;
+    showWeapon(u, gun);
   }
 
   // Animerad figur: stå, gå (även baklänges), spring, hopp; med vapen pekar höger arm dit man siktar
@@ -134,7 +169,7 @@ export default function (game) {
     else if (sp < 3.2) play(A, 'walk', Math.max(0.5, sp / 1.6) * Math.sign(speed));
     else play(A, 'run', sp / 5.5);
     A.mixer.update(dt);
-    u.gun.visible = !!gun;
+    showWeapon(u, gun);
     if (!gun || !A.arm) return;
     ch.updateMatrixWorld(true);
     // Armen rakt mot siktet: riktningen framåt (−z) lutad med pitch, i världen
@@ -152,7 +187,7 @@ export default function (game) {
   }
 
   // --- Eget läge -----------------------------------------------------------------------------------
-  const me = { on: false, pos: new THREE.Vector3(), yaw: 0, v: 0, vy: 0, fx: 0, fz: 0, hurtT: 0, air: false, train: null, gun: true, sentT: 0, camYaw: 0, pitch: 0, wx: 0, wz: 0 };
+  const me = { on: false, pos: new THREE.Vector3(), yaw: 0, v: 0, vy: 0, fx: 0, fz: 0, hurtT: 0, air: false, train: null, gun: 1, sentT: 0, camYaw: 0, pitch: 0, wx: 0, wz: 0, chute: false };
   const myColor = () => Math.abs(game.playerId | 0);
   let body = null, quiet = false;
   const keys = new Set();
@@ -198,7 +233,9 @@ export default function (game) {
     me.yaw = yaw; me.camYaw = yaw; me.pitch = -0.1; me.v = 0; me.wx = me.wz = 0; me.train = null;
     me.fx = vel.x; me.fz = vel.z; me.vy = vel.y;
     me.air = g == null || me.pos.y > g + 0.6 || Math.hypot(vel.x, vel.z) > 3;
-    if (vehSpeed() > 3) game.showMsg('', 'Hoppade ut!');
+    me.chute = false;
+    if (g != null && me.pos.y - g > 30) game.showMsg('', 'Hoppade ut! Mellanslag = fallskärm');
+    else if (vehSpeed() > 3) game.showMsg('', 'Hoppade ut!');
     setOn(true);
   }
 
@@ -213,7 +250,8 @@ export default function (game) {
       game.setFocus(null);
       game.send({ t: 'off' });
     }
-    game.sendControl({ foot: on });
+    game.sendControl({ foot: on, weapon: me.gun, icon: WEAPONS[me.gun - 1].icon });
+    updateHud();
     if (!on) { mouseHold = false; clearInterval(fireTimer); if (locked()) document.exitPointerLock(); }
     onLock();
   }
@@ -321,7 +359,7 @@ export default function (game) {
     // Fart från fordonet man hoppat ur: luftmotstånd i luften, man rullar/glider av på marken
     let fh = Math.hypot(me.fx, me.fz);
     if (fh > 0) {
-      const dec = me.air ? Math.min(fh, 0.004 * fh * fh * dt) : Math.min(fh, (fh > 6 ? 14 : 9) * dt);
+      const dec = me.chute ? Math.min(fh, (2 + fh * 1.5) * dt) : me.air ? Math.min(fh, 0.004 * fh * fh * dt) : Math.min(fh, (fh > 6 ? 14 : 9) * dt);
       const k = fh > 0.05 ? (fh - dec) / fh : 0;
       me.fx *= k; me.fz *= k; fh *= k;
       if (fh < 0.3) { me.fx = me.fz = 0; fh = 0; }
@@ -329,6 +367,11 @@ export default function (game) {
     if (!me.air && fh < 1.5) {
       const a = 16 * dt;
       me.wx += Math.max(-a, Math.min(a, tx - me.wx)); me.wz += Math.max(-a, Math.min(a, tz - me.wz));
+    } else if (me.chute) {
+      // Under skärmen: glider dit kameran tittar, W fortare, S nästan stilla, A/D i sidled
+      const gl = fw > 0 ? GLIDE * 1.6 : fw < 0 ? GLIDE * 0.3 : GLIDE, a = 4 * dt;
+      const gx = f.x * gl + rx * sd * 3, gz = f.z * gl + rz * sd * 3;
+      me.wx += Math.max(-a, Math.min(a, gx - me.wx)); me.wz += Math.max(-a, Math.min(a, gz - me.wz));
     }
     // Animationens fart: framåt positiv, bakåt negativ (benen går baklänges)
     const fy = fwdOf(me.yaw);
@@ -343,17 +386,32 @@ export default function (game) {
     const nx = me.pos.x + (me.wx + me.fx) * dt, nz = me.pos.z + (me.wz + me.fz) * dt;
     // Hus: väggen stoppar (taket går att stå på om man kommer åt det). I hög fart in i en vägg gör ont.
     const b = game.world && game.world.buildingAt ? game.world.buildingAt(nx, nz, me.pos.y) : null;
+    // Vatten: stranden stoppar (står man redan i vattnet går det att ta sig upp på land)
+    const wet = game.world && game.world.waterAt ? (x, z) => game.world.waterAt(x, z, me.pos.y + 0.7) : () => false;
     if (b != null && b > me.pos.y + 0.7) { if (fh > 3) impact(0, fh / 0.7); me.wx = me.wz = 0; me.fx = me.fz = 0; }
+    else if (wet(nx, nz) && !wet(me.pos.x, me.pos.z)) { me.wx = me.wz = 0; me.fx = me.fz = 0; }
     else { me.pos.x = nx; me.pos.z = nz; }
     const g = groundAt(me.pos.x, me.pos.z, me.pos.y + 0.7);
     if (jumpReq && !me.air) { me.vy = JUMP; me.air = true; }
+    else if (jumpReq && me.air && !me.chute) {
+      // Mellanslag i luften: fallskärmen (inte för nära marken)
+      if (g == null || me.pos.y - g > CHUTE_MIN) { me.chute = true; game.showMsg('', 'Fallskärmen ute – W/S glid, A/D sidled'); }
+      else game.showMsg('', 'För lågt för fallskärmen!');
+    }
     jumpReq = false;
     if (g == null) return;
     if (me.air || me.pos.y > g + 0.6) {
       me.air = true;
-      me.vy -= G * dt; me.pos.y += me.vy * dt;
-      if (me.pos.y <= g) { impact(me.vy, Math.hypot(me.fx, me.fz)); me.pos.y = g; me.vy = 0; me.air = false; }
-    } else me.pos.y = g;                                                   // steg upp/ned till marken
+      if (me.chute) me.vy += (-CHUTE_VY - me.vy) * Math.min(1, dt * 2.2);   // skärmen bromsar fallet
+      else me.vy = Math.max(-FALL_MAX, me.vy - G * dt);                    // luftmotståndet: högst ~200 km/h
+      me.pos.y += me.vy * dt;
+      if (me.pos.y <= g) {
+        // Under skärmen landar man mjukt (om man inte fortfarande har fart från fordonet)
+        if (!me.chute || me.vy < -9 || fh > 10) impact(me.vy, fh);
+        me.pos.y = g; me.vy = 0; me.air = false; me.chute = false;
+        me.wx *= 0.3; me.wz *= 0.3;
+      }
+    } else { me.pos.y = g; me.chute = false; }                           // steg upp/ned till marken
   }
   const has = (...c) => c.some((k) => keys.has(k));
   let freeT = 0;
@@ -362,6 +420,109 @@ export default function (game) {
   let shotT = 0;
   const _ray = new THREE.Raycaster(), _ndc = new THREE.Vector2();
   // Strålen från kameran genom hårkorset, mot andra figurer, hus och mark (≤ 250 m)
+  // Fordonens träffytor: lådor i modellens egna mått (models.js: framåt = −z, y från modellens origo) som
+  // följer formen – kaross, vingar, stjärt, medar. Rotorer och propellrar har ingen träffyta.
+  // [x0, x1, y0, y1, z0, z1]; LIFT = hur högt över marken origo sitter på ett parkerat fordon.
+  const HB = {
+    car: [[-0.8, 0.8, 0, 1.31, -1.98, 1.94]],
+    plane: [[-0.72, 0.72, -0.7, 1.0, -3.6, 1.2], [-0.45, 0.45, -0.3, 0.7, 1.2, 6.0], [-5.25, 5.25, -0.55, 0, -0.9, 1.3],
+      [-1.95, 1.95, 0.2, 0.45, 4.6, 5.8], [-0.12, 0.12, 0.2, 2.0, 4.3, 6.0], [-1.45, 1.45, -1.6, -0.6, -2.9, 0.45]],
+    heli: [[-0.88, 0.88, 0.5, 2.6, -2.85, 1.5], [-0.55, 0.55, 2.2, 2.95, -0.7, 2.0], [-0.36, 0.36, 1.55, 2.35, 1.3, 6.0],
+      [-0.12, 0.12, 1.2, 3.2, 5.1, 6.1], [-0.85, 0.85, 1.88, 2.02, 4.95, 5.6], [-0.96, 0.96, 0, 0.9, -2.0, 1.4]],
+    jet: [[-2.05, 2.05, -2.0, 2.05, -18.8, 19.2], [-6, 6, -1.3, 0.2, -3.2, 4.0], [-17, 17, -1.2, 0.2, -0.2, 6.2],
+      [-6.7, -4.9, -3.2, -1.0, -6.6, -2], [4.9, 6.7, -3.2, -1.0, -6.6, -2], [-6.4, 6.4, 1.0, 1.6, 12.6, 17.2], [-0.45, 0.45, 1.5, 8.6, 10.8, 19.2]],
+  };
+  const LIFT = { car: 0, plane: 1.6, heli: 0, jet: 3.7 };
+  const _qi = new THREE.Quaternion(), _lo = new THREE.Vector3(), _ld = new THREE.Vector3(), _Y = new THREE.Vector3(0, 1, 0);
+  // Fordonets rotation: kvaternion, eller en vinkel (parkerade fordon står plant)
+  const invRot = (rot) => (typeof rot === 'number' ? _qi.setFromAxisAngle(_Y, rot) : _qi.copy(rot)).invert();
+  // Strålen O + D·t mot fordonet med origo P: avståndet t till första träffen (≤ maxT), annars null
+  function rayVehicle(kind, P, rot, O, D, maxT) {
+    const boxes = HB[kind];
+    if (!boxes) return null;
+    // Grov sållning: ett klot runt hela fordonet
+    const R = kind === 'jet' ? 24 : kind === 'plane' ? 7 : kind === 'heli' ? 6.5 : 2.5;
+    _v.set(P.x - O.x, P.y - O.y, P.z - O.z);
+    const tc = _v.dot(D);
+    if (tc < -R || tc > maxT + R || _v.lengthSq() - tc * tc > R * R) return null;
+    invRot(rot);
+    _lo.set(O.x - P.x, O.y - P.y, O.z - P.z).applyQuaternion(_qi);
+    _ld.copy(D).applyQuaternion(_qi);
+    let best = null;
+    for (const b of boxes) {
+      let t0 = 0, t1 = maxT;
+      for (let a = 0; a < 3 && t0 <= t1; a++) {
+        const o = a === 0 ? _lo.x : a === 1 ? _lo.y : _lo.z, d = a === 0 ? _ld.x : a === 1 ? _ld.y : _ld.z;
+        const lo = b[a * 2], hi = b[a * 2 + 1];
+        if (Math.abs(d) < 1e-9) { if (o < lo || o > hi) t0 = Infinity; continue; }
+        let ta = (lo - o) / d, tb = (hi - o) / d;
+        if (ta > tb) { const s = ta; ta = tb; tb = s; }
+        if (ta > t0) t0 = ta;
+        if (tb < t1) t1 = tb;
+      }
+      if (t0 <= t1 && (best == null || t0 < best)) best = t0;
+    }
+    return best;
+  }
+  // Ligger punkten (med marginal pad) i fordonet?
+  function inVehicle(kind, P, rot, x, y, z, pad) {
+    const boxes = HB[kind];
+    if (!boxes || Math.hypot(x - P.x, z - P.z) > (kind === 'jet' ? 24 : 8)) return false;
+    _lo.set(x - P.x, y - P.y, z - P.z).applyQuaternion(invRot(rot));
+    for (const b of boxes) if (_lo.x > b[0] - pad && _lo.x < b[1] + pad && _lo.y > b[2] - pad && _lo.y < b[3] + pad && _lo.z > b[4] - pad && _lo.z < b[5] + pad) return true;
+    return false;
+  }
+  const _pp = new THREE.Vector3();
+  const parkedOrigin = (c) => _pp.set(c.x, (c.y || 0) + (LIFT[c.kind] || 0), c.z);
+  // Parkerade fordon längs en stråle O + D·t
+  function carOnRay(O, D, maxT) {
+    const F = F_();
+    let best = { t: maxT, car: null };
+    if (!F) return best;
+    for (const c of F.parkedNear(O.x, O.z, maxT + 25)) {
+      const t = rayVehicle(c.kind, parkedOrigin(c), c.yaw || 0, O, D, best.t);
+      if (t != null && t > 0.3 && t < best.t) best = { t, car: c };
+    }
+    return best;
+  }
+  // Ett parkerat fordon i punkten (x, y, z)?
+  function parkedAt(x, y, z, pad) {
+    const F = F_();
+    if (!F) return null;
+    for (const c of F.parkedNear(x, z, 24)) if (inVehicle(c.kind, parkedOrigin(c), c.yaw || 0, x, y, z, pad)) return c;
+    return null;
+  }
+  // Andra spelares fordon längs strålen (för siktet)
+  function playerVehicleOnRay(O, D, maxT) {
+    let best = maxT;
+    if (game.vehicles) for (const o of game.vehicles()) { const t = rayVehicle(o.kind, o.pos, o.q, O, D, best); if (t != null && t > 0.3 && t < best) best = t; }
+    // Det egna fordonet man klivit ur
+    if (me.on && game.vehicle && game.vehicleQ) { const t = rayVehicle(game.kind, game.vehicle.pos, game.vehicleQ, O, D, best); if (t != null && t > 0.3 && t < best) best = t; }
+    return best;
+  }
+  // Var tar ett skott från o i riktning dir stopp: hus, mark eller parkerat fordon
+  function shotStop(o, dir) {
+    const c = carOnRay(o, dir, 250);
+    let t = c.t;
+    for (let s = 0.5; s < t; s += s < 30 ? 0.5 : 2) {
+      const x = o.x + dir.x * s, y = o.y + dir.y * s, z = o.z + dir.z * s;
+      const g = groundAt(x, z, y), b = game.world && game.world.buildingAt ? game.world.buildingAt(x, z, y) : null;
+      if ((g != null && y <= g) || (b != null && y <= b)) return { t: s, car: null };
+    }
+    return c;
+  }
+  // Pistolskott i ett parkerat fordon: gnistor, och efter några träffar brinner det
+  const carHits = new Map();
+  function shotCar(o, dir, st) {
+    if (!st.car) return;
+    const x = o.x + dir.x * st.t, y = o.y + dir.y * st.t, z = o.z + dir.z * st.t;
+    puff(x, y, z, 0.35, 0.5);
+    const n = (carHits.get(st.car.id) || 0) + 1;
+    if (n < CAR_SHOTS) { carHits.set(st.car.id, n); return; }
+    carHits.delete(st.car.id);
+    const F = F_();
+    if (F && F.blast) F.blast(st.car.x, st.car.z, 1, 1);
+  }
   // Punkten i hårkorset (mitt på skärmen)
   function aimPoint() {
     _ndc.set(0, 0);
@@ -373,6 +534,7 @@ export default function (game) {
       const t = _v.dot(D);
       if (t > 0 && t < best && _v.lengthSq() - t * t < 0.7 * 0.7) best = t;
     }
+    best = Math.min(best, carOnRay(O, D, best).t, playerVehicleOnRay(O, D, best));
     // Mark och hus: stega längs strålen (grovt långt bort, finare nära)
     for (let t = 1; t < best; t += t < 30 ? 0.5 : 2) {
       const x = O.x + D.x * t, y = O.y + D.y * t, z = O.z + D.z * t;
@@ -393,8 +555,9 @@ export default function (game) {
       dir.copy(target).sub(o);
       if (dir.lengthSq() < 0.01) return;
       dir.normalize();
-      const ll = game.toLatLon(o);
-      game.send({ t: 'shoot', lat: ll.lat, lon: ll.lon, alt: o.y, dx: dir.x, dy: dir.y, dz: dir.z });
+      const st = shotStop(o, dir), ll = game.toLatLon(o);
+      game.send({ t: 'shoot', lat: ll.lat, lon: ll.lon, alt: o.y, dx: dir.x, dy: dir.y, dz: dir.z, max: st.t });
+      shotCar(o, dir, st);
       return;
     }
     // Siktet: närmaste figur inom 12° framåt (höjden och sidan rättas mot den)
@@ -407,8 +570,9 @@ export default function (game) {
       if (c > bc) { bc = c; best = _v.clone().divideScalar(L); }
     }
     if (best) dir.copy(best);
-    const ll = game.toLatLon(o);
-    game.send({ t: 'shoot', lat: ll.lat, lon: ll.lon, alt: o.y, dx: dir.x, dy: dir.y, dz: dir.z });
+    const st = shotStop(o, dir), ll = game.toLatLon(o);
+    game.send({ t: 'shoot', lat: ll.lat, lon: ll.lon, alt: o.y, dx: dir.x, dy: dir.y, dz: dir.z, max: st.t });
+    shotCar(o, dir, st);
   }
   const tracers = [];
   const trMat = [new THREE.LineBasicMaterial({ color: 0xffe08a, transparent: true, opacity: 0.9 }), new THREE.LineBasicMaterial({ color: 0xff4030, transparent: true, opacity: 0.9 })];
@@ -424,6 +588,168 @@ export default function (game) {
     if (d.id === game.playerId && d.hit) game.showMsg('', 'Träff!');
   }
 
+  // --- Vapen: pistol, bazooka och granat --------------------------------------------------------
+  // Bazookans raket och granaten flygs i spelet (marken och husen finns bara här). Den som sköt säger till
+  // servern var de small; servern kollar att det stämmer med avfyrningen och avgör skadan. Hus och
+  // parkerade fordon i närheten sprängs (för alla).
+  const WEAPONS = [
+    { name: 'Pistol', icon: '🔫' },
+    { name: 'Bazooka', icon: '🚀', reload: 1400 },
+    { name: 'Granat', icon: '💣', reload: 900 },
+  ];
+  const ROCKET_V = 75, NADE_V = 17, ROCKET_LIFE = 6, FUSE = 2.6;
+  const CAR_SHOTS = 8;                    // pistolskott innan en parkerad bil brinner
+  const BLAST = { rocket: { r: 9, house: 1 }, nade: { r: 7, house: 0.5 } };
+  let launchT = 0, seq = 0;
+  const projectiles = [];               // { own, id, n, kind, pos, vel, t, mesh }
+  const rocketGeo = mergeTwo(box(0.13, 0.13, 0.75, OLIVE, 0), box(0.09, 0.09, 0.12, [1, 0.55, 0.1], 0));
+  rocketGeo.translate(0, 0, 0);
+  const projMesh = (kind) => {
+    const m = new THREE.Mesh(kind === 'rocket' ? rocketGeo : box(0.12, 0.14, 0.12, NADE_C, 0), mat);
+    m.frustumCulled = false;
+    scene.add(m);
+    return m;
+  };
+  // Rökpuffar bakom raketen (och efter smällar): delat material, växer och försvinner
+  const puffMat = new THREE.MeshBasicMaterial({ color: 0x9a9a98, transparent: true, opacity: 0.42, depthWrite: false });
+  const puffGeo = new THREE.SphereGeometry(0.5, 6, 4);
+  const puffs = [];
+  function puff(x, y, z, size, life) {
+    if (puffs.length > 160) { const o = puffs.shift(); scene.remove(o.m); }
+    const m = new THREE.Mesh(puffGeo, puffMat);
+    m.position.set(x, y, z); m.scale.setScalar(size * 0.4); m.frustumCulled = false;
+    scene.add(m);
+    puffs.push({ m, t: 0, life, size });
+  }
+  // Vapnet som syns och texten nere i mitten
+  const wHud = document.createElement('div');
+  wHud.style.cssText = 'position:fixed;left:50%;top:64px;transform:translateX(-50%);pointer-events:none;z-index:20;display:none;color:#fff;font:600 15px system-ui,sans-serif;text-shadow:0 0 3px #000,0 0 3px #000;white-space:nowrap';
+  document.body.appendChild(wHud);
+  const touch = 'ontouchstart' in window && !matchMedia('(pointer: fine)').matches;
+  function updateHud() {
+    wHud.style.display = me.on ? 'block' : 'none';
+    wHud.textContent = WEAPONS.map((w, i) => (i + 1 === me.gun ? '[' + w.icon + ' ' + w.name + ']' : w.icon)).join('  ') + (touch ? '' : '   · 1 2 3 eller Q byter');
+  }
+  function setWeapon(n) {
+    me.gun = ((n - 1 + WEAPONS.length) % WEAPONS.length) + 1;
+    updateHud();
+    game.sendControl({ weapon: me.gun, icon: WEAPONS[me.gun - 1].icon });
+  }
+  // Avfyra det vapen man har framme. target = punkten i hårkorset (mus), annars rakt fram (mobilen)
+  function fire(target) {
+    if (me.gun === 1) return shoot(target);
+    const now = performance.now(), W = WEAPONS[me.gun - 1];
+    if (!me.on || now - launchT < W.reload) return;
+    launchT = now;
+    const kind = me.gun === 2 ? 'rocket' : 'nade';
+    const f = fwdOf(me.camYaw), cp = Math.cos(me.pitch);
+    const o = new THREE.Vector3(me.pos.x + f.x * 0.6, me.pos.y + 1.5, me.pos.z + f.z * 0.6);
+    const dir = target ? target.clone().sub(o) : new THREE.Vector3(f.x * cp, Math.sin(me.pitch) + 0.05, f.z * cp);
+    if (dir.lengthSq() < 0.01) dir.set(f.x, 0, f.z);
+    dir.normalize();
+    let vel;
+    if (kind === 'rocket') vel = dir.multiplyScalar(ROCKET_V);
+    else if (target && Math.hypot(target.x - o.x, target.z - o.z) < 40) {
+      // Kastbåge som landar där man siktar (högst ~40 m bort)
+      const D = Math.hypot(target.x - o.x, target.z - o.z), T = Math.min(1.8, Math.max(0.4, D / 13));
+      vel = new THREE.Vector3((target.x - o.x) / T, (target.y - o.y) / T + 4.905 * T, (target.z - o.z) / T);
+    } else vel = dir.multiplyScalar(NADE_V).add(new THREE.Vector3(me.wx + me.fx, 3.5, me.wz + me.fz));
+    const n = ++seq;
+    projectiles.push({ own: true, id: game.playerId, n, kind, pos: o, vel, t: 0, mesh: projMesh(kind), start: o.clone() });
+    const ll = game.toLatLon(o);
+    game.send({ t: 'fire', n, w: kind, lat: ll.lat, lon: ll.lon, alt: o.y, vx: vel.x, vy: vel.y, vz: vel.z });
+  }
+  // En sträcka a → b: träffar den marken, ett hus, en figur eller ett fordon? Ger andelen (0..1) eller null.
+  const F_ = () => fordon();
+  function hitAlong(p, a, b) {
+    const L = a.distanceTo(b), steps = Math.max(1, Math.ceil(L / 1.5));
+    for (let i = 1; i <= steps; i++) {
+      const k = i / steps, x = a.x + (b.x - a.x) * k, y = a.y + (b.y - a.y) * k, z = a.z + (b.z - a.z) * k;
+      const g = groundAt(x, z, y);
+      if (g != null && y <= g) return { k, what: 'ground', g };
+      const bt = game.world && game.world.buildingAt ? game.world.buildingAt(x, z, y) : null;
+      if (bt != null && y <= bt) return { k, what: 'house' };
+      if (p.kind !== 'rocket') {                                         // granaten studsar mot bilar
+        if (parkedAt(x, y, z, 0.1)) return { k, what: 'house' };
+        continue;
+      }
+      // Figurer och spelarnas fordon (inte den egna figuren)
+      if (me.on && p.id !== game.playerId && Math.hypot(x - me.pos.x, z - me.pos.z) < 0.7 && y > me.pos.y && y < me.pos.y + 1.9) return { k, what: 'body' };
+      for (const r of others.values()) if (Math.hypot(x - r.pos.x, z - r.pos.z) < 0.7 && y > r.pos.y && y < r.pos.y + 1.9 && !(r === others.get(p.id) && p.t < 0.3)) return { k, what: 'body' };
+      // Raketen träffar fordonets form (lite marginal för raketen själv)
+      const v = game.vehicle;
+      if (v && (me.on || p.id !== game.playerId) && game.vehicleQ && inVehicle(game.kind, v.pos, game.vehicleQ, x, y, z, 0.15)) {
+        // Står man intill fordonet när man skjuter: inte en träff förrän raketen kommit ut ur det
+        if (p.t < 0.4 && p.start && inVehicle(game.kind, v.pos, game.vehicleQ, p.start.x, p.start.y, p.start.z, 1.5)) continue;
+        return { k, what: 'vehicle' };
+      }
+      for (const q of plist) if (inVehicle(q.kind, q.pos, q.q, x, y, z, 0.15)) return { k, what: 'vehicle' };
+      if (!(p.t < 0.4 && p.start && parkedAt(p.start.x, p.start.y, p.start.z, 1.5)) && parkedAt(x, y, z, 0.15)) return { k, what: 'vehicle' };
+    }
+    return null;
+  }
+  let plist = [];
+  function stepProjectiles(dt) {
+    plist = [];
+    if (projectiles.some((p) => p.kind === 'rocket')) {
+      if (game.vehicles) plist = game.vehicles();
+    }
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+      const p = projectiles[i];
+      p.t += dt;
+      const a = p.pos.clone();
+      if (p.kind === 'rocket') p.vel.y -= 1.2 * dt;
+      else p.vel.y -= 9.81 * dt;
+      p.pos.addScaledVector(p.vel, dt);
+      let boom = false;
+      const h = hitAlong(p, a, p.pos);
+      if (h) {
+        p.pos.lerpVectors(a, p.pos, h.k);
+        if (p.kind === 'rocket') boom = true;
+        else if (h.what === 'ground') {                                   // granaten studsar
+          p.pos.y = h.g + 0.08; p.vel.y = Math.abs(p.vel.y) * 0.3; p.vel.x *= 0.55; p.vel.z *= 0.55;
+          if (p.vel.y < 1) p.vel.y = 0;
+        } else { p.pos.copy(a); p.vel.x *= -0.35; p.vel.z *= -0.35; p.vel.y *= 0.5; }
+      }
+      if (p.kind === 'rocket' ? p.t > ROCKET_LIFE : p.t > FUSE) boom = true;
+      p.mesh.position.copy(p.pos);
+      if (p.kind === 'rocket') {
+        p.mesh.lookAt(p.pos.x + p.vel.x, p.pos.y + p.vel.y, p.pos.z + p.vel.z);
+        if ((p.puffT = (p.puffT || 0) + dt) > 0.035) { p.puffT = 0; puff(p.pos.x - p.vel.x * 0.012, p.pos.y - p.vel.y * 0.012, p.pos.z - p.vel.z * 0.012, 0.6, 1.1); }
+      } else p.mesh.rotation.x += dt * 9;
+      if (boom || p.t > 10) {
+        scene.remove(p.mesh);
+        projectiles.splice(i, 1);
+        if (boom && p.own) detonate(p);
+      }
+    }
+    for (let i = puffs.length - 1; i >= 0; i--) {
+      const q = puffs[i];
+      q.t += dt;
+      if (q.t > q.life) { scene.remove(q.m); puffs.splice(i, 1); continue; }
+      q.m.scale.setScalar(q.size * (0.4 + q.t / q.life * 1.6));
+      q.m.position.y += dt * 0.8;
+    }
+  }
+  // Egen raket/granat small: hus och parkerade fordon i närheten, och servern avgör skadan
+  function detonate(p) {
+    const B = BLAST[p.kind], x = p.pos.x, y = p.pos.y, z = p.pos.z;
+    const ll = game.toLatLon(p.pos);
+    const houses = [];
+    if (game.buildings && game.buildings.blastNear) {
+      for (const h of game.buildings.blastNear(x, z, y, B.r * 0.6, 3)) {
+        // Större hus tål fler träffar: ett vanligt hus 1 raket, ett stort upp till 4
+        const need = Math.max(1, Math.min(4, Math.ceil(h.vol / 20000)));
+        const hl = game.toLatLon(new THREE.Vector3(h.x, 0, h.z));
+        houses.push([h.id, need, hl.lat, hl.lon, Math.round(h.top * 10) / 10, h.d < B.r * 0.3 ? 1 : 0.5]);
+      }
+    }
+    const F = F_();
+    if (F && F.blast) F.blast(x, z, B.r * 0.55, 6);
+    game.send({ t: 'boom', n: p.n, lat: ll.lat, lon: ll.lon, alt: y, houses });
+    for (let k = 0; k < 6; k++) puff(x + (Math.random() - 0.5) * 3, y + Math.random() * 2, z + (Math.random() - 0.5) * 3, 2.2, 2.5);
+  }
+
   // --- Andra spelare till fots ----------------------------------------------------------------
   const others = new Map();   // id -> { ch, pos, to, yaw, s, g, t }
   game.on('server', (d) => {
@@ -433,22 +759,39 @@ export default function (game) {
       let r = others.get(d.id);
       const to = game.toWorld(d.lat, d.lon, d.alt);
       if (!r) { r = { ch: makeChar(Math.abs(d.id | 0)), pos: to.clone(), to, yaw: d.yaw }; scene.add(r.ch); others.set(d.id, r); }
-      r.to = to; r.yawTo = d.yaw; r.s = d.s; r.g = d.g; r.t = performance.now();
+      r.to = to; r.yawTo = d.yaw; r.s = d.s; r.g = d.g; r.c = d.c; r.t = performance.now();
     } else if (d.t === 'off') {
       const r = others.get(d.id);
       if (r) { scene.remove(r.ch); waiting.delete(r.ch); others.delete(d.id); }
     } else if (d.t === 'shot') showShot(d);
+    else if (d.t === 'house') game.showMsg('', 'Huset skadat ' + Math.round(d.got / d.need * 100) + ' %');
+    else if (d.t === 'fire') {                                          // någon annans raket/granat (syns bara)
+      if (d.id === game.playerId || projectiles.length > 40) return;
+      const pos = game.toWorld(d.lat, d.lon, d.alt);
+      projectiles.push({ own: false, id: d.id, n: d.n, kind: d.w === 'rocket' ? 'rocket' : 'nade', pos, start: pos.clone(), vel: new THREE.Vector3(d.vx, d.vy, d.vz), t: 0, mesh: projMesh(d.w === 'rocket' ? 'rocket' : 'nade') });
+    } else if (d.t === 'end') {                                         // den small (servern)
+      const i = projectiles.findIndex((p) => p.id === d.id && p.n === d.n);
+      if (i >= 0) { scene.remove(projectiles[i].mesh); projectiles.splice(i, 1); }
+    } else if (d.t === 'ruin' || d.t === 'ruins') {
+      if (game.buildings && game.buildings.setRuin) for (const id of d.ids || []) game.buildings.setRuin(id, true);
+    } else if (d.t === 'unruin') { if (game.buildings && game.buildings.setRuin) game.buildings.setRuin(d.id, false); }
   });
+  game.send({ t: 'hello' });
 
   // --- Mus: klick i spelet fångar pekaren (pointer lock), musen styr kameran, vänsterklick skjuter ------
   let mouseHold = false, fireTimer = null;
   const canvas = renderer.domElement;
   const locked = () => document.pointerLockElement === canvas;
   const uiTarget = (e) => e.target && e.target.closest && e.target.closest('button,input,select,textarea,a,label,[role=button],.menu,#menu,#bigmapBox');
-  const fireOnce = () => { if (me.on && mouseHold && locked()) shoot(aimPoint()); };
+  const fireOnce = () => { if (me.on && mouseHold && locked()) fire(aimPoint()); };
+  // Fånga pekaren (kräver en användarhandling: klick eller tangenttryck)
+  const grab = () => {
+    if (locked() || !canvas.requestPointerLock) return;
+    try { const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch (err) { /* ej tillåtet */ }
+  };
   const onDown = (e) => {
     if (!me.on || e.pointerType === 'touch') return;
-    if (!locked()) { if (!uiTarget(e) && canvas.requestPointerLock) { try { const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch (err) { /* ej tillåtet */ } } return; }
+    if (!locked()) { if (!uiTarget(e)) grab(); return; }
     if (e.button === 0) { mouseHold = true; fireOnce(); clearInterval(fireTimer); fireTimer = setInterval(fireOnce, 230); }
   };
   const onMove = (e) => {
@@ -457,6 +800,8 @@ export default function (game) {
     me.pitch = Math.max(-1.2, Math.min(0.9, me.pitch - (e.movementY || 0) * SENS));
   };
   const onUp = (e) => { if (e.button === 0) { mouseHold = false; clearInterval(fireTimer); } };
+  const onWheel = (e) => { if (me.on && locked() && Math.abs(e.deltaY) > 0) setWeapon(me.gun + (e.deltaY > 0 ? 1 : -1)); };
+  window.addEventListener('wheel', onWheel, { passive: true });
   const onLock = () => { cross.style.display = me.on ? 'block' : 'none'; hint.style.display = me.on && !locked() ? 'block' : 'none'; };
   window.addEventListener('pointerdown', onDown);
   window.addEventListener('pointermove', onMove);
@@ -504,9 +849,17 @@ export default function (game) {
 
   // --- Hooks ---------------------------------------------------------------------------------
   game.on('key', (e) => {
-    if (e.code === 'KeyF') { if (!e.repeat) { if (me.on) enter(); else exitVehicle(); } return true; }
+    if (e.code === 'KeyF') {
+      if (!e.repeat) {
+        if (me.on) enter();
+        else { exitVehicle(); if (me.on) grab(); }      // tangenttrycket räknas som användarhandling: fånga musen direkt
+      }
+      return true;
+    }
     if (!me.on) return false;
-    if (e.code === 'KeyG') { shoot(game.renderer && !('ontouchstart' in window) ? aimPoint() : undefined); return true; }
+    if (e.code === 'KeyG') { fire(game.renderer && !('ontouchstart' in window) ? aimPoint() : undefined); return true; }
+    if (/^Digit[1-3]$/.test(e.code)) { setWeapon(+e.code.slice(5)); return true; }
+    if (e.code === 'KeyQ') { if (!e.repeat) setWeapon(me.gun + 1); return true; }
     if (e.code === 'Space') { if (!e.repeat) jumpReq = true; e.preventDefault(); return true; }
     if (/^(Key[WASD]|Arrow|Shift)/.test(e.code)) { keys.add(e.code); e.preventDefault(); return true; }
     return false;
@@ -516,7 +869,8 @@ export default function (game) {
     if (!d || typeof d !== 'object') return;
     if (d.t === 'j') joy = { x: Math.max(-1, Math.min(1, +d.x || 0)), y: Math.max(-1, Math.min(1, +d.y || 0)), t: performance.now() };
     else if (d.t === 'f') { if (me.on) enter(); else exitVehicle(); }
-    else if (d.t === 'shoot') shoot();
+    else if (d.t === 'shoot') fire();
+    else if (d.t === 'weapon') setWeapon(me.gun + 1);
     else if (d.t === 'jump') jumpReq = true;
   });
   // Till fots: fordonet får ingen styrning (står kvar där det är)
@@ -531,22 +885,27 @@ export default function (game) {
     animate(body, me.v, dt, me.air, me.gun, me.pitch);
     // Efter en hård landning, eller medan man rullar av farten, ligger gubben ned en stund
     if (me.hurtT > 0) me.hurtT -= dt;
-    body.rotation.x = me.hurtT > 0 || (!me.air && Math.hypot(me.fx, me.fz) > 4) ? -1.3 : 0;
+    // Fritt fall: magen mot marken
+    body.rotation.x = me.hurtT > 0 || (!me.air && Math.hypot(me.fx, me.fz) > 4) || (me.air && !me.chute && me.vy < -15) ? -1.3 : 0;
+    if (me.chute || body.userData.chute) chuteOf(body).visible = me.chute;
     const now = performance.now();
     if (now - me.sentT > 120) {
       me.sentT = now;
       const ll = game.toLatLon(me.pos);
-      game.send({ t: 'p', lat: ll.lat, lon: ll.lon, alt: me.pos.y, yaw: me.yaw, s: me.v, g: me.gun });
+      game.send({ t: 'p', lat: ll.lat, lon: ll.lon, alt: me.pos.y, yaw: me.yaw, s: me.v, g: me.gun, c: me.chute ? 1 : 0 });
     }
   });
   // Kameran bakom och lite ovanför figuren
+  let camK = 0;
   game.on('camera', () => {
     if (!me.on) return;
     // Över axeln: kameran bakom och lite till höger om figuren, tittar dit musen styr (yaw + pitch)
     const cp = Math.cos(me.pitch), f = fwdOf(me.camYaw);
     const dx = f.x * cp, dy = Math.sin(me.pitch), dz = f.z * cp, rx = -f.z, rz = f.x;
-    const hx = me.pos.x + rx * 0.55, hy = me.pos.y + 1.65, hz = me.pos.z + rz * 0.55;
-    let D = 3.6;
+    // Under fallskärmen: kameran nära figuren och under skärmen, så att skärmen inte skymmer sikten
+    camK += ((me.chute ? 1 : 0) - camK) * 0.06;
+    const hx = me.pos.x + rx * 0.55, hy = me.pos.y + 1.65 - camK * 0.3, hz = me.pos.z + rz * 0.55;
+    let D = 3.6 + camK * 0.6;
     // Kameran får inte hamna under marken eller inne i ett hus: korta avståndet
     for (let t = 0.5; t <= D; t += 0.4) {
       const x = hx - dx * t, y = hy - dy * t, z = hz - dz * t;
@@ -576,7 +935,9 @@ export default function (game) {
       let dy = r.yawTo - r.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy)); r.yaw += dy * k;
       r.ch.position.copy(r.pos); r.ch.rotation.y = r.yaw;
       animate(r.ch, r.s || 0, dt, false, r.g);
+      if (r.c || r.ch.userData.chute) chuteOf(r.ch).visible = !!r.c;
     }
+    stepProjectiles(Math.min(dt, 0.1));
     for (let i = tracers.length - 1; i >= 0; i--) {
       if (now - tracers[i].t > 90) { scene.remove(tracers[i].l); tracers[i].l.geometry.dispose(); tracers.splice(i, 1); }
     }
@@ -585,6 +946,14 @@ export default function (game) {
     if (!me.on) { /* me.pos används inte */ } else { me.pos.x -= dx; me.pos.z -= dz; }
     for (const r of others.values()) { r.pos.x -= dx; r.pos.z -= dz; r.to.x -= dx; r.to.z -= dz; }
     for (const t of tracers) { t.l.position.x -= dx; t.l.position.z -= dz; }
+    for (const p of projectiles) { p.pos.x -= dx; p.pos.z -= dz; }
+    for (const q of puffs) { q.m.position.x -= dx; q.m.position.z -= dz; }
+  });
+  // En smäll (från servern) intill det egna fordonet medan man går till fots: det sprängs till ett vrak
+  game.on('boom', (e) => {
+    if (!me.on || game.wrecked || !game.wreckVehicle || !e || !(e.kind === 'rocket' || e.kind === 'nade')) return;
+    const w = e.lat != null ? game.toWorld(e.lat, e.lon, e.alt || 0) : e, v = game.vehicle.pos;
+    if (Math.hypot(w.x - v.x, w.z - v.z) < (e.r || 8) * 0.6 && Math.abs((e.alt ?? w.y) - v.y) < 6) game.wreckVehicle('Sprängd');
   });
   // Kraschar fordonet, eller dör man (hälsan 0), eller startar om: tillbaka i fordonet
   // Fordonet kraschar efter att man hoppat ur: det blir ett vrak, man fortsätter till fots (men inte om man själv dog)
@@ -600,12 +969,16 @@ export default function (game) {
       window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('wheel', onWheel);
       document.removeEventListener('pointerlockchange', onLock);
       clearInterval(fireTimer); cross.remove(); hint.remove();
       if (locked()) document.exitPointerLock();
       if (body) scene.remove(body);
       for (const r of others.values()) scene.remove(r.ch);
       for (const t of tracers) scene.remove(t.l);
+      for (const p of projectiles) scene.remove(p.mesh);
+      for (const q of puffs) scene.remove(q.m);
+      wHud.remove();
     },
   };
 }
