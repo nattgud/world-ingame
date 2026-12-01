@@ -572,7 +572,7 @@ const OVERPASS_URLS = (process.env.OVERPASS_URLS || [
 async function handleBuildings(res, x, y) {
   const n = 1 << BUILDING_Z;
   if (x < 0 || y < 0 || x >= n || y >= n) return notFound(res);
-  const file = path.join(CACHE_DIR, 'buildings7', String(BUILDING_Z), String(x), y + '.json');
+  const file = path.join(CACHE_DIR, 'buildings8', String(BUILDING_Z), String(x), y + '.json');
   try {
     const data = await fs.promises.readFile(file);
     touch(file);
@@ -661,6 +661,57 @@ function ringArea(pts, ty) {
   const n = pts.length / 2;
   for (let i = 0, j = n - 1; i < n; j = i++) a += pts[j * 2] * pts[i * 2 + 1] - pts[i * 2] * pts[j * 2 + 1];
   return Math.abs(a) / 2 * m * m;
+}
+
+// Vilka byggnader som får vara kvar: inte små hus (< SMALL_ON_ROAD m²) som en bilväg går rakt igenom
+// eller vars mitt ligger på vägbanan. Gång/cykel, infarter (garage), järnväg och broar räknas inte.
+const SMALL_ON_ROAD = 120;
+function dropOnRoads(bs, roads, ty) {
+  const lat = tile2lat(ty + 0.5, BUILDING_Z) * Math.PI / 180;
+  const upm = 4096 / (40075016.7 * Math.cos(lat) / (1 << BUILDING_Z));      // tileenheter per meter
+  const segs = [];
+  for (const l of roads) {
+    const c = l[0] & 15;
+    if (c > 6 || (l[0] & 0x200)) continue;
+    const hw = ROAD_W_M[c] / 2 * upm;
+    for (let i = 1; i + 3 < l.length; i += 2) segs.push([l[i], l[i + 1], l[i + 2], l[i + 3], hw]);
+  }
+  const cross = (ax, ay, bx, by, cx, cy, dx, dy) => {
+    const d = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx);
+    if (!d) return false;
+    const u = ((cx - ax) * (dy - cy) - (cy - ay) * (dx - cx)) / d, v = ((cx - ax) * (by - ay) - (cy - ay) * (bx - ax)) / d;
+    return u > 0 && u < 1 && v > 0 && v < 1;
+  };
+  return bs.map((b) => {
+    const pts = b.slice(1), n = pts.length / 2;
+    if (n < 3 || ringArea(pts, ty) >= SMALL_ON_ROAD) return true;
+    let cx = 0, cy = 0, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const px = pts[i * 2], py = pts[i * 2 + 1];
+      cx += px; cy += py; x0 = Math.min(x0, px); x1 = Math.max(x1, px); y0 = Math.min(y0, py); y1 = Math.max(y1, py);
+    }
+    cx /= n; cy /= n;
+    for (const s of segs) {
+      const pad = s[4] + 2;
+      if (Math.max(s[0], s[2]) < x0 - pad || Math.min(s[0], s[2]) > x1 + pad || Math.max(s[1], s[3]) < y0 - pad || Math.min(s[1], s[3]) > y1 + pad) continue;
+      // Husets mitt på vägbanan?
+      const ex = s[2] - s[0], ey = s[3] - s[1], L2 = ex * ex + ey * ey || 1;
+      const u = Math.max(0, Math.min(1, ((cx - s[0]) * ex + (cy - s[1]) * ey) / L2));
+      if (Math.hypot(s[0] + ex * u - cx, s[1] + ey * u - cy) < s[4]) return false;
+      // Minst två hörn inne på vägbanan (huset ligger delvis på vägen)?
+      let inside = 0;
+      for (let i = 0; i < n; i++) {
+        const px = pts[i * 2], py = pts[i * 2 + 1];
+        const w = Math.max(0, Math.min(1, ((px - s[0]) * ex + (py - s[1]) * ey) / L2));
+        if (Math.hypot(s[0] + ex * w - px, s[1] + ey * w - py) < s[4] * 0.9 && ++inside >= 2) return false;
+      }
+      // Vägens mittlinje rakt genom huset (korsar två av väggarna)?
+      let hits = 0;
+      for (let i = 0, j = n - 1; i < n; j = i++) if (cross(s[0], s[1], s[2], s[3], pts[j * 2], pts[j * 2 + 1], pts[i * 2], pts[i * 2 + 1])) hits++;
+      if (hits >= 2) return false;
+    }
+    return true;
+  });
 }
 
 async function fetchBuildings(x, y, file) {
@@ -772,6 +823,18 @@ async function fetchBuildingsOFM(x, y, file) {
   if (ov) {
     for (const [i, cls] of matchTypes(out, ov.typed)) types.push([i, cls]);
     for (const b of mergeML(out, ov.ml, y)) out.push(b);
+  }
+  // Små byggnader mitt på vägar finns inte i verkligheten (felritade, eller bilar/skuggor som Overtures
+  // maskin tog för hus): ta bort dem. Typindexen räknas om.
+  let roads = null;
+  try { roads = await parseRoadsOFM(x, y); } catch (e) { /* inga vägar: behåll allt */ }
+  if (roads) {
+    const keep = dropOnRoads(out, roads, y), idx = new Map();
+    const kept = [];
+    out.forEach((b, i) => { if (keep[i]) { idx.set(i, kept.length); kept.push(b); } });
+    out.length = 0; out.push(...kept);
+    const t2 = types.filter((t) => idx.has(t[0])).map((t) => [idx.get(t[0]), t[1]]);
+    types.length = 0; types.push(...t2);
   }
   // Verksamheter i husen (OSM-punkter: skola, sjukhus, kyrka, mack …): p = [[index, klass], …]
   const pois = poiInBuildings(out, decodeMvt(buf, 'poi'));
@@ -2220,7 +2283,7 @@ async function ensureLights(x, y) {
   try { await p; return true; } catch (e) { failed.set(file, Date.now()); return false; }
 }
 async function ensureBuildings(x, y) {
-  const file = path.join(CACHE_DIR, 'buildings7', String(BUILDING_Z), String(x), y + '.json');
+  const file = path.join(CACHE_DIR, 'buildings8', String(BUILDING_Z), String(x), y + '.json');
   try { await fs.promises.access(file); touch(file); return false; } catch (e) { /* saknas */ }
   const f = failed.get(file);
   if (f && Date.now() - f < 5 * 60 * 1000) return false;

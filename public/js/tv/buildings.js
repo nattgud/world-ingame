@@ -188,7 +188,7 @@ export class Buildings {
     t = { tx, ty, state: 'loading', list: [], grid: new Map(), retryAt: 0 };
     this.tiles.set(key, t);
     this.loading++;
-    fetch('api/byggnader/' + tx + '/' + ty + '.json?v=7')
+    fetch('api/byggnader/' + tx + '/' + ty + '.json?v=8')
       .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then((j) => {
         if (this.tiles.get(key) !== t) return;

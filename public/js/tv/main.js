@@ -1481,9 +1481,6 @@ function frame(now) {
     if (vehicle === plane && plane.stall) warn = 'STALL';
     else if (vehicle === plane && agl < 60 && plane.vel.y < -8 && state === 'play') warn = 'MARKEN!';
     else if (vehicle === heli && !heli.onGround && agl < 25 && heli.vel.y < -5 && state === 'play') warn = 'SAKTA NER!';
-    // Sladd: vid greppgränsen en stund OCH bilen glider verkligen i sidled (inte bara hård inbromsning)
-    else if (vehicle === car && car.sliding > 0.7 && car.slip > 2.5) warn = 'SLADD';
-    else if (vehicle === car && car.airborne && car.airTime > 0.3) warn = 'HOPP!';
     if (state === 'play' && now - pcoll.hitT < 900) warn = 'KROCK!';
     if (state === 'loading') warn = '';
     const vf = vehicle === car ? car.forwardSpeed() : 0;
