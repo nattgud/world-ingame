@@ -29,6 +29,7 @@ import { RoadSnap } from './roadsnap.js';
 import { Cockpit, aimHorizon } from './cockpit.js';
 import { Sound } from './sound.js';
 import { SpeedSigns } from './signs.js';
+import { ModHost } from './modhost.js';
 
 const $ = (id) => document.getElementById(id);
 const STEP = 1 / 120;                 // fast fysiksteg (s)
@@ -431,6 +432,8 @@ function respawn(here) {
   state = 'loading';
   showMsg('', 'Laddar terräng…');
   boom.visible = false;
+  if (myHp.dead) sendTv({ t: 'mod', m: 'core', d: 'respawn' });     // servern avgör om man får leva igen
+  modHost.emit('respawn');
 }
 
 // Placera fordonet när marken under startpunkten är laddad
@@ -454,6 +457,7 @@ function crash(reason) {
   sound.boom(vehicle === plane ? 1.3 : 1);
   showMsg('KRASCH!', reason || '');
   sendTv({ t: 'ev', e: 'crash' });
+  modHost.emit('crash', reason);
 }
 
 // ---------------------------------------------------------------------------
@@ -499,6 +503,8 @@ function rebase() {
   trees.shift(dx, dz); farForest.shift(dx, dz);
   lights.shift(dx, dz); farLights.shift(dx, dz); signs.shift(dx, dz);
   mp.shift(dx, dz);
+  for (const b of booms) { b.position.x -= dx; b.position.z -= dz; }
+  modHost.emit('rebase', dx, dz);
   for (const v of [plane.pos, car.pos, heli.pos, camera.position, boom.position, spawnPos]) { v.x -= dx; v.z -= dz; }
   lastAddrPos.x -= dx; lastAddrPos.z -= dz;
   lastPfPos.x -= dx; lastPfPos.z -= dz;
@@ -563,6 +569,7 @@ window.addEventListener('contextmenu', (e) => { if (isFull()) e.preventDefault()
 window.addEventListener('keydown', (e) => {
   if (blockShortcut(e)) return;
   if (e.target && e.target.tagName === 'INPUT') return;          // skriver i menyns sökfält
+  if (modHost.any && modHost.emit('key', e)) return;              // en modd tog hand om tangenten
   if (e.code === 'Escape' && bigmap.enabled) { toggleBigMap(false); return; }
   if (e.code === 'Escape' && SOLO && !EMBEDDED) { if (!e.repeat) toggleMenu(); return; }
   keys.add(e.code);
@@ -599,7 +606,7 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
 });
-window.addEventListener('keyup', (e) => keys.delete(e.code));
+window.addEventListener('keyup', (e) => { keys.delete(e.code); if (modHost.any) modHost.emit('keyup', e); });
 window.addEventListener('blur', () => keys.clear());
 
 function key(...codes) { for (const c of codes) if (keys.has(c)) return true; return false; }
@@ -688,6 +695,10 @@ function connect() {
     }
     let m; try { m = JSON.parse(s); } catch (e) { return; }
     if (typeof m.t === 'string' && m.t.startsWith('mp') && mp.onJson(m)) return;
+    if (m.t === 'mod') return modHost.emitTo(m.m, m.f === 'ctl' ? 'control' : 'server', m.d);
+    if (m.t === 'boom') { showBoom(m); return; }
+    if (m.t === 'hp') { onHp(m); return; }
+    if (m.t === 'modsChanged') { modHost.reload(); if (SOLO && EMBEDDED) window.parent.postMessage({ t: 'modsChanged' }, location.origin); return; }
     if (m.t === 'room') {
       room = m.code;
       if (!SOLO) try { localStorage.setItem('tvRoom', room); } catch (e) { /* ignorera */ }
@@ -746,6 +757,7 @@ if (SOLO) window.addEventListener('message', (ev) => {
   const a = ev.data;
   if (Array.isArray(a) && a[0] === 1) onRemoteInput(a);
   else if (a && a.t === 'gps') onGps(a);
+  else if (a && a.t === 'mod') modHost.emitTo(a.m, 'control', a.d);
 });
 
 // ---------------------------------------------------------------------------
@@ -1256,6 +1268,7 @@ function frame(now) {
   const dt = Math.min(0.1, interval / 1000);
   last = now;
   readInput(dt);
+  if (modHost.any) modHost.emit('input', dt, input);
 
   if (state === 'play') {
     acc += dt;
@@ -1315,6 +1328,7 @@ function frame(now) {
 
   if (state === 'loading' && vehicle === plane) qs.copy(plane.q);
   updateCamera(dt);
+  if (modHost.any) modHost.emit('camera', dt);
   camera.updateMatrixWorld();
 
   // Terräng och byggnader. Tyngre jobb delas upp inom en tidsbudget per bildruta (work.js);
@@ -1390,6 +1404,8 @@ function frame(now) {
   if (inC > 0 || clouds.wasInside) renderer.setClearColor(cloudSky);
   clouds.wasInside = inC > 0;
 
+  if (booms.length) updateBooms(dt);
+  if (modHost.any) modHost.emit('frame', dt);
   renderer.render(scene, camera);
 
   // Motorljud (uppdaterar själv högst ~30 ggr/s)
@@ -1475,6 +1491,61 @@ $('fps').style.display = settings.fps === '1' ? 'block' : 'none';
 minimap.setEnabled(settings.minimap !== '0');
 minimap.zoom = +settings.mapZoom || 1;
 $('debug').style.display = settings.debug === '1' ? 'block' : 'none';
+// ---------------------------------------------------------------------------
+// Moddar (se modhost.js och mods/README.md). Servern avgör skada och explosioner; spelet visar dem.
+// ---------------------------------------------------------------------------
+const myHp = { hp: 100, max: 100, dead: false };
+const booms = [];
+// Explosion som servern skickat (eller en modd visar själv): eldklot som växer och bleknar
+function showBoom(e) {
+  const w = e.lat != null ? geo.toWorld(e.lat, e.lon) : e;
+  const m = makeBoom();
+  m.position.set(w.x, e.alt != null && e.lat != null ? e.alt : (e.y || 0), w.z);
+  m.visible = true;
+  m.userData = { t: 0, r: Math.max(1, e.r || 8) };
+  scene.add(m);
+  booms.push(m);
+  const d = Math.hypot(m.position.x - vehicle.pos.x, m.position.y - vehicle.pos.y, m.position.z - vehicle.pos.z);
+  if (d < 1500) sound.boom(Math.max(0.2, Math.min(1.3, (m.userData.r / 10) * (1 - d / 1500))));
+  if (modHost.any) modHost.emit('boom', e);
+}
+function updateBooms(dt) {
+  for (let i = booms.length - 1; i >= 0; i--) {
+    const m = booms[i], u = m.userData;
+    u.t += dt;
+    m.scale.setScalar(u.r * Math.min(1, 0.3 + u.t * 3));
+    m.material.opacity = Math.max(0, 0.9 - u.t * 0.9);
+    if (u.t > 1) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); booms.splice(i, 1); }
+  }
+}
+function onHp(m) {
+  if (m.id === 'p:' + mp.id) {
+    myHp.hp = m.hp; myHp.max = m.max;
+    if (m.hp <= 0 && !myHp.dead) { myHp.dead = true; if (state === 'play') crash('Förstörd'); }
+    else if (m.hp > 0) myHp.dead = false;
+  }
+  if (modHost.any) modHost.emit('hp', m);
+}
+const modHost = new ModHost(BASE, {
+  sendServer: sendTv,
+  // Till handkontrollen: i mobilen ligger spelet i en iframe på kontrollsidan, annars via servern
+  sendControl: (o) => { if (SOLO && EMBEDDED) window.parent.postMessage(o, location.origin); else sendTv(o); },
+  api: {
+    THREE, scene, camera, renderer, terrain, buildings, geo, settings, input, world, solo: SOLO,
+    get kind() { return settings.vehicle; },           // 'plane' | 'car' | 'heli' | 'gps' | 'train'
+    get vehicle() { return vehicle; },                 // fordonet (har .pos m.m.)
+    get state() { return state; },                     // 'loading' | 'play' | 'crash'
+    get camMode() { return camMode; },
+    get playerId() { return mp.id; },
+    get hp() { return myHp; },
+    showMsg, setSetting, showBoom,
+    respawn: () => respawn(),
+    toWorld(lat, lon, alt) { const w = geo.toWorld(lat, lon); return new THREE.Vector3(w.x, alt || 0, w.z); },
+    toLatLon(v) { const ll = geo.toLatLon(v.x, v.z); return { lat: ll.lat, lon: ll.lon, alt: v.y }; },
+  },
+});
+modHost.reload();
+
 applyQuality();
 setOrigin();
 respawn();

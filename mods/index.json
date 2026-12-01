@@ -1,0 +1,5 @@
+{
+  "moddar": [
+    { "id": "mall", "namn": "Mall: smällare", "version": "1.0.0", "ikon": "🧨", "beskrivning": "Exempel för den som vill göra en egen modd. Tryck B eller 🧨 för en ofarlig smäll." }
+  ]
+}

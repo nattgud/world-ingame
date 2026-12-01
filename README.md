@@ -82,6 +82,7 @@ På `/admin` (t.ex. `http://localhost:3000/admin`) styr du din server:
 
 - **Funktioner:** slå av och på andra spelare, röstchatt, pratbubblor, riktiga flygplan, fartyg och tåg. Ändringar gäller direkt.
 - **Serverlistan:** servernamn och om servern ska synas i listan. Påslagna funktioner visas som ikoner i listan.
+- **Moddar:** installera, slå på och av moddar. Se [mods/README.md](mods/README.md), där står också hur man gör egna.
 - **Spelare:** se vilka som spelar, **kicka** (kan komma tillbaka efter 2 minuter) eller **blockera** (efter IP-adress).
 
 Så slår du på den:
@@ -128,6 +129,7 @@ Alla är valfria och sätts i `.env`.
 | `PUBLIC_URL` / `SERVER_NAME` | – | Din servers adress och namn i serverlistan |
 | `ADMIN_KEY` | – | Lösenord till adminsidan `/admin`. Tomt = avstängd |
 | `DATA_DIR` | `data/` | Var inställningarna sparas |
+| `MODS_DIR` | `mods/` | Var installerade moddar ligger |
 | `MAIN_SERVER` | huvudservern | Vilken server listan hämtas från och anmäls till. Tomt = din server blir sin egen huvudserver |
 | `CACHE_TTL_MIN` / `CACHE_MAX_GB` | `720` / `5` | Hur länge och hur mycket hämtad kartdata sparas i `cache/` |
 | `OSM_USER_AGENT` | – | Kontaktuppgift till OpenStreetMap-tjänsterna (rekommenderas av deras villkor) |

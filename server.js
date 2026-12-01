@@ -166,6 +166,12 @@ const MIME = {
   '.json': 'application/json',
   '.webmanifest': 'application/manifest+json',
   '.ico': 'image/x-icon',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.bin': 'application/octet-stream',
+  '.ogg': 'audio/ogg',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
 };
 
 // URL-prefix -> mapp på disk. Endast dessa mappar exponeras.
@@ -2376,7 +2382,9 @@ const FEATURES = [
   ['fartyg', 'Riktiga fartyg', '🚢', true],
   ['tag', 'Riktiga tåg', '🚆', true],
 ];
-const settings = { name: '', listed: true, features: {}, blocked: [] };
+const settings = { name: '', listed: true, features: {}, blocked: [], mods: {} };
+const MODS_DIR = process.env.MODS_DIR || path.join(__dirname, 'mods');
+let mods = null;                   // moddar (mods.js), startas när servern startar
 try { Object.assign(settings, JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))); } catch (e) { /* ingen fil än */ }
 function feature(id) {
   const f = FEATURES.find((x) => x[0] === id);
@@ -2389,7 +2397,7 @@ function featureNote(id) {
 }
 // Det som faktiskt är igång (visas i serverlistan)
 function activeFeatures() {
-  return FEATURES.filter((f) => feature(f[0]) && !featureNote(f[0])).map((f) => ({ id: f[0], i: f[2], n: f[1] }));
+  return FEATURES.filter((f) => feature(f[0]) && !featureNote(f[0])).map((f) => ({ id: f[0], i: f[2], n: f[1] })).concat(mods ? mods.features() : []);
 }
 function serverName() { return settings.name || SERVER_NAME; }
 function saveSettings() {
@@ -2440,6 +2448,15 @@ function readJson(req, max = 20000) {
     req.on('error', () => resolve(null));
   });
 }
+// Rå data (zip-uppladdning)
+function readRaw(req, max) {
+  return new Promise((resolve) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => { size += c.length; if (size > max) { req.destroy(); resolve(null); } else chunks.push(c); });
+    req.on('end', () => resolve(size ? Buffer.concat(chunks) : null));
+    req.on('error', () => resolve(null));
+  });
+}
 const KIND_NAMES = ['flygplan', 'bil', 'helikopter'];
 function adminState() {
   const now = Date.now();
@@ -2453,6 +2470,7 @@ function adminState() {
       min: Math.round((now - (p.since || now)) / 60000),
     })),
     blocked: settings.blocked,
+    moddar: mods ? mods.adminState() : [],
   };
 }
 function kickPlayer(p, msg) {
@@ -2463,6 +2481,7 @@ function kickPlayer(p, msg) {
 async function handleAdmin(req, res, p) {
   if (!adminOk(req, res)) return;
   if (p === '/api/admin' && req.method === 'GET') return sendJson(res, 200, adminState());
+  if (p.startsWith('/api/admin/moddar/')) return mods.handleAdmin(req, res, p, readJson, readRaw);
   if (req.method !== 'POST') return sendJson(res, 405, { error: 'POST krävs' });
   const b = await readJson(req);
   if (!b) return sendJson(res, 400, { error: 'ogiltig data' });
@@ -2523,6 +2542,8 @@ const server = http.createServer(async (req, res) => {
   if (p === '/api/flyg') return handleAir(res, parseFloat(u.searchParams.get('lat')), parseFloat(u.searchParams.get('lon')));
   if (p === '/api/fartyg') return handleShips(res, parseFloat(u.searchParams.get('lat')), parseFloat(u.searchParams.get('lon')));
   if (p === '/api/tag') return handleTrains(res, parseFloat(u.searchParams.get('lat')), parseFloat(u.searchParams.get('lon')));
+  if (p === '/api/moddar') return sendJson(res, 200, { api: mods.MOD_API, moddar: mods.clientList() });
+  if (p.startsWith('/mods/') && mods.serve(req, res, p)) return;
   if (p === '/api/servrar') return handleServerList(res, u.searchParams.has('lokal'));
   if (p === '/api/servrar/anmal') return handleAnnounce(req, res, u.searchParams);
   if (p === '/api/vader') return handleWeather(res, parseFloat(u.searchParams.get('lat')), parseFloat(u.searchParams.get('lon')));
@@ -2607,6 +2628,7 @@ function mpState(p, buf) {
   }
 }
 function mpLeave(p) {
+  mods.onLeave(p);
   players.delete(p.id);
   if (p.cell) { const c = mpGrid.get(p.cell); if (c) { c.delete(p); if (!c.size) mpGrid.delete(p.cell); } }
   for (const q of players.values()) {
@@ -2738,6 +2760,7 @@ wss.on('connection', (ws, req) => {
     for (const c of room.ctls) send(c, { t: 'tv', on: true });
 
     const player = mpJoin(ws);
+    mods.onJoin(player);
     ws.on('message', (data, isBinary) => {
       if (isBinary) return data[0] === 3 ? mpVoice(room, data) : mpState(player, data);
       const s = data.toString();
@@ -2752,6 +2775,11 @@ wss.on('connection', (ws, req) => {
             for (const q of mpNear(player, 150)) q.ws.send(out);
           }
         } catch (e) { /* ignorera */ }
+        return;
+      }
+      if (s.startsWith('{"t":"mod",')) {
+        // Till en modds serverdel
+        try { const m = JSON.parse(s); if (typeof m.m === 'string') mods.onMessage(player, m); } catch (e) { /* ignorera */ }
         return;
       }
       if (s.startsWith('{"t":"mp"')) {
@@ -2890,6 +2918,11 @@ function announce() {
 }
 setTimeout(announce, 10000);
 setInterval(announce, 5 * 60000);
+
+mods = require('./mods.js')({
+  dir: MODS_DIR, dataDir: DATA_DIR, settings, saveSettings, players, rooms, send, sendJson, mime: MIME, publicHost,
+  log: (...a) => console.log(...a),
+});
 
 server.listen(PORT, HOST, () => {
   console.log(`Servern lyssnar på http://${HOST}:${PORT}  (TV: /tv, mobil: /kontroll)`);

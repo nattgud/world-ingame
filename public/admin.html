@@ -37,6 +37,10 @@
   td.act { white-space: nowrap; text-align: right; }
   td.act button { padding: 5px 10px; font-size: 13px; margin-left: 4px; }
   a { color: #8cc4ff; }
+  .btnLike { display:inline-block; color:#fff; background:#24476b; border-radius:10px; padding:8px 14px; cursor:pointer; }
+  .modErr { color: #ff9a9d; font-size: 13px; }
+  .row .acts { display:flex; gap:8px; align-items:center; flex:none; }
+  .row .acts button { padding: 5px 10px; font-size: 13px; }
   @media (max-width: 600px) { .hideS { display: none; } }
 </style>
 </head>
@@ -70,6 +74,25 @@
       <h2>Funktioner</h2>
       <div id="features"></div>
       <div class="note" style="margin-top:8px">Ändringar gäller direkt för alla spelare. Påslagna funktioner visas som ikoner i serverlistan.</div>
+    </section>
+
+    <section>
+      <h2>Moddar</h2>
+      <div id="mods"></div>
+      <div class="note" id="noMods">Inga moddar är installerade.</div>
+      <h2 style="margin-top:16px">Installera</h2>
+      <div class="row"><div>Från spelets officiella moddar<div class="note">Hämtas från GitHub-repot nattgud/flyg-och-kor.</div></div><button id="showRepo">Visa listan</button></div>
+      <div id="repo"></div>
+      <div class="row">
+        <div style="flex:1">Från en länk<div class="note">En zip-fil eller ett GitHub-repo (https://github.com/namn/repo).</div></div>
+        <div style="display:flex; gap:8px; flex: 0 1 360px"><input type="text" id="modUrl" placeholder="https://…"><button id="installUrl">Installera</button></div>
+      </div>
+      <div class="row">
+        <div>Från en zip-fil på datorn</div>
+        <label><input type="file" id="modZip" accept=".zip,application/zip" class="hidden"><span class="btnLike" id="zipBtn">Välj fil…</span></label>
+      </div>
+      <div class="note" style="margin-top:8px">⚠️ Moddar utanför de officiella kör egen kod på servern och hos spelarna. Installera bara moddar du litar på. Nya moddar är avstängda tills du slår på dem.</div>
+      <div class="note" id="modMsg" style="margin-top:6px"></div>
     </section>
 
     <section>
@@ -152,6 +175,8 @@
       tr.appendChild(act); pt.appendChild(tr);
     });
 
+    renderMods(s.moddar || []);
+
     var bt = $('blocked'); bt.textContent = '';
     $('noBlocked').classList.toggle('hidden', s.blocked.length > 0);
     s.blocked.forEach(function (b) {
@@ -163,6 +188,54 @@
       act.appendChild(btn('Avblockera', '', function () { act2('/avblockera', { ip: b.ip }); }));
       tr.appendChild(act); bt.appendChild(tr);
     });
+  }
+  function renderMods(list) {
+    var box = $('mods'); box.textContent = '';
+    $('noMods').classList.toggle('hidden', list.length > 0);
+    list.forEach(function (m) {
+      var row = document.createElement('div'); row.className = 'row';
+      var l = document.createElement('div');
+      l.textContent = m.ikon + ' ' + m.namn + ' ';
+      var v = document.createElement('span'); v.className = 'note'; v.textContent = 'v' + m.version + ' · ' + m.id; l.appendChild(v);
+      var d = document.createElement('div'); d.className = 'note';
+      d.textContent = m.beskrivning + (m.kraver.length ? ' Kräver: ' + m.kraver.join(', ') + '.' : '');
+      l.appendChild(d);
+      if (m.fel) { var er = document.createElement('div'); er.className = 'modErr'; er.textContent = m.fel; l.appendChild(er); }
+      var acts = document.createElement('div'); acts.className = 'acts';
+      acts.appendChild(btn('Ta bort', 'danger', function () {
+        if (confirm('Ta bort modden ' + m.namn + ' från servern?')) modAct('/moddar/avinstallera', { id: m.id });
+      }));
+      var sw = document.createElement('label'); sw.className = 'sw';
+      var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = m.on;
+      cb.onchange = function () { modAct('/moddar/pa', { id: m.id, on: cb.checked }); };
+      sw.appendChild(cb); sw.appendChild(document.createElement('span'));
+      acts.appendChild(sw);
+      row.appendChild(l); row.appendChild(acts); box.appendChild(row);
+    });
+  }
+  function modMsg(t) { $('modMsg').textContent = t || ''; }
+  function modAct(path, o, okMsg) {
+    modMsg('Arbetar…');
+    return api(path, o).then(function (j) { modMsg(okMsg || ''); return load(); }).catch(function (e) { modMsg(e.message); load(); });
+  }
+  function showRepo() {
+    var box = $('repo'); box.textContent = 'Hämtar…';
+    api('/moddar/tillgangliga').then(function (list) {
+      box.textContent = '';
+      if (!list.length) box.textContent = 'Inga moddar i listan än.';
+      list.forEach(function (m) {
+        var row = document.createElement('div'); row.className = 'row';
+        var l = document.createElement('div'); l.textContent = m.ikon + ' ' + m.namn + ' ';
+        var v = document.createElement('span'); v.className = 'note'; v.textContent = 'v' + m.version; l.appendChild(v);
+        var d = document.createElement('div'); d.className = 'note'; d.textContent = m.beskrivning; l.appendChild(d);
+        var label = !m.installerad ? 'Installera' : m.installerad !== m.version ? 'Uppdatera (har v' + m.installerad + ')' : 'Installera om';
+        row.appendChild(l);
+        row.appendChild(btn(label, m.installerad ? '' : 'primary', function () {
+          modAct('/moddar/installera', { repo: m.id }, m.namn + ' är installerad. Slå på den ovan.').then(showRepo);
+        }));
+        box.appendChild(row);
+      });
+    }).catch(function (e) { box.textContent = e.message; });
   }
   function fail(e) {
     if (e.status === 401 || e.status === 429 || e.status === 503) {
@@ -184,6 +257,24 @@
   $('loginForm').onsubmit = function (e) { e.preventDefault(); key = $('key').value; $('loginErr').textContent = ''; start(); };
   $('saveName').onclick = function () { save({ name: $('name').value }); };
   $('listed').onchange = function () { save({ listed: $('listed').checked }); };
+  $('showRepo').onclick = showRepo;
+  $('installUrl').onclick = function () {
+    var url = $('modUrl').value.trim();
+    if (!url) return;
+    if (!confirm('Modden från ' + url + ' kör egen kod på servern och hos spelarna. Installera bara om du litar på den. Fortsätta?')) return;
+    modAct('/moddar/installera', { url: url }, 'Installerad. Slå på den ovan.').then(function () { $('modUrl').value = ''; });
+  };
+  $('modZip').onchange = function () {
+    var f = $('modZip').files[0];
+    $('modZip').value = '';
+    if (!f) return;
+    if (!confirm('Modden i ' + f.name + ' kör egen kod på servern och hos spelarna. Installera bara om du litar på den. Fortsätta?')) return;
+    modMsg('Laddar upp…');
+    fetch('api/admin/moddar/ladda-upp', { method: 'POST', headers: { 'X-Admin-Key': key, 'Content-Type': 'application/zip' }, body: f })
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); return j; }); })
+      .then(function () { modMsg('Installerad. Slå på den ovan.'); load(); })
+      .catch(function (e) { modMsg(e.message); });
+  };
   $('logout').onclick = function () {
     try { sessionStorage.removeItem('adminKey'); } catch (e) { }
     location.reload();

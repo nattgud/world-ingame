@@ -1,0 +1,12 @@
+{
+  "id": "mall",
+  "namn": "Mall: smällare",
+  "version": "1.0.0",
+  "beskrivning": "Exempel för den som vill göra en egen modd. Tryck B eller 🧨 för en ofarlig smäll.",
+  "ikon": "🧨",
+  "api": 1,
+  "kraver": [],
+  "server": "server.js",
+  "spel": "tv.js",
+  "kontroll": "kontroll.js"
+}

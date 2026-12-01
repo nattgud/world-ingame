@@ -79,6 +79,10 @@
   body.solo #right button { flex: 1 1 0; width: 52px; min-height: 0; max-height: 48px; padding: 0; border-radius: 14px; font-size: 22px; line-height: 1; }
   body.solo #right .ic { display: inline; }
   body.solo #right .tx { display: none; }
+  #modBtns { position:fixed; left:50%; bottom: calc(10px + env(safe-area-inset-bottom)); transform: translateX(-50%); display:flex; gap:8px; z-index: 5; }
+  #modBtns:empty, body:not(.running) #modBtns { display:none; }
+  .modBtn { min-width: 52px; height: 48px; border-radius: 14px; font-size: 22px; padding: 0 10px; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .modBtn.on { filter: brightness(1.5); }
   body.solo #right #brakeBtn { flex: 2 1 0 !important; max-height: 110px; font-size: 13px; }
   @media (max-height: 340px) { body.solo #right { gap: 6px; } body.solo #right button { font-size: 18px; border-radius: 11px; } }
 

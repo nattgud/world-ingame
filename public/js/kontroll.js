@@ -108,6 +108,8 @@
     }
     else if (m.t === 'state') { Object.assign(game, m.s); saveGame(); updateUi(); if (document.activeElement !== $('pname')) $('pname').value = game.name || ''; }
     else if (m.t === 'hud') { $('hudMini').textContent = m.txt || ''; }
+    else if (m.t === 'modc') modEmit(m.m, 'game', m.d);
+    else if (m.t === 'modsChanged') loadMods();
     else if (m.t === 'ev') {
       if (m.e === 'crash' && navigator.vibrate) navigator.vibrate([200, 80, 200]);
       if (m.e === 'bump' && navigator.vibrate) navigator.vibrate(Math.min(220, 40 + (m.s || 0) * 10));
@@ -734,4 +736,79 @@
   updateUi();
   setInterval(tick, 1000 / SEND_HZ);
   requestAnimationFrame(drawGyro);
+
+  // ---------------------------------------------------------------------------
+  // Moddar: serverns påslagna moddar kan ha en del för handkontrollen (mods/<id>/kontroll.js):
+  //   export default function (ctl) { ctl.addButton('💣', { down: () => ctl.send('kasta') }); return { stop() {} }; }
+  // Se mods/README.md.
+  // ---------------------------------------------------------------------------
+  var modList = {}, modVer = 0;
+  function modBar() {
+    var b = $('modBtns');
+    if (!b) { b = document.createElement('div'); b.id = 'modBtns'; document.body.appendChild(b); }
+    return b;
+  }
+  function modEmit(id, ev, d) {
+    var L = modList[id], hs = L && L.hooks[ev];
+    if (!hs) return;
+    hs.forEach(function (f) { try { f(d); } catch (e) { console.warn('Modden ' + id + ':', e); } });
+  }
+  function modSend(o) {
+    var fw = document.body.classList.contains('solo') && $('gameFrame').contentWindow;
+    if (fw) fw.postMessage(o, location.origin); else sendObj(o);
+  }
+  function unloadMods() {
+    Object.keys(modList).forEach(function (id) {
+      var L = modList[id];
+      try { if (L.inst && L.inst.stop) L.inst.stop(); } catch (e) { console.warn('Modden ' + id + ':', e); }
+      L.els.forEach(function (el) { el.remove(); });
+    });
+    modList = {};
+  }
+  function loadMods() {
+    var ver = ++modVer;
+    fetch(BASE + 'api/moddar', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
+      if (ver !== modVer) return;
+      unloadMods();
+      (j.moddar || []).forEach(function (m) {
+        if (!m.kontroll) return;
+        import(BASE + 'mods/' + m.id + '/' + m.kontroll + '?v=' + encodeURIComponent(m.version) + '-' + Date.now().toString(36)).then(function (mod) {
+          if (ver !== modVer || typeof mod.default !== 'function') return;
+          var L = { hooks: {}, els: [], inst: null };
+          modList[m.id] = L;
+          var ctl = {
+            id: m.id, manifest: m, url: BASE + 'mods/' + m.id + '/',
+            get solo() { return document.body.classList.contains('solo'); },
+            get vehicle() { return game.vehicle; },
+            on: function (ev, f) { (L.hooks[ev] = L.hooks[ev] || []).push(f); },
+            // Till moddens del i spelet
+            send: function (d) { modSend({ t: 'mod', m: m.id, d: d, f: 'ctl' }); },
+            // Knapp i moddraden. opts: down, up, click (funktioner), title
+            addButton: function (label, opts) {
+              opts = opts || {};
+              var b = document.createElement('button');
+              b.className = 'modBtn'; b.textContent = label; if (opts.title) b.title = opts.title;
+              b.addEventListener('pointerdown', function (e) { e.preventDefault(); b.classList.add('on'); if (opts.down) opts.down(); });
+              var up = function () { if (!b.classList.contains('on')) return; b.classList.remove('on'); if (opts.up) opts.up(); };
+              b.addEventListener('pointerup', up); b.addEventListener('pointercancel', up); b.addEventListener('pointerleave', up);
+              if (opts.click) b.addEventListener('click', opts.click);
+              modBar().appendChild(b); L.els.push(b);
+              return b;
+            },
+            // Eget element (t.ex. en joystick) som tas bort när modden stängs av
+            addElement: function (el) { document.body.appendChild(el); L.els.push(el); return el; },
+          };
+          try { L.inst = mod.default(ctl) || null; } catch (e) { console.warn('Modden ' + m.id + ':', e); }
+        }).catch(function (e) { console.warn('Modden ' + m.id + ' kunde inte laddas:', e); });
+      });
+    }).catch(function () { });
+  }
+  // Från spelet i iframen (utan TV)
+  window.addEventListener('message', function (ev) {
+    if (ev.origin !== location.origin || ev.source !== $('gameFrame').contentWindow) return;
+    var d = ev.data;
+    if (d && d.t === 'modc') modEmit(d.m, 'game', d.d);
+    else if (d && d.t === 'modsChanged') loadMods();
+  });
+  loadMods();
 })();
