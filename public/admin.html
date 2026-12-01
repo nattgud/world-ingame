@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Serveradmin</title>
+<link rel="icon" href="icon.svg">
+<style>
+  :root { --bg:#0d1b26; --panel:#16293a; --line:#2b4560; --text:#eef4fa; --dim:#8fa7bd; --blue:#2a7fff; --green:#2fbf71; --red:#e5484d; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 22px; margin: 6px 0 14px; display:flex; align-items:center; gap:10px; }
+  h1 img { width: 30px; height: 30px; border-radius: 7px; }
+  h2 { font-size: 16px; margin: 0 0 10px; color: var(--dim); font-weight: 600; }
+  section { background: var(--panel); border-radius: 14px; padding: 14px 16px; margin-bottom: 14px; }
+  .hidden { display: none !important; }
+  input[type=text], input[type=password] { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; width: 100%; }
+  button { font: inherit; color: #fff; background: #24476b; border: 0; border-radius: 10px; padding: 8px 14px; cursor: pointer; }
+  button.primary { background: var(--blue); font-weight: 700; }
+  button.danger { background: #6b2427; }
+  button:hover { filter: brightness(1.2); }
+  .row { display:flex; align-items:center; justify-content:space-between; gap: 12px; padding: 9px 0; border-top: 1px solid #ffffff10; }
+  .row:first-of-type { border-top: 0; }
+  .note { color: var(--dim); font-size: 13px; }
+  .err { color: #ff9a9d; margin-top: 8px; }
+  .sw { position: relative; width: 50px; height: 28px; flex: none; }
+  .sw input { opacity: 0; width: 0; height: 0; }
+  .sw span { position:absolute; inset:0; border-radius: 14px; background: #3a4f63; transition: background .15s; cursor: pointer; }
+  .sw span::after { content:""; position:absolute; left:3px; top:3px; width:22px; height:22px; border-radius:50%; background:#fff; transition: left .15s; }
+  .sw input:checked + span { background: var(--green); }
+  .sw input:checked + span::after { left: 25px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 7px 6px; border-top: 1px solid #ffffff10; vertical-align: middle; }
+  th { color: var(--dim); font-weight: 600; border-top: 0; }
+  td.act { white-space: nowrap; text-align: right; }
+  td.act button { padding: 5px 10px; font-size: 13px; margin-left: 4px; }
+  a { color: #8cc4ff; }
+  @media (max-width: 600px) { .hideS { display: none; } }
+</style>
+</head>
+<body>
+<main>
+  <h1><img src="icon-192.png" alt="">Serveradmin</h1>
+
+  <section id="login">
+    <h2>Logga in</h2>
+    <form id="loginForm" style="display:flex; gap:8px">
+      <input type="password" id="key" placeholder="ADMIN_KEY från .env" autocomplete="current-password">
+      <button class="primary">Logga in</button>
+    </form>
+    <div class="err" id="loginErr"></div>
+  </section>
+
+  <div id="panel" class="hidden">
+    <section>
+      <h2>Servern</h2>
+      <div class="row">
+        <label for="name">Namn i serverlistan<div class="note" id="nameNote"></div></label>
+        <div style="display:flex; gap:8px; flex: 0 1 320px"><input type="text" id="name" maxlength="40"><button id="saveName">Spara</button></div>
+      </div>
+      <div class="row">
+        <div>Visas i serverlistan<div class="note" id="listNote"></div></div>
+        <label class="sw"><input type="checkbox" id="listed"><span></span></label>
+      </div>
+    </section>
+
+    <section>
+      <h2>Funktioner</h2>
+      <div id="features"></div>
+      <div class="note" style="margin-top:8px">Ändringar gäller direkt för alla spelare. Påslagna funktioner visas som ikoner i serverlistan.</div>
+    </section>
+
+    <section>
+      <h2>Spelare just nu (<span id="pCount">0</span>)</h2>
+      <table><thead><tr><th>Namn</th><th>Fordon</th><th class="hideS">Plats</th><th class="hideS">Adress</th><th class="hideS">Tid</th><th></th></tr></thead><tbody id="players"></tbody></table>
+      <div class="note" id="noPlayers">Inga spelare är anslutna.</div>
+      <div class="note" style="margin-top:8px">Kicka = kopplas bort och kan komma tillbaka efter 2 minuter. Blockera = kan inte ansluta igen (efter IP-adress).</div>
+    </section>
+
+    <section>
+      <h2>Blockerade</h2>
+      <table><tbody id="blocked"></tbody></table>
+      <div class="note" id="noBlocked">Ingen är blockerad.</div>
+    </section>
+
+    <button id="logout">Logga ut</button>
+    <div class="err" id="err"></div>
+  </div>
+</main>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var key = '';
+  try { key = sessionStorage.getItem('adminKey') || ''; } catch (e) { }
+  var timer = null;
+
+  function api(path, body) {
+    return fetch('api/admin' + path, {
+      method: body ? 'POST' : 'GET',
+      headers: Object.assign({ 'X-Admin-Key': key }, body ? { 'Content-Type': 'application/json' } : {}),
+      body: body ? JSON.stringify(body) : undefined,
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) throw Object.assign(new Error(j.error || 'HTTP ' + r.status), { status: r.status });
+        return j;
+      });
+    });
+  }
+  function td(text) { var c = document.createElement('td'); c.textContent = text; return c; }
+  function btn(text, cls, fn) { var b = document.createElement('button'); b.textContent = text; if (cls) b.className = cls; b.onclick = fn; return b; }
+
+  function render(s) {
+    $('login').classList.add('hidden');
+    $('panel').classList.remove('hidden');
+    $('err').textContent = '';
+    if (document.activeElement !== $('name')) $('name').value = s.name;
+    $('nameNote').textContent = s.envName ? 'Tomt = ' + s.envName + ' (SERVER_NAME)' : 'Tomt = serverns adress';
+    $('listed').checked = s.listed;
+    $('listNote').textContent = !s.publicUrl ? 'Kräver PUBLIC_URL i .env för att synas.' : s.publicUrl === s.mainServer ? 'Det här är huvudservern.' : s.publicUrl;
+
+    var fe = $('features'); fe.textContent = '';
+    s.features.forEach(function (f) {
+      var row = document.createElement('div'); row.className = 'row';
+      var l = document.createElement('div'); l.textContent = f.icon + ' ' + f.name;
+      if (f.note) { var n = document.createElement('div'); n.className = 'note'; n.textContent = f.note; l.appendChild(n); }
+      var sw = document.createElement('label'); sw.className = 'sw';
+      var cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = f.on;
+      cb.onchange = function () { var o = {}; o[f.id] = cb.checked; save({ features: o }); };
+      sw.appendChild(cb); sw.appendChild(document.createElement('span'));
+      row.appendChild(l); row.appendChild(sw); fe.appendChild(row);
+    });
+
+    var pt = $('players'); pt.textContent = '';
+    $('pCount').textContent = s.players.length;
+    $('noPlayers').classList.toggle('hidden', s.players.length > 0);
+    s.players.forEach(function (p) {
+      var tr = document.createElement('tr');
+      tr.appendChild(td(p.name || 'Spelare ' + p.id));
+      tr.appendChild(td(p.vehicle));
+      var c = document.createElement('td'); c.className = 'hideS';
+      if (p.lat != null) { var a = document.createElement('a'); a.href = 'https://www.openstreetmap.org/?mlat=' + p.lat + '&mlon=' + p.lon + '#map=12/' + p.lat + '/' + p.lon; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'karta'; c.appendChild(a); }
+      tr.appendChild(c);
+      var ip = td(p.ip); ip.className = 'hideS'; tr.appendChild(ip);
+      var t = td(p.min + ' min'); t.className = 'hideS'; tr.appendChild(t);
+      var act = document.createElement('td'); act.className = 'act';
+      act.appendChild(btn('Kicka', '', function () { act2('/kicka', { id: p.id }); }));
+      act.appendChild(btn('Blockera', 'danger', function () {
+        if (confirm('Blockera ' + (p.name || 'spelare ' + p.id) + ' (' + p.ip + ')? Ingen från den adressen kan ansluta igen.')) act2('/kicka', { id: p.id, block: true });
+      }));
+      tr.appendChild(act); pt.appendChild(tr);
+    });
+
+    var bt = $('blocked'); bt.textContent = '';
+    $('noBlocked').classList.toggle('hidden', s.blocked.length > 0);
+    s.blocked.forEach(function (b) {
+      var tr = document.createElement('tr');
+      tr.appendChild(td(b.name || '–'));
+      tr.appendChild(td(b.ip));
+      tr.appendChild(td(String(b.t || '').slice(0, 10)));
+      var act = document.createElement('td'); act.className = 'act';
+      act.appendChild(btn('Avblockera', '', function () { act2('/avblockera', { ip: b.ip }); }));
+      tr.appendChild(act); bt.appendChild(tr);
+    });
+  }
+  function fail(e) {
+    if (e.status === 401 || e.status === 429 || e.status === 503) {
+      clearInterval(timer); timer = null;
+      $('panel').classList.add('hidden'); $('login').classList.remove('hidden');
+      $('loginErr').textContent = e.message;
+    } else $('err').textContent = e.message;
+  }
+  function load() { return api('').then(render).catch(fail); }
+  function save(o) { return api('/installningar', o).then(render).catch(fail); }
+  function act2(path, o) { return api(path, o).then(render).catch(fail); }
+  function start() {
+    load().then(function () {
+      try { sessionStorage.setItem('adminKey', key); } catch (e) { }
+      if (!timer) timer = setInterval(load, 5000);
+    });
+  }
+
+  $('loginForm').onsubmit = function (e) { e.preventDefault(); key = $('key').value; $('loginErr').textContent = ''; start(); };
+  $('saveName').onclick = function () { save({ name: $('name').value }); };
+  $('listed').onchange = function () { save({ listed: $('listed').checked }); };
+  $('logout').onclick = function () {
+    try { sessionStorage.removeItem('adminKey'); } catch (e) { }
+    location.reload();
+  };
+  if (key) start();
+})();
+</script>
+</body>
+</html>

@@ -4,13 +4,19 @@ window.showServers = function (el, page) {
   el.textContent = 'Hämtar servrar…';
   fetch('api/servrar').then(function (r) { return r.json(); }).then(function (j) {
     el.textContent = '';
-    var list = (j.main ? [{ url: j.main.url, name: 'Huvudserver', players: j.main.players }] : []).concat(j.servers || []);
+    var list = (j.main ? [{ url: j.main.url, name: 'Huvudserver', players: j.main.players, features: j.main.features }] : []).concat(j.servers || []);
     var here = location.href.replace(/[?#].*$/, '').replace(/\/(tv)?$/, '');
     list.forEach(function (s) {
       var a = document.createElement('a');
       a.className = 'srv';
       a.href = s.url + page;
       var name = document.createElement('b'); name.textContent = s.name;
+      // Vad som är påslaget på servern (ikoner, med förklaring när man håller över)
+      (s.features || []).forEach(function (f) {
+        var ic = document.createElement('i');
+        ic.className = 'srvIc'; ic.textContent = f.i; ic.title = f.n;
+        name.appendChild(ic);
+      });
       var info = document.createElement('span');
       info.textContent = (s.url.replace(/^https?:\/\//, '') === here.replace(/^https?:\/\//, '') ? 'du är här · ' : '') +
         (s.players == null ? '?' : s.players) + ' spelare';

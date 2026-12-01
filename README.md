@@ -76,6 +76,25 @@ Alla servrar visas under fliken **Servrar** i spelets meny, med huvudservern fö
 
 Utan `PUBLIC_URL` syns servern inte i listan, men du kan ändå bläddra bland de andra.
 
+## Serveradmin
+
+På `/admin` (t.ex. `http://localhost:3000/admin`) styr du din server:
+
+- **Funktioner:** slå av och på andra spelare, röstchatt, pratbubblor, riktiga flygplan, fartyg och tåg. Ändringar gäller direkt.
+- **Serverlistan:** servernamn och om servern ska synas i listan. Påslagna funktioner visas som ikoner i listan.
+- **Spelare:** se vilka som spelar, **kicka** (kan komma tillbaka efter 2 minuter) eller **blockera** (efter IP-adress).
+
+Så slår du på den:
+
+1. Lägg till ett långt, hemligt lösenord i `.env`:
+   ```
+   ADMIN_KEY=ett-långt-hemligt-lösenord
+   ```
+2. Starta om servern och öppna `/admin`. Logga in med lösenordet.
+
+Inställningarna sparas i `data/settings.json`. Utan `ADMIN_KEY` är adminsidan avstängd.
+Efter tio felaktiga inloggningsförsök spärras adressen i tio minuter.
+
 ## Status för tjänsterna (felsökning)
 
 Under **Servrar & status** i menyn visas varje extern tjänst som spelet använder: höjddata, flygbilder,
@@ -107,6 +126,8 @@ Alla är valfria och sätts i `.env`.
 | `TRAFIKVERKET_KEY` | – | Nyckel för tåg |
 | `PORT` / `HOST` | `3000` / `127.0.0.1` | Var servern lyssnar |
 | `PUBLIC_URL` / `SERVER_NAME` | – | Din servers adress och namn i serverlistan |
+| `ADMIN_KEY` | – | Lösenord till adminsidan `/admin`. Tomt = avstängd |
+| `DATA_DIR` | `data/` | Var inställningarna sparas |
 | `MAIN_SERVER` | huvudservern | Vilken server listan hämtas från och anmäls till. Tomt = din server blir sin egen huvudserver |
 | `CACHE_TTL_MIN` / `CACHE_MAX_GB` | `720` / `5` | Hur länge och hur mycket hämtad kartdata sparas i `cache/` |
 | `OSM_USER_AGENT` | – | Kontaktuppgift till OpenStreetMap-tjänsterna (rekommenderas av deras villkor) |

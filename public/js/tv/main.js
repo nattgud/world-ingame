@@ -716,6 +716,16 @@ function connect() {
     }
   };
   ws.onclose = (ev) => {
+    if (ev.code === 4003) {
+      // Kickad eller blockerad av serverns admin – återanslut inte
+      $('conn').textContent = ev.reason || 'Servern har kopplat bort dig.';
+      ctlCount = 0; updatePair();
+      const box = document.createElement('div');
+      box.style.cssText = 'position:fixed;inset:0;z-index:99;display:flex;align-items:center;justify-content:center;background:rgba(8,16,24,.88);color:#fff;font:600 3vh system-ui,sans-serif;text-align:center;padding:4vh';
+      box.textContent = $('conn').textContent;
+      document.body.appendChild(box);
+      return;
+    }
     if (ev.code === 4001) {
       // En annan skärm har öppnat spelet i samma rum och tagit över mobilen – återanslut inte (annars
       // skulle de två skärmarna knuffa ut varandra om och om igen)

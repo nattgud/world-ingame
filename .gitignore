@@ -4,3 +4,4 @@ cache/
 deploy/
 .env
 *.log
+data/

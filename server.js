@@ -17,6 +17,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const crypto = require('crypto');
 const { WebSocketServer, WebSocket: WsClient } = require('ws');
 const QRCode = require('qrcode');
 
@@ -180,6 +181,7 @@ const PAGES = {
   '/': 'kontroll.html',
   // Utan avslutande snedstreck: sidorna använder relativa sökvägar (fungerar även under /vehicle/)
   '/tv': 'tv.html',
+  '/admin': 'admin.html',
 };
 
 // Versionsstämpel för spelets egna JS-filer. Cloudflare framför sajten cachar .js i flera timmar,
@@ -242,7 +244,7 @@ function serveStatic(req, res, pathname, search) {
   }
   // Hälsokontroll för deploy-skriptet
   if (pathname === '/api/status') return handleApiStatus(res);
-  if (pathname === '/health') return sendJson(res, 200, { ok: true, game: 'flyg-och-kor', rooms: rooms.size, players: players.size, prefetchQueue: [...prefetch.players.values()].reduce((n, st) => n + st.jobs.length, 0), prefetched: prefetch.done, bgFetched: prefetch.bgDone, prefetchPlayers: [...prefetch.players.values()].map((st) => ({ level: st.level, reach: Math.round(Math.min(BG_MAX_REACH, st.view * 1.5 ** st.level)), fetched: st.fetched, queued: st.jobs.length })), cacheMB: Math.round(cacheBytes / 1048576), meta: metaStats, hosts: Object.fromEntries([...hosts].map(([h, st]) => [h, { active: st.active, queued: st.queue.length, paused: Math.max(0, Math.round((st.pauseUntil - Date.now()) / 1000)), refused: st.refused, calls: st.calls || 0 }])) });
+  if (pathname === '/health') return sendJson(res, 200, { ok: true, game: 'flyg-och-kor', name: serverName(), features: activeFeatures(), rooms: rooms.size, players: players.size, prefetchQueue: [...prefetch.players.values()].reduce((n, st) => n + st.jobs.length, 0), prefetched: prefetch.done, bgFetched: prefetch.bgDone, prefetchPlayers: [...prefetch.players.values()].map((st) => ({ level: st.level, reach: Math.round(Math.min(BG_MAX_REACH, st.view * 1.5 ** st.level)), fetched: st.fetched, queued: st.jobs.length })), cacheMB: Math.round(cacheBytes / 1048576), meta: metaStats, hosts: Object.fromEntries([...hosts].map(([h, st]) => [h, { active: st.active, queued: st.queue.length, paused: Math.max(0, Math.round((st.pauseUntil - Date.now()) / 1000)), refused: st.refused, calls: st.calls || 0 }])) });
   for (const [prefix, dir] of STATIC_ROOTS) {
     if (!pathname.startsWith(prefix)) continue;
     const rel = decodeURIComponent(pathname.slice(prefix.length));
@@ -1819,6 +1821,7 @@ async function fetchAir(lat, lon) {
 }
 async function handleAir(res, lat, lon) {
   if (!isFinite(lat) || !isFinite(lon)) return sendJson(res, 400, { error: 'lat/lon saknas' });
+  if (!feature('flygplan')) return sendJson(res, 200, { server: Date.now(), now: Date.now() / 1000, ac: [], off: true });
   // Rutnät 3° × 5°: varje spelare är minst ~230 km från kanten av sitt områdes 250 nm-cirkel
   const cl = Math.max(-84, Math.min(84, Math.round(lat / 3) * 3)), cn = ((Math.round(lon / 5) * 5 + 540) % 360) - 180;
   const key = cl + ',' + cn;
@@ -1925,7 +1928,7 @@ setInterval(() => {
 }, 10000).unref();
 function handleShips(res, lat, lon) {
   if (!isFinite(lat) || !isFinite(lon)) return sendJson(res, 400, { error: 'lat/lon saknas' });
-  if (!AIS_KEY) return sendJson(res, 200, { now: Date.now(), ships: [], off: true });
+  if (!AIS_KEY || !feature('fartyg')) return sendJson(res, 200, { now: Date.now(), ships: [], off: true });
   const k = (Math.floor(lat * 2) / 2) + ',' + (Math.floor(lon / 0.75) * 0.75);
   const isNew = !aisAreas.has(k);
   aisAreas.set(k, Date.now());
@@ -1987,7 +1990,7 @@ setInterval(() => {
 }, 5000);
 function handleTrains(res, lat, lon) {
   if (!isFinite(lat) || !isFinite(lon)) return sendJson(res, 400, { error: 'lat/lon saknas' });
-  if (!TRV_KEY) return sendJson(res, 200, { now: Date.now(), trains: [], off: true });
+  if (!TRV_KEY || !feature('tag')) return sendJson(res, 200, { now: Date.now(), trains: [], off: true });
   const first = Date.now() - trvAsked > 5 * 60000;
   trvAsked = Date.now();
   if (first) trvPoll();
@@ -2358,10 +2361,147 @@ setTimeout(sweepCache, 10 * 1000).unref();
 // ---------------------------------------------------------------------------
 // HTTP-routing
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Serverinställningar och admin (/admin). Sparas i data/settings.json. Adminsidan kräver ADMIN_KEY i .env.
+// ---------------------------------------------------------------------------
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
+// Funktioner som går att slå av och på: id, namn, ikon i serverlistan, standard
+const FEATURES = [
+  ['flerspelare', 'Andra spelare syns', '👥', true],
+  ['rost', 'Röstchatt', '🎤', true],
+  ['chatt', 'Pratbubblor', '💬', true],
+  ['flygplan', 'Riktiga flygplan', '✈️', true],
+  ['fartyg', 'Riktiga fartyg', '🚢', true],
+  ['tag', 'Riktiga tåg', '🚆', true],
+];
+const settings = { name: '', listed: true, features: {}, blocked: [] };
+try { Object.assign(settings, JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'))); } catch (e) { /* ingen fil än */ }
+function feature(id) {
+  const f = FEATURES.find((x) => x[0] === id);
+  return typeof settings.features[id] === 'boolean' ? settings.features[id] : !!(f && f[3]);
+}
+function featureNote(id) {
+  if (id === 'fartyg' && !AIS_KEY) return 'ingen nyckel (AISSTREAM_KEY)';
+  if (id === 'tag' && !TRV_KEY) return 'ingen nyckel (TRAFIKVERKET_KEY)';
+  return '';
+}
+// Det som faktiskt är igång (visas i serverlistan)
+function activeFeatures() {
+  return FEATURES.filter((f) => feature(f[0]) && !featureNote(f[0])).map((f) => ({ id: f[0], i: f[2], n: f[1] }));
+}
+function serverName() { return settings.name || SERVER_NAME; }
+function saveSettings() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = SETTINGS_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(settings, null, 2));
+  fs.renameSync(tmp, SETTINGS_FILE);
+}
+// Klientens adress. Bakom en proxy (nginx/Docker) är den sista X-Forwarded-For-posten den som proxyn såg.
+function clientIp(req) {
+  const ra = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+  const xff = req.headers['x-forwarded-for'];
+  if (xff && /^(127\.|::1$|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ra)) {
+    const parts = String(xff).split(',').map((v) => v.trim()).filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
+  }
+  return ra;
+}
+const kickedUntil = new Map();     // ip -> tid då spelaren får komma tillbaka efter en kick
+function denied(ip) {
+  if (settings.blocked.some((b) => b.ip === ip)) return 'Du är blockerad på den här servern.';
+  if ((kickedUntil.get(ip) || 0) > Date.now()) return 'Du har kickats från servern. Försök igen om en stund.';
+  return '';
+}
+const adminFails = new Map();      // ip -> { n, t }
+function adminOk(req, res) {
+  if (!ADMIN_KEY) { sendJson(res, 503, { error: 'Adminsidan är avstängd. Lägg till ADMIN_KEY i .env och starta om servern.' }); return false; }
+  const ip = clientIp(req), now = Date.now();
+  let f = adminFails.get(ip);
+  if (f && now - f.t > 600000) { adminFails.delete(ip); f = null; }
+  if (f && f.n >= 10) { sendJson(res, 429, { error: 'För många felaktiga försök. Vänta 10 minuter.' }); return false; }
+  const a = crypto.createHash('sha256').update(String(req.headers['x-admin-key'] || '')).digest();
+  const b = crypto.createHash('sha256').update(ADMIN_KEY).digest();
+  if (!crypto.timingSafeEqual(a, b)) {
+    if (!f) adminFails.set(ip, f = { n: 0, t: now });
+    f.n++;
+    sendJson(res, 401, { error: 'Fel nyckel.' });
+    return false;
+  }
+  adminFails.delete(ip);
+  return true;
+}
+function readJson(req, max = 20000) {
+  return new Promise((resolve) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => { size += c.length; if (size > max) { req.destroy(); resolve(null); } else chunks.push(c); });
+    req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch (e) { resolve(null); } });
+    req.on('error', () => resolve(null));
+  });
+}
+const KIND_NAMES = ['flygplan', 'bil', 'helikopter'];
+function adminState() {
+  const now = Date.now();
+  return {
+    name: settings.name, envName: SERVER_NAME, listed: settings.listed, publicUrl: PUBLIC_URL, mainServer: MAIN_SERVER,
+    features: FEATURES.map((f) => ({ id: f[0], name: f[1], icon: f[2], on: feature(f[0]), note: featureNote(f[0]) })),
+    players: [...players.values()].map((p) => ({
+      id: p.id, name: p.name, ip: p.ws.ip || '', vehicle: p.state ? KIND_NAMES[p.kind] || '?' : 'startar',
+      lat: p.state ? +(Math.atan(Math.sinh(Math.PI * (1 - 2 * p.Y))) * 180 / Math.PI).toFixed(4) : null,
+      lon: p.state ? +(p.X * 360 - 180).toFixed(4) : null,
+      min: Math.round((now - (p.since || now)) / 60000),
+    })),
+    blocked: settings.blocked,
+  };
+}
+function kickPlayer(p, msg) {
+  const room = p.ws.room && rooms.get(p.ws.room);
+  if (room) for (const c of room.ctls) { try { c.close(4003, msg); } catch (e) { /* stängd */ } }
+  try { p.ws.close(4003, msg); } catch (e) { /* stängd */ }
+}
+async function handleAdmin(req, res, p) {
+  if (!adminOk(req, res)) return;
+  if (p === '/api/admin' && req.method === 'GET') return sendJson(res, 200, adminState());
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'POST krävs' });
+  const b = await readJson(req);
+  if (!b) return sendJson(res, 400, { error: 'ogiltig data' });
+  if (p === '/api/admin/installningar') {
+    if (typeof b.name === 'string') settings.name = b.name.replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 40);
+    if (typeof b.listed === 'boolean') { const was = settings.listed; settings.listed = b.listed; if (b.listed && !was) announce(); }
+    if (b.features && typeof b.features === 'object') {
+      for (const f of FEATURES) if (typeof b.features[f[0]] === 'boolean') settings.features[f[0]] = b.features[f[0]];
+    }
+    saveSettings();
+    return sendJson(res, 200, adminState());
+  }
+  if (p === '/api/admin/kicka') {
+    const pl = players.get(b.id | 0);
+    if (!pl) return sendJson(res, 404, { error: 'spelaren finns inte längre' });
+    const ip = pl.ws.ip || '';
+    if (b.block) {
+      if (ip && !settings.blocked.some((x) => x.ip === ip)) settings.blocked.push({ ip, name: pl.name || '', t: new Date().toISOString() });
+      saveSettings();
+      kickPlayer(pl, 'Du är blockerad på den här servern.');
+    } else {
+      if (ip) kickedUntil.set(ip, Date.now() + 2 * 60000);
+      kickPlayer(pl, 'Du har kickats från servern. Försök igen om en stund.');
+    }
+    return sendJson(res, 200, adminState());
+  }
+  if (p === '/api/admin/avblockera') {
+    settings.blocked = settings.blocked.filter((x) => x.ip !== b.ip);
+    saveSettings();
+    return sendJson(res, 200, adminState());
+  }
+  sendJson(res, 404, { error: 'okänd åtgärd' });
+}
+
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   const p = u.pathname;
   let m;
+  if (p === '/api/admin' || p.startsWith('/api/admin/')) return handleAdmin(req, res, p);
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
 
   if ((m = p.match(/^\/tiles\/(terrain|dem|sat|hires|map|street)\/(\d+)\/(\d+)\/(\d+)\.(png|jpg|webp)$/))) {
@@ -2441,7 +2581,7 @@ function mpJoin(ws) {
   let id = nextPid;
   while (players.has(id)) id = id % 65000 + 1;
   nextPid = id % 65000 + 1;
-  const p = { id, ws, name: '', nameVer: 0, kind: 0, state: null, ver: 0, X: 0, Y: 0, cell: null, seen: new Map(), metaSeen: new Map(), lastT: 0 };
+  const p = { id, ws, since: Date.now(), name: '', nameVer: 0, kind: 0, state: null, ver: 0, X: 0, Y: 0, cell: null, seen: new Map(), metaSeen: new Map(), lastT: 0 };
   players.set(id, p);
   ws.player = p;
   send(ws, { t: 'mpId', id });
@@ -2493,7 +2633,7 @@ function mpNear(p, r) {
 }
 // Röst från mobilen (typ 3) → TV:ar inom ~110 m (typ 4, med talarens id)
 function mpVoice(room, data) {
-  if (data.length < 10 || data.length > 1400 || data[0] !== 3) return;
+  if (data.length < 10 || data.length > 1400 || data[0] !== 3 || !feature('rost')) return;
   const p = room.tv && room.tv.player;
   if (!p || !p.state) return;
   const now = Date.now();
@@ -2515,7 +2655,8 @@ setInterval(() => {
   // Alla spelares ungefärliga läge (≈4 m) var 2:a sekund, så att stora kartan kan visa även de som är
   // långt borta: [id, X·1e7, Y·1e7, typ (+128 = dold), namn, höjd m]. Högst 300 st.
   let all = null;
-  if (now - mpAllT > 2000 && online > 1) {
+  const mpOn = feature('flerspelare');
+  if (mpOn && now - mpAllT > 2000 && online > 1) {
     mpAllT = now;
     all = [];
     for (const q of players.values()) {
@@ -2528,7 +2669,7 @@ setInterval(() => {
     if (!p.ws || p.ws.readyState !== 1) continue;
     if (sendCount) send(p.ws, { t: 'mpCount', n: online });
     if (all && p.state && p.ws.bufferedAmount < 64 * 1024) send(p.ws, { t: 'mpAll', l: all.filter((e) => e[0] !== p.id) });
-    if (!p.state) continue;
+    if (!p.state || !mpOn) continue;
     const cx = Math.floor(p.X * n), cy = Math.floor(p.Y * n);
     const out = [];
     for (let dy = -1; dy <= 1; dy++) {
@@ -2566,6 +2707,9 @@ wss.on('connection', (ws, req) => {
   if (code.length !== 4 && code.length !== 6) code = '';
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
+  ws.ip = clientIp(req);
+  const no = denied(ws.ip);
+  if (no) return ws.close(4003, no);
 
   if (role === 'tv') {
     // TV:n får behålla sin gamla kod vid återanslutning om den är ledig
@@ -2602,7 +2746,7 @@ wss.on('connection', (ws, req) => {
         try {
           const m = JSON.parse(s);
           const text = String(m.text || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 140);
-          if (text && player.state && Date.now() - (player.sayT || 0) > 700) {
+          if (text && player.state && feature('chatt') && Date.now() - (player.sayT || 0) > 700) {
             player.sayT = Date.now();
             const out = JSON.stringify({ t: 'mpSay', id: player.id, text });
             for (const q of mpNear(player, 150)) q.ws.send(out);
@@ -2693,14 +2837,14 @@ let listCache = null;
 function handleServerList(res, local) {
   const now = Date.now();
   for (const [k, e] of listed) if (now - e.seen > 15 * 60000) listed.delete(k);
-  const servers = [...listed.values()].sort((a, b) => b.players - a.players).map(({ url, name, players }) => ({ url, name, players }));
-  if (local || !MAIN_SERVER) return sendJson(res, 200, { players: players.size, servers });
+  const servers = [...listed.values()].sort((a, b) => b.players - a.players).map(({ url, name, players, features }) => ({ url, name, players, features }));
+  if (local || !MAIN_SERVER) return sendJson(res, 200, { players: players.size, name: serverName(), features: activeFeatures(), servers });
   // Fråga huvudservern (högst var 30:e sekund)
   if (listCache && now - listCache.t < 30000) return sendJson(res, 200, listCache.j);
   fetch(MAIN_SERVER + '/api/servrar?lokal', { signal: AbortSignal.timeout(5000) })
     .then((r) => r.json())
     .then((j) => {
-      listCache = { t: now, j: { main: { url: MAIN_SERVER, players: j.players || 0 }, servers: (j.servers || []).filter((e) => e.url !== MAIN_SERVER) } };
+      listCache = { t: now, j: { main: { url: MAIN_SERVER, players: j.players || 0, features: Array.isArray(j.features) ? j.features : [] }, servers: (j.servers || []).filter((e) => e.url !== MAIN_SERVER) } };
       sendJson(res, 200, listCache.j);
     })
     .catch(() => sendJson(res, 200, { main: { url: MAIN_SERVER, players: null }, servers: [], error: 'Huvudservern svarar inte' }));
@@ -2729,7 +2873,8 @@ async function handleAnnounce(req, res, q) {
     if (!j.ok || j.game !== 'flyg-och-kor') throw new Error();
     if (!listed.has(base) && listed.size >= 500) return sendJson(res, 503, { error: 'listan är full' });
     const name = String(q.get('namn') || '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 40) || url.hostname;
-    listed.set(base, { url: base, name, players: Math.max(0, Math.min(999, j.players | 0)), seen: Date.now() });
+    const features = (Array.isArray(j.features) ? j.features : []).slice(0, 20).map((f) => ({ id: String(f && f.id || '').slice(0, 30), i: String(f && f.i || '').slice(0, 4), n: String(f && f.n || '').slice(0, 40) }));
+    listed.set(base, { url: base, name, players: Math.max(0, Math.min(999, j.players | 0)), features, seen: Date.now() });
     sendJson(res, 200, { ok: true });
   } catch (e) {
     sendJson(res, 400, { error: 'nådde inte ' + base + '/health' });
@@ -2737,8 +2882,8 @@ async function handleAnnounce(req, res, q) {
 }
 
 function announce() {
-  if (!PUBLIC_URL || !MAIN_SERVER || PUBLIC_URL === MAIN_SERVER) return;
-  fetch(MAIN_SERVER + '/api/servrar/anmal?url=' + encodeURIComponent(PUBLIC_URL) + '&namn=' + encodeURIComponent(SERVER_NAME), { signal: AbortSignal.timeout(15000) })
+  if (!PUBLIC_URL || !MAIN_SERVER || PUBLIC_URL === MAIN_SERVER || !settings.listed) return;
+  fetch(MAIN_SERVER + '/api/servrar/anmal?url=' + encodeURIComponent(PUBLIC_URL) + '&namn=' + encodeURIComponent(serverName()), { signal: AbortSignal.timeout(15000) })
     .then((r) => r.json())
     .then((j) => { if (!j.ok) console.warn('Serverlistan:', j.error || 'nej'); })
     .catch(() => console.warn('Serverlistan: huvudservern svarar inte'));

@@ -61,6 +61,7 @@
     };
     ws.onclose = function (ev) {
       wsOk = false; tvOn = false; tvAlive = false;
+      if (ev.code === 4003) { setStatus(ev.reason || 'Servern har kopplat bort dig.', ''); return; }
       if (ev.code === 4004) setStatus('Rum ' + room + ' finns inte – försöker igen… (kolla koden på TV:n eller starta på TV igen)', '');
       else setStatus('Anslutningen bröts – återansluter…', '');
       retryTimer = setTimeout(connect, retry);
