@@ -7,7 +7,7 @@
  * Mobilen: styrspak och knappar (kontroll.js).
  */
 export default function (game) {
-  const { THREE, scene, camera, terrain } = game;
+  const { THREE, scene, camera, terrain, renderer } = game;
   const WALK = 1.8, RUN = 5.5, BACK = 1.2, TURN = 2.6, JUMP = 4.6, G = 9.81;
   const TRAIN_MAX = 2.8;                 // m/s: på och av tåget bara under ~10 km/h
   const fordon = () => game.mod('fordon');
@@ -129,6 +129,8 @@ export default function (game) {
       game.send({ t: 'off' });
     }
     game.sendControl({ foot: on });
+    setCursor(on);
+    if (!on) { mouseHold = false; clearInterval(fireTimer); turnDrag = null; }
   }
 
   // Kliv in: det egna fordonet, ett parkerat fordon eller ett tåg som står (nästan) still
@@ -249,12 +251,43 @@ export default function (game) {
 
   // --- Skott -----------------------------------------------------------------------------------
   let shotT = 0;
-  function shoot() {
+  const _ray = new THREE.Raycaster(), _ndc = new THREE.Vector2();
+  // Punkten under muspekaren: strålen från kameran genom pekaren, mot andra figurer, hus och mark (≤ 250 m)
+  function aimPoint(mx, my) {
+    const r = renderer.domElement.getBoundingClientRect();
+    _ndc.set(((mx - r.left) / r.width) * 2 - 1, -((my - r.top) / r.height) * 2 + 1);
+    _ray.setFromCamera(_ndc, camera);
+    const O = _ray.ray.origin, D = _ray.ray.direction;
+    let best = 250;
+    for (const o of others.values()) {                                  // figurer: ett klot runt bålen
+      _v.set(o.pos.x - O.x, o.pos.y + 1.1 - O.y, o.pos.z - O.z);
+      const t = _v.dot(D);
+      if (t > 0 && t < best && _v.lengthSq() - t * t < 0.7 * 0.7) best = t;
+    }
+    // Mark och hus: stega längs strålen (grovt långt bort, finare nära)
+    for (let t = 1; t < best; t += t < 30 ? 0.5 : 2) {
+      const x = O.x + D.x * t, y = O.y + D.y * t, z = O.z + D.z * t;
+      const g = groundAt(x, z, y);
+      const b = game.world && game.world.buildingAt ? game.world.buildingAt(x, z, y) : null;
+      if ((g != null && y <= g) || (b != null && y <= b)) { best = t; break; }
+    }
+    return O.clone().addScaledVector(D, best);
+  }
+  function shoot(target) {
     const now = performance.now();
     if (!me.on || now - shotT < 220) return;
     shotT = now;
     const o = new THREE.Vector3(me.pos.x, me.pos.y + 1.4, me.pos.z), f = fwdOf(me.yaw);
     const dir = new THREE.Vector3(f.x, 0, f.z);
+    if (target) {
+      // Siktat med musen: rakt mot punkten under pekaren
+      dir.copy(target).sub(o);
+      if (dir.lengthSq() < 0.01) return;
+      dir.normalize();
+      const ll = game.toLatLon(o);
+      game.send({ t: 'shoot', lat: ll.lat, lon: ll.lon, alt: o.y, dx: dir.x, dy: dir.y, dz: dir.z });
+      return;
+    }
     // Siktet: närmaste figur inom 12° framåt (höjden och sidan rättas mot den)
     let best = null, bc = Math.cos(12 * Math.PI / 180);
     for (const r of others.values()) {
@@ -297,6 +330,28 @@ export default function (game) {
       if (r) { scene.remove(r.ch); others.delete(d.id); }
     } else if (d.t === 'shot') showShot(d);
   });
+
+  // --- Mus: vänsterklick skjuter dit pekaren pekar, höger knapp nedtryckt + dra vrider figuren --------
+  let mouseHold = false, fireTimer = null, mx = 0, my = 0, turnDrag = null;
+  const uiTarget = (e) => e.target && e.target.closest && e.target.closest('button,input,select,textarea,a,label,[role=button],.menu,#menu,#bigmapBox');
+  const fireOnce = () => { if (me.on && mouseHold) shoot(aimPoint(mx, my)); };
+  const onDown = (e) => {
+    if (!me.on || uiTarget(e) || e.pointerType === 'touch') return;
+    mx = e.clientX; my = e.clientY;
+    if (e.button === 0) { mouseHold = true; fireOnce(); clearInterval(fireTimer); fireTimer = setInterval(fireOnce, 230); }
+    else if (e.button === 2) turnDrag = e.clientX;
+  };
+  const onMove = (e) => {
+    mx = e.clientX; my = e.clientY;
+    if (me.on && turnDrag != null) { me.yaw -= (e.clientX - turnDrag) * 0.006; turnDrag = e.clientX; }
+  };
+  const onUp = (e) => { if (e.button === 0) { mouseHold = false; clearInterval(fireTimer); } else if (e.button === 2) turnDrag = null; };
+  const onCtx = (e) => { if (me.on && !uiTarget(e)) e.preventDefault(); };
+  window.addEventListener('pointerdown', onDown);
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('contextmenu', onCtx);
+  const setCursor = (on) => { renderer.domElement.style.cursor = on ? 'crosshair' : ''; document.body.style.cursor = on ? 'crosshair' : ''; };
 
   // --- Hooks ---------------------------------------------------------------------------------
   game.on('key', (e) => {
@@ -379,6 +434,11 @@ export default function (game) {
     api: { get onFoot() { return me.on; }, get pos() { return me.on ? me.pos : null; } },
     stop() {
       if (me.on) setOn(false);
+      window.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('contextmenu', onCtx);
+      clearInterval(fireTimer); setCursor(false);
       if (body) scene.remove(body);
       for (const r of others.values()) scene.remove(r.ch);
       for (const t of tracers) scene.remove(t.l);
