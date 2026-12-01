@@ -544,8 +544,8 @@ function tryPlace() {
   showMsg('', '');
 }
 
-// Kraschat eller dött: välj fordon till nästa start (klick eller 1–4). Inget val = samma fordon igen.
-const PICK = [['car', '', '🚗', 'Bil'], ['plane', 'slow', '🛩️', 'Sportplan'], ['plane', 'jet', '✈️', 'Jet'], ['heli', '', '🚁', 'Helikopter']];
+// Kraschat eller dött: välj fordon (och flygplanets fart) till nästa start (klick eller 1–6). Inget val = samma fordon igen.
+const PICK = [['car', '', '🚗', 'Bil'], ['plane', 'slow', '🛩️', 'Sportplan'], ['plane', 'jet', '✈️', 'Jet'], ['plane', 'super', '🚀', 'Överljud'], ['plane', 'extreme', '☄️', 'Extrem'], ['heli', '', '🚁', 'Helikopter']];
 let pickEl = null;
 function showPicker(on) {
   if (!on) { if (pickEl) pickEl.style.display = 'none'; return; }
@@ -719,7 +719,7 @@ window.addEventListener('keydown', (e) => {
   kb.last = performance.now();
   if (e.repeat) return;
   if (e.ctrlKey || e.metaKey || e.altKey) return;                 // Ctrl+R osv. byter inget i spelet
-  if (state === 'crash' && pickEl && pickEl.style.display !== 'none' && /^Digit[1-4]$/.test(e.code)) { chooseVehicle(+e.code.slice(5) - 1); return; }
+  if (state === 'crash' && pickEl && pickEl.style.display !== 'none' && /^Digit[1-6]$/.test(e.code)) { chooseVehicle(+e.code.slice(5) - 1); return; }
   switch (e.code) {
     case 'Digit1': setSetting('vehicle', 'plane'); break;
     case 'Digit2': setSetting('vehicle', 'car'); break;
