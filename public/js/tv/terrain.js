@@ -302,7 +302,7 @@ export class Terrain {
       try {
         if (m) { d.h = m.h; d.water = m.water; d.min = m.min; d.max = m.max; d.G = Math.round(Math.sqrt(m.h.length)); }
         else this.decode(d, img);
-        d.state = 'ok'; d.synthetic = false; d.ver = (d.ver || 0) + 1; this.stitch(d);
+        d.state = 'ok'; d.synthetic = false; d.ver = (d.ver || 0) + 1; d.leveled = false; this.levelUnder(d); this.stitch(d);
         if (d.z === MAX_Z) this.fineGen = (this.fineGen || 0) + 1;   // grovt uträknade broar räknas om
         const ch = this.chunks.get(d.key);
         if (ch) ch.dirty = true;
@@ -1919,6 +1919,82 @@ export class Terrain {
     this.fineGen = (this.fineGen || 0) + 1;
     // Rutor som byggdes utan de här vägarna: bygg om
     for (const ch of this.chunks.values()) if (ch.roadWait && ch.roadWait.includes(k)) ch.dirty = true;
+    // Höjdrutorna i vägrutan som väntade på vägarna: jämna marken under broarna
+    const [rx, ry] = k.split('/').map(Number);
+    if (v) for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
+      const d = this.data.get(MAX_Z + '/' + (rx * 2 + i) + '/' + (ry * 2 + j));
+      if (d && d.state === 'ok' && !d.synthetic && !d.leveled && this.levelUnder(d)) {
+        this.stitch(d);
+        const ch = this.chunks.get(d.key);
+        if (ch) ch.dirty = true;
+      }
+    }
+  }
+
+  // Jämna marken under broar där en väg eller järnväg går under. Höjddatan (en ytmodell) har ofta kvar
+  // bron som en puckel, eller brus, mitt i vägen. Längs vägen under bron blir marken en rak linje mellan
+  // markhöjden på var sida om bron, en bit ut i sidled tonas den in mot marken runt omkring.
+  // Bara finaste höjdrutan (z15, ryms i en z14-vägruta). true om något ändrades.
+  levelUnder(d) {
+    if (d.z !== MAX_Z || !d.h) return false;
+    const rk = (d.tx >> 1) + '/' + (d.ty >> 1), r = this.roadData.get(rk);
+    if (!r) return false;
+    d.leveled = true;
+    const N = d.G, o = geo.tileOrigin(MAX_Z, d.tx, d.ty), S = geo.tileSize(MAX_Z), cell = S / (N - 1);
+    const o14 = geo.tileOrigin(14, d.tx >> 1, d.ty >> 1), sc = geo.tileSize(14) / 4096;
+    const orig = d.h.slice();
+    const sample = (x, z) => {
+      const u = (x - o.x) / S, v = (z - o.z) / S;
+      if (u < 0 || u > 1 || v < 0 || v > 1) return this.heightAt(x, z);
+      const fx = u * (N - 1), fy = v * (N - 1), i = Math.min(N - 2, Math.floor(fx)), j = Math.min(N - 2, Math.floor(fy)), a = fx - i, b = fy - j, k = j * N + i;
+      return (orig[k] * (1 - a) + orig[k + 1] * a) * (1 - b) + (orig[k + N] * (1 - a) + orig[k + N + 1] * a) * b;
+    };
+    const segs = (pred) => {
+      const out = [];
+      for (const l of r) {
+        if (!pred(l[0])) continue;
+        for (let k = 1; k + 3 < l.length; k += 2) out.push([o14.x + l[k] * sc, o14.z + l[k + 1] * sc, o14.x + l[k + 2] * sc, o14.z + l[k + 3] * sc, l[0]]);
+      }
+      return out;
+    };
+    const M = 60;   // marginal runt höjdrutan
+    const inTile = (ax, az, bx, bz) => Math.max(ax, bx) > o.x - M && Math.min(ax, bx) < o.x + S + M && Math.max(az, bz) > o.z - M && Math.min(az, bz) < o.z + S + M;
+    const br = segs((c) => (c & 0x200) !== 0).filter((q) => inTile(q[0], q[1], q[2], q[3]));
+    if (!br.length) return false;
+    const un = segs((c) => !(c & 0x200) && UNDER_CLEAR[c & 15] != null).filter((q) => inTile(q[0], q[1], q[2], q[3]));
+    let changed = false;
+    for (const B of br) for (const U of un) {
+      const ex = B[2] - B[0], ez = B[3] - B[1], fx = U[2] - U[0], fz = U[3] - U[1], den = ex * fz - ez * fx;
+      if (!den) continue;
+      const t = ((U[0] - B[0]) * fz - (U[1] - B[1]) * fx) / den, w = ((U[0] - B[0]) * ez - (U[1] - B[1]) * ex) / den;
+      if (t < 0 || t > 1 || w < 0 || w > 1) continue;
+      const fl = Math.hypot(fx, fz), sin = Math.abs(den) / (Math.hypot(ex, ez) * fl || 1);
+      if (sin < 0.3) continue;
+      const cx = B[0] + ex * t, cz = B[1] + ez * t, ux = fx / fl, uz = fz / fl;
+      // Längs vägen: brons bredd (snett) + 8 m på var sida. I sidled: vägens bredd + 1,5 rutor, sedan toning.
+      const Lh = bridgeHalfWidth(B[4]) / sin + 8, W = roadWidth(U[4]) / 2 + 1.5 * cell, T = 1.5 * cell;
+      const h1 = sample(cx - ux * Lh, cz - uz * Lh), h2 = sample(cx + ux * Lh, cz + uz * Lh);
+      if (h1 == null || h2 == null) continue;
+      const R = Lh + W + T;
+      const i0 = Math.max(0, Math.floor((cx - R - o.x) / cell)), i1 = Math.min(N - 1, Math.ceil((cx + R - o.x) / cell));
+      const j0 = Math.max(0, Math.floor((cz - R - o.z) / cell)), j1 = Math.min(N - 1, Math.ceil((cz + R - o.z) / cell));
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+        const px = o.x + i * cell - cx, pz = o.z + j * cell - cz;
+        const a = px * ux + pz * uz, lat = Math.abs(px * uz - pz * ux);
+        const wa = Math.abs(a) <= Lh ? 1 : 1 - (Math.abs(a) - Lh) / T, wl = lat <= W ? 1 : 1 - (lat - W) / T;
+        const wt = Math.min(wa, wl);
+        if (wt <= 0) continue;
+        const want = h1 + (h2 - h1) * (Math.max(-Lh, Math.min(Lh, a)) + Lh) / (2 * Lh), k = j * N + i;
+        d.h[k] += (want - d.h[k]) * wt * wt * (3 - 2 * wt);
+        changed = true;
+      }
+    }
+    if (changed) {
+      let mn = 1e9, mx = -1e9;
+      for (const v of d.h) { if (v < mn) mn = v; if (v > mx) mx = v; }
+      d.min = mn; d.max = mx; d.ver = (d.ver || 0) + 1;
+    }
+    return changed;
   }
 
   roadTile(rx, ry) {

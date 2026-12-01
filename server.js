@@ -1989,8 +1989,45 @@ async function trvPoll() {
     trvErrAt = Date.now() + 30000;
   } finally { trvBusy = false; }
 }
+// Tågtyp (t.ex. "SJ Snabbtåg", "Pendeltåg") och operatör finns inte i TrainPosition utan i tidtabellen
+// (TrainAnnouncement). Slås upp en gång per tåg och dag, bara för tåg nära någon spelare, upp till 50 i
+// en fråga. Godståg saknas oftast i tidtabellen och får ingen typ.
+const trainInfo = new Map();       // tågnummer -> { p (typ), op (operatör), t } eller { miss, t }
+const trainInfoWant = new Set();
+let trvInfoBusy = false;
+async function trvInfoPoll() {
+  if (!TRV_KEY || trvInfoBusy || !trainInfoWant.size || Date.now() < trvErrAt) return;
+  trvInfoBusy = true;
+  const nums = [...trainInfoWant].slice(0, 50);
+  for (const n of nums) trainInfoWant.delete(n);
+  try {
+    const body = '<REQUEST><LOGIN authenticationkey="' + xmlEsc(TRV_KEY) + '"/>' +
+      '<QUERY objecttype="TrainAnnouncement" namespace="" schemaversion="1.9" limit="5000"><FILTER><AND>' +
+      '<IN name="AdvertisedTrainIdentity" value="' + xmlEsc(nums.join(',')) + '"/>' +
+      '<EQ name="ActivityType" value="Avgang"/>' +
+      '<GT name="AdvertisedTimeAtLocation" value="$dateadd(-0.12:00:00)"/><LT name="AdvertisedTimeAtLocation" value="$dateadd(0.12:00:00)"/>' +
+      '</AND></FILTER><INCLUDE>AdvertisedTrainIdentity</INCLUDE><INCLUDE>ProductInformation</INCLUDE><INCLUDE>Operator</INCLUDE></QUERY></REQUEST>';
+    const r = await upFetch('https://api.trafikinfo.trafikverket.se/v2/data.json', {
+      method: 'POST', headers: { 'Content-Type': 'text/xml', 'User-Agent': USER_AGENT }, body, signal: AbortSignal.timeout(20000) });
+    const j = await r.json();
+    const R = j && j.RESPONSE && j.RESPONSE.RESULT && j.RESPONSE.RESULT[0];
+    if (!R || R.ERROR) throw new Error('Trafikverket (tidtabell): ' + (R && R.ERROR ? R.ERROR.MESSAGE : 'HTTP ' + r.status));
+    const now = Date.now();
+    for (const a of R.TrainAnnouncement || []) {
+      const n = String(a.AdvertisedTrainIdentity || ''), pi = a.ProductInformation && a.ProductInformation[0];
+      const p = pi ? String(pi.Description || pi.Code || pi).slice(0, 40) : '';
+      if (n && !trainInfo.has(n) && (p || a.Operator)) trainInfo.set(n, { p, op: String(a.Operator || '').slice(0, 30), t: now });
+    }
+    for (const n of nums) if (!trainInfo.has(n)) trainInfo.set(n, { miss: true, t: now });
+  } catch (e) {
+    console.warn('Tåg:', e.message);
+    for (const n of nums) trainInfo.set(n, { miss: true, t: Date.now() - 23 * 3600000 });   // nytt försök om en timme
+  } finally { trvInfoBusy = false; }
+}
 setInterval(() => {
   trvPoll();
+  trvInfoPoll();
+  for (const [n, i] of trainInfo) if (Date.now() - i.t > 24 * 3600000) trainInfo.delete(n);
   const now = Date.now();
   for (const [k, t] of trains) if (now - t.t > 10 * 60000) trains.delete(k);
 }, 5000);
@@ -2004,7 +2041,9 @@ function handleTrains(res, lat, lon) {
   const dLat = 0.25, dLon = 0.25 / Math.max(0.2, Math.cos(lat * Math.PI / 180));   // ~28 km
   for (const [k, t] of trains) {
     if (Math.abs(t.lat - lat) > dLat || Math.abs(t.lon - lon) > dLon) continue;
-    out.push([k, Math.round(t.lat * 1e6) / 1e6, Math.round(t.lon * 1e6) / 1e6, Math.round(t.v * 10) / 10, t.brg, now - t.t, t.num]);
+    const inf = t.num && trainInfo.get(String(t.num));
+    if (t.num && !inf) trainInfoWant.add(String(t.num));
+    out.push([k, Math.round(t.lat * 1e6) / 1e6, Math.round(t.lon * 1e6) / 1e6, Math.round(t.v * 10) / 10, t.brg, now - t.t, t.num, inf && !inf.miss ? inf.p || inf.op : '']);
   }
   sendJson(res, 200, { now, trains: out });
 }
@@ -2649,10 +2688,11 @@ function mpCell(p) {
   }
 }
 // Spelaren rör sig vidare på servern när spelet slutat skicka (fliken i bakgrunden, mobilen låst): samma
-// riktning, farten avtar tills fordonet står still. Bilen bromsar, helikoptern stannar och svävar,
-// flygplanet flyger rakt fram i samma höjd och tappar fart sakta. Andra spelare ser rörelsen, och när
-// spelet vaknar igen får det sitt nya läge (mpSelf).
-const MP_DECEL = [1.5, 6, 0];                 // m/s² (helikoptern: exponentiellt, se nedan)
+// riktning, utan gas, som om ingen styr. Bilen rullar ut (rullmotstånd, motorbroms och luftmotstånd som
+// i car.js), helikoptern saktar in och svävar (som i heli.js med släppt spak), flygplanet flyger rakt fram
+// i samma höjd och tappar fart av luftmotståndet. Andra spelare ser rörelsen, och när spelet vaknar igen
+// får det sitt nya läge och sin fart (mpSelf).
+const mpDecel = (kind, s) => kind === 1 ? 0.6 + 0.42 * s * s / 1350 : 0.8;   // m/s² (bil, flygplan)
 setInterval(() => {
   const now = Date.now();
   for (const p of players.values()) {
@@ -2672,9 +2712,9 @@ setInterval(() => {
       if (now - (p.keepT || 0) > 1000) { p.keepT = now; p.ver++; }     // stilla: "lever" för de andra
       continue;
     }
-    const s2 = kind === 2 ? (s * Math.exp(-dt / 1.5) < 0.3 ? 0 : s * Math.exp(-dt / 1.5)) : Math.max(0, s - MP_DECEL[kind] * dt);
+    const s2 = kind === 2 ? (s * Math.exp(-dt / 1.5) < 0.3 ? 0 : s * Math.exp(-dt / 1.5)) : Math.max(0, s - mpDecel(kind, s) * dt);
     const k = s > 0 ? s2 / s : 0;
-    const vy2 = kind === 1 ? 0 : Math.abs(vy) < 0.2 ? 0 : vy * Math.exp(-dt / (kind === 2 ? 0.7 : 1.5));
+    const vy2 = kind === 1 ? 0 : Math.abs(vy) < 0.2 ? 0 : vy * Math.exp(-dt / (kind === 2 ? 0.4 : 1.5));
     const M = 40075016.7 * Math.cos(Math.atan(Math.sinh(Math.PI * (1 - 2 * p.Y))));
     p.X += vx * (1 + k) / 2 * dt / M;
     p.Y += vz * (1 + k) / 2 * dt / M;

@@ -166,7 +166,7 @@ export class LiveTraffic {
   // Läget sparas i mercator (X, Y) så att det tål att världens origo flyttas.
   applyTrains(j) {
     const now = Date.now(), lag = Math.max(0, now - (j.now || now)), seen = new Set(), cam = this.camPos;
-    for (const [key, lat, lon, v0, brg, age, num] of j.trains) {
+    for (const [key, lat, lon, v0, brg, age, num, kind] of j.trains) {
       if (age > 8 * 60000) continue;
       const v = Math.max(0, v0);                       // står still ibland som −0,3
       seen.add(key);
@@ -185,7 +185,7 @@ export class LiveTraffic {
         o.a = dts > 0 && dts < 180 ? Math.max(-1.2, Math.min(0.8, (v - o.rv) / dts)) : 0;
         o.rv = v; o.rt = rt;
       } else { o.seen = now; continue; }                // samma rapport som förut
-      o.label = 'Tåg ' + (num || key.split('/')[0]);
+      o.label = 'Tåg ' + (num || key.split('/')[0]) + (kind ? ' · ' + kind : '');
       // Var tåget är nu enligt rapporten: från rapportens läge framåt längs spåret
       const M = geo.M, px = (lonToX(lon) - geo.X0) * M, pz = (latToY(lat) - geo.Y0) * M;
       const near = !cam || Math.hypot(px - cam.x, pz - cam.z) < TRAIN_RANGE + 3000;

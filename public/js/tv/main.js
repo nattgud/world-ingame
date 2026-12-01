@@ -400,7 +400,7 @@ function setOrigin() {
 // Spår: var fordonet har varit (en punkt per sekund, i lat/lon så att flytande origo inte stör).
 // Efter en krasch återuppstår man där man var ~3 s innan – nära kraschen men inte inne i huset.
 const trail = [];
-let spawnHdg = 0, spawnAlt = null, lastTrailT = 0;
+let spawnHdg = 0, spawnAlt = null, spawnVel = null, lastTrailT = 0;
 function recordTrail(now) {
   if (state !== 'play' || now - lastTrailT < 1000) return;
   if (vehicle === car && car.airborne) return;
@@ -429,6 +429,7 @@ function respawn(here) {
   const w = here && here.x != null ? here : at ? geo.toWorld(at.lat, at.lon) : geo.toWorld(settings.start.lat, settings.start.lon);
   spawnHdg = here && here.x != null ? here.hdg : at ? at.hdg : 0;
   spawnAlt = here && here.x != null ? here.y : null;
+  spawnVel = here && here.vel || null;
   spawnPos.set(w.x, 0, w.z);
   state = 'loading';
   showMsg('', 'Laddar terräng…');
@@ -440,7 +441,7 @@ function respawn(here) {
 // Servern har flyttat fordonet vidare medan spelet låg i bakgrunden: fortsätt därifrån
 function onSelf(m) {
   if (state !== 'play' || !isFinite(m.X) || !isFinite(m.Y) || settings.vehicle === 'gps' || settings.vehicle === 'train') return;
-  respawn({ x: (m.X - geo.X0) * geo.M, y: m.alt, z: (m.Y - geo.Y0) * geo.M, hdg: vehicle === car ? car.headingCompass() : vehicle.heading() });
+  respawn({ x: (m.X - geo.X0) * geo.M, y: m.alt, z: (m.Y - geo.Y0) * geo.M, hdg: vehicle === car ? car.headingCompass() : vehicle.heading(), vel: Array.isArray(m.v) ? m.v : null });
 }
 
 // Placera fordonet när marken under startpunkten är laddad
@@ -453,6 +454,13 @@ function tryPlace() {
   if (vehicle === plane) plane.reset(spawnPos.x, a != null ? Math.max(a, gh + 200) : gh + 350, spawnPos.z, spawnHdg);
   else if (vehicle === heli) heli.reset(spawnPos.x, a != null ? Math.max(a, gh + 40) : gh + 40, spawnPos.z, spawnHdg);
   else car.reset(spawnPos.x, gh, spawnPos.z, spawnHdg);
+  // Tillbaka från bakgrunden: fordonet behåller farten som servern räknat fram (rullar vidare)
+  const sv = spawnVel; spawnVel = null;
+  if (sv) {
+    if (vehicle === car) { car.vx = sv[0]; car.vz = sv[2]; }
+    else if (vehicle === heli) heli.vel.set(sv[0], sv[1], sv[2]);
+    else if (Math.hypot(sv[0], sv[2]) > plane.vel.length() * 0.5) plane.vel.set(sv[0], sv[1], sv[2]);
+  }
   pcoll.reset(performance.now());
   state = 'play';
   showMsg('', '');
