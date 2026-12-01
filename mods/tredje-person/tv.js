@@ -383,6 +383,30 @@ export default function (game) {
   // Fordonet byts bara genom att gå till ett annat (inte i inställningarna) – annars vore modden meningslös
   const LOCK = 'Med tredje person byter du fordon genom att kliva ur och gå till ett annat (F)';
   if (game.lockSetting) { game.lockSetting('vehicle', LOCK); game.lockSetting('planeMode', LOCK); }
+  // Startplatsen: fri att välja innan man kommit iväg (< FREE_R m från där man startade) och efter att man
+  // dött eller kraschat. Sedan låst – ingen teleportering mitt i spelet. Aldrig närmare än SPAWN_GAP m
+  // från en annan spelare.
+  const FREE_R = 100, SPAWN_GAP = 200;
+  const START_LOCK = 'Startplatsen går bara att byta innan du kommit iväg, eller efter att du dött';
+  let spawnAt = null, startFree = true;
+  const setStartFree = (on) => {
+    if (on === startFree) return;
+    startFree = on;
+    if (game.lockSetting) game.lockSetting('start', on ? null : START_LOCK);
+  };
+  game.on('setting', (k, v) => {
+    if (k !== 'start' || !v || !isFinite(v.lat)) return false;
+    const R = 6371000, la = v.lat * Math.PI / 180;
+    for (const o of (game.players ? game.players() : [])) {
+      const dx = (o.lon - v.lon) * Math.PI / 180 * Math.cos(la) * R, dz = (o.lat - v.lat) * Math.PI / 180 * R;
+      if (Math.hypot(dx, dz) < SPAWN_GAP) {
+        game.showMsg('', 'För nära ' + (o.name || 'en annan spelare') + ' – välj en plats minst ' + SPAWN_GAP + ' m bort');
+        return true;
+      }
+    }
+    return false;
+  });
+
   // GPS- och tågläget går inte att lämna när valet är låst: börja i en bil i stället (på tåg kliver man på till fots)
   if (!['car', 'plane', 'heli'].includes(game.settings.vehicle)) game.setSetting('vehicle', 'car');
 
@@ -443,6 +467,15 @@ export default function (game) {
   });
   game.on('frame', (dt) => {
     const now = performance.now();
+    // Startplatsen låses när man kommit iväg från där man startade
+    if (game.state === 'play') {
+      const P = me.on ? me.pos : game.vehicle.pos;
+      if (!spawnAt) spawnAt = game.toLatLon(P);
+      else if (startFree) {
+        const w = game.toWorld(spawnAt.lat, spawnAt.lon, 0);
+        if (Math.hypot(w.x - P.x, w.z - P.z) > FREE_R) setStartFree(false);
+      }
+    }
     for (const [id, r] of others) {
       if (now - r.t > 6000) { scene.remove(r.ch); others.delete(id); continue; }
       const k = Math.min(1, dt * 8);
@@ -464,14 +497,14 @@ export default function (game) {
   // Kraschar fordonet, eller dör man (hälsan 0), eller startar om: tillbaka i fordonet
   // Fordonet kraschar efter att man hoppat ur: det blir ett vrak, man fortsätter till fots (men inte om man själv dog)
   game.on('wreck', () => me.on && !(game.hp && game.hp.dead));
-  game.on('crash', () => { if (me.on) setOn(false); });
-  game.on('respawn', () => { if (me.on && !quiet) setOn(false); });
+  game.on('crash', () => { if (me.on) setOn(false); setStartFree(true); spawnAt = null; });
+  game.on('respawn', () => { if (me.on && !quiet) setOn(false); if (!quiet) spawnAt = null; });
 
   return {
     api: { get onFoot() { return me.on; }, get pos() { return me.on ? me.pos : null; } },
     stop() {
       if (me.on) setOn(false);
-      if (game.lockSetting) { game.lockSetting('vehicle'); game.lockSetting('planeMode'); }
+      if (game.lockSetting) { game.lockSetting('vehicle'); game.lockSetting('planeMode'); game.lockSetting('start'); }
       window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);

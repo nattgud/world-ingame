@@ -110,6 +110,8 @@ export default function (game) {
 | `game.models` | Spelets fordonsmodeller: `makeCar()`, `makePlane()`, `makeHeli()`, `makeAirliner(färg)` |
 | `game.mod(id)` | `api` från en annan modd (det den returnerar som `{ api, stop }`), t.ex. `game.mod('fordon')` |
 | `game.lockSetting(nyckel, skäl)` | Låser en inställning i menyn och mobilen (t.ex. `'vehicle'`), skälet visas om någon försöker. `game.lockSetting(nyckel)` låser upp. Moddens egna `setSetting` fungerar ändå. |
+| `game.players()` | Andra spelare: `[{ id, name, lat, lon }]` |
+| hook `'setting'` (nyckel, värde) | Returnera `true` för att säga nej till en ändring från menyn/mobilen (t.ex. en startplats för nära någon) |
 
 Händelser: `'input'` (dt, input) efter att styrningen lästs, `'camera'` (dt) efter kameran, `'frame'` (dt) precis
 före ritningen, `'key'` / `'keyup'` (KeyboardEvent; returnera `true` om tangenten är hanterad),

@@ -901,7 +901,8 @@ function searchPlace() {
 if (SOLO && !EMBEDDED) {
   $('menuBtn').onclick = () => toggleMenu();
   $('mClose').onclick = () => toggleMenu(false);
-  $('mReset').onclick = () => { respawn(); toggleMenu(false); };
+  // Låst startplats (modd): "Starta om" börjar om där man är, inte vid startplatsen
+  $('mReset').onclick = () => { respawn(lockedSettings.has('start') ? true : undefined); toggleMenu(false); };
   $('mCam').onclick = () => { camMode = (camMode + 1) % 3; };
   $('mFull').onclick = () => { if (isFull()) exitFull(); else { enterFull(); toggleMenu(false); } };
   $('mSearchBtn').onclick = searchPlace;
@@ -1131,11 +1132,19 @@ const lockedSettings = new Map();
 function lockSetting(k, why) {
   if (why) lockedSettings.set(k, String(why)); else lockedSettings.delete(k);
   sendState();
+  if (k === 'start') {
+    // Startplatsen är ingen menyrad utan ett sökfält
+    const on = !!why;
+    for (const id of ['mSearch', 'mSearchBtn']) { const e = $(id); if (e) e.disabled = on; }
+    const e = $('mSearch'); if (e) e.placeholder = on ? '🔒 ' + why : 'Sök plats, t.ex. Kiruna…';
+  }
   if (!$('menu').classList.contains('hidden')) drawMenu();
 }
 function setSetting(k, v, force) {
   if (!(k in settings)) return;
   if (!force && lockedSettings.has(k)) { showMsg('', lockedSettings.get(k)); sendState(); return; }
+  // En modd kan säga nej till en ändring (hooken 'setting' returnerar true), t.ex. en startplats för nära någon
+  if (!force && modHost.any && modHost.emit('setting', k, v) === true) { sendState(); return; }
   if (k === 'start') {
     if (!v || !isFinite(v.lat) || !isFinite(v.lon)) return;
     settings.start = { lat: +v.lat, lon: +v.lon };
@@ -1595,6 +1604,16 @@ const modHost = new ModHost(BASE, {
     showMsg, showBoom,
     setSetting: (k, v) => setSetting(k, v, true),     // moddar får ändra även låsta inställningar
     lockSetting,                                       // lockSetting(nyckel, 'skäl') låser, lockSetting(nyckel) låser upp
+    // Andra spelare: [{ id, name, lat, lon }] (serverns lista över alla, annars de som syns i närheten)
+    players() {
+      const out = [];
+      if (mp.all && performance.now() - mp.allT < 8000) {
+        for (const e of mp.all) if (e[0] !== mp.id) out.push({ id: e[0], name: e[4] || '', lat: e[1] / 1e7, lon: e[2] / 1e7 });
+      } else {
+        for (const [id, o] of mp.others) { const ll = geo.toLatLon(o.disp.x, o.disp.z); out.push({ id, name: mp.displayName(id), lat: ll.lat, lon: ll.lon }); }
+      }
+      return out;
+    },
     respawn: (here) => respawn(here && here.x != null ? here : undefined),
     live,
     setFocus(v, hdg) { focusPos = v || null; focusHdg = hdg || 0; },   // null = fordonet igen
