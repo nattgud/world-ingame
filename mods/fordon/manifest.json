@@ -1,0 +1,10 @@
+{
+  "id": "fordon",
+  "namn": "Fordon",
+  "version": "1.0.0",
+  "beskrivning": "Parkerade bilar, flygplan och helikoptrar utifrån kartan: bilar på parkeringar och längs gator, flygplan och helikoptrar på flygplatsernas plattor. Samma för alla spelare. Andra moddar (t.ex. trafik, tredje person) kan använda fordonen.",
+  "ikon": "🚗",
+  "api": 1,
+  "kraver": [],
+  "spel": "tv.js"
+}

@@ -50,6 +50,7 @@ export class ModHost {
       },
       send(data) { core.sendServer({ t: 'mod', m: m.id, d: data }); },          // till moddens serverdel
       sendControl(data) { core.sendControl({ t: 'modc', m: m.id, d: data }); }, // till moddens del i handkontrollen
+      mod: (id) => { const o = this.mods.get(id); return o && o.inst && o.inst.api || null; },   // en annan modds api
     });
     L.game = game;
     try { L.inst = fn(game) || null; } catch (e) { console.warn('Modden ' + m.id + ':', e); }

@@ -1445,6 +1445,51 @@ async function fetchWood(x, y, file) {
   return saveBuffer(file, Buffer.from(JSON.stringify({ w: out })));
 }
 
+// Platser där fordon står (för moddar, t.ex. fordon): OpenFreeMap z14. Format, i tile-koordinater 0..4096:
+// { a: [[typ, x0, y0, x1, y1, …]] ytor: typ 0 = plattan på en flygplats (apron), 1 = helikopterplatta,
+//   h: [[x, y]] helikopterplattor som punkter, p: [[x, y]] parkeringar (punkt), s: [[x0, y0, …]] gångar på
+//   parkeringar (parking_aisle) }
+async function fetchSpots(x, y, file) {
+  const buf = await ofmTile(x, y);
+  const out = { a: [], h: [], p: [], s: [] };
+  const each = (name, fn) => { const L = decodeMvt(buf, name); if (L) { const sc = 4096 / L.extent; for (const f of L.features) fn(f, sc); } };
+  const pts = (r, sc) => r.pts.map((v) => Math.round(v * sc));
+  each('aeroway', (f, sc) => {
+    const c = f.props.class, heli = c === 'helipad' || c === 'heliport';
+    if (f.type === 3 && (c === 'apron' || heli)) { for (const r of f.rings) if (r.area > 0 || f.rings.length === 1) out.a.push([heli ? 1 : 0, ...pts(r, sc)]); }
+    else if (f.type === 1 && heli) for (const r of f.rings) out.h.push(pts(r, sc).slice(0, 2));
+  });
+  each('poi', (f, sc) => { if (f.type === 1 && (f.props.class === 'parking' || f.props.subclass === 'parking')) for (const r of f.rings) out.p.push(pts(r, sc).slice(0, 2)); });
+  each('transportation', (f, sc) => { if (f.type === 2 && f.props.service === 'parking_aisle') for (const r of f.rings) out.s.push(pts(r, sc)); });
+  return saveBuffer(file, Buffer.from(JSON.stringify(out)));
+}
+
+// En z14-tile som JSON, cachad på disk (skog, platser)
+async function handleTileJson(res, x, y, dir, fetcher, what) {
+  const n = 1 << BUILDING_Z;
+  if (x < 0 || y < 0 || x >= n || y >= n) return notFound(res);
+  const file = path.join(CACHE_DIR, dir, String(BUILDING_Z), String(x), y + '.json');
+  try {
+    const data = await fs.promises.readFile(file);
+    touch(file);
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=604800' });
+    return res.end(data);
+  } catch (e) { /* inte i cache */ }
+  const f = failed.get(file);
+  if (f && Date.now() - f < 5 * 60 * 1000) return sendJson(res, 503, { error: 'tillfälligt fel' });
+  let p = inflight.get(file);
+  if (!p) { p = fetcher(x, y, file).finally(() => inflight.delete(file)); inflight.set(file, p); }
+  try {
+    const buf = await p;
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=604800' });
+    res.end(buf);
+  } catch (e) {
+    failed.set(file, Date.now());
+    console.warn(what + ' misslyckades', x, y, e.message);
+    sendJson(res, 503, { error: 'kunde inte hämta ' + what.toLowerCase() });
+  }
+}
+
 async function handleWood(res, x, y) {
   const n = 1 << BUILDING_Z;
   if (x < 0 || y < 0 || x >= n || y >= n) return notFound(res);
@@ -2571,6 +2616,7 @@ const server = http.createServer(async (req, res) => {
   if ((m = p.match(/^\/api\/ingangar\/(\d+)\/(\d+)\.json$/))) return handleEntrances(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/ljus\/(\d+)\/(\d+)\.json$/))) return handleLights(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/skog\/(\d+)\/(\d+)\.json$/))) return handleWood(res, +m[1], +m[2]);
+  if ((m = p.match(/^\/api\/platser\/(\d+)\/(\d+)\.json$/))) return handleTileJson(res, +m[1], +m[2], 'spots1', fetchSpots, 'Platser');
   if ((m = p.match(/^\/api\/byggnader\/(\d+)\/(\d+)\.json$/))) {
     return handleBuildings(res, +m[1], +m[2]);
   }

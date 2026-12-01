@@ -18,7 +18,7 @@ import { Minimap, BigMap } from './minimap.js';
 import { Plane, PLANE_MODES } from './plane.js';
 import { Car } from './car.js';
 import { Heli } from './heli.js';
-import { makePlane, makeCar, makeHeli, makeBlob, makeBoom } from './models.js';
+import { makePlane, makeCar, makeHeli, makeBlob, makeBoom, makeAirliner } from './models.js';
 import { Hud } from './hud.js';
 import { DayNight, StreetLights, FarLights, glowWindows } from './daynight.js';
 import { Multiplayer } from './multiplayer.js';
@@ -1559,6 +1559,7 @@ const modHost = new ModHost(BASE, {
   sendControl: (o) => { if (SOLO && EMBEDDED) window.parent.postMessage(o, location.origin); else sendTv(o); },
   api: {
     THREE, scene, camera, renderer, terrain, buildings, geo, settings, input, world, solo: SOLO,
+    models: { makeCar, makePlane, makeHeli, makeAirliner },
     get kind() { return settings.vehicle; },           // 'plane' | 'car' | 'heli' | 'gps' | 'train'
     get vehicle() { return vehicle; },                 // fordonet (har .pos m.m.)
     get state() { return state; },                     // 'loading' | 'play' | 'crash'

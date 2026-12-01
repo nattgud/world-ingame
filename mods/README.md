@@ -107,12 +107,18 @@ export default function (game) {
 | `game.hp`, `game.playerId` | Egen hälsa `{ hp, max, dead }` och id |
 | `game.showMsg(stor, liten)`, `game.showBoom({lat, lon, alt, r})` | Text mitt på skärmen, en explosion bara hos spelaren |
 | `game.url` | Adressen till moddens mapp, för modeller och ljud |
+| `game.models` | Spelets fordonsmodeller: `makeCar()`, `makePlane()`, `makeHeli()`, `makeAirliner(färg)` |
+| `game.mod(id)` | `api` från en annan modd (det den returnerar som `{ api, stop }`), t.ex. `game.mod('fordon')` |
 
 Händelser: `'input'` (dt, input) efter att styrningen lästs, `'camera'` (dt) efter kameran, `'frame'` (dt) precis
 före ritningen, `'key'` / `'keyup'` (KeyboardEvent; returnera `true` om tangenten är hanterad),
 `'server'` (data) och `'control'` (data) från moddens andra delar, `'boom'` (explosion), `'hp'` (`{ id, hp, max }`),
 `'crash'`, `'respawn'` och `'rebase'` (dx, dz). Världen flyttas då och då så att fordonet är nära origo:
 flytta egna saker med `x -= dx, z -= dz` i `'rebase'`.
+
+Kartdata för moddar: `api/platser/<x>/<y>.json` (z14) ger flygplatsernas plattor, helikopterplattor,
+parkeringar och parkeringsgångar från OpenStreetMap (se `fetchSpots` i `server.js`). Modden [fordon](fordon/)
+använder den och har ett api för andra moddar (parkerade fordon, ta/ställa fordon, rörliga fordon).
 
 ### Handkontrollen: kontroll.js
 
