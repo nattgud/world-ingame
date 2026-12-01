@@ -109,6 +109,7 @@ export default function (game) {
 | `game.url` | Adressen till moddens mapp, för modeller och ljud |
 | `game.models` | Spelets fordonsmodeller: `makeCar()`, `makePlane()`, `makeHeli()`, `makeAirliner(färg)` |
 | `game.mod(id)` | `api` från en annan modd (det den returnerar som `{ api, stop }`), t.ex. `game.mod('fordon')` |
+| `game.lockSetting(nyckel, skäl)` | Låser en inställning i menyn och mobilen (t.ex. `'vehicle'`), skälet visas om någon försöker. `game.lockSetting(nyckel)` låser upp. Moddens egna `setSetting` fungerar ändå. |
 
 Händelser: `'input'` (dt, input) efter att styrningen lästs, `'camera'` (dt) efter kameran, `'frame'` (dt) precis
 före ritningen, `'key'` / `'keyup'` (KeyboardEvent; returnera `true` om tangenten är hanterad),

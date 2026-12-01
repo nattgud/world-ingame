@@ -106,7 +106,7 @@
       lastRtt = lastRtt ? lastRtt * 0.7 + rtt * 0.3 : rtt;
       $('lat').textContent = 'fördröjning ~' + Math.round(lastRtt / 2) + ' ms';
     }
-    else if (m.t === 'state') { Object.assign(game, m.s); saveGame(); updateUi(); if (document.activeElement !== $('pname')) $('pname').value = game.name || ''; }
+    else if (m.t === 'state') { Object.assign(game, m.s); locked = m.lock || []; saveGame(); updateUi(); if (document.activeElement !== $('pname')) $('pname').value = game.name || ''; }
     else if (m.t === 'hud') { $('hudMini').textContent = m.txt || ''; }
     else if (m.t === 'modc') modEmit(m.m, 'game', m.d);
     else if (m.t === 'modsChanged') loadMods();
@@ -616,8 +616,11 @@
     });
   });
 
+  var locked = [];   // inställningar som en modd på servern har låst (t.ex. fordonet)
   function updateUi() {
     Array.prototype.forEach.call(document.querySelectorAll('.seg'), function (seg) {
+      var lk = !!seg.dataset.key && locked.indexOf(seg.dataset.key) >= 0;
+      seg.style.opacity = lk ? '0.45' : ''; seg.style.pointerEvents = lk ? 'none' : '';
       var v = seg.dataset.key ? String(game[seg.dataset.key]) : String(local[seg.dataset.local]);
       Array.prototype.forEach.call(seg.children, function (b) { b.classList.toggle('sel', b.dataset.v === v); });
       if (seg.classList.contains('sw')) seg.classList.toggle('on', v === '1');

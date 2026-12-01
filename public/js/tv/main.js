@@ -855,6 +855,8 @@ function drawMenu() {
     if (k === 'planeMode' && settings.vehicle !== 'plane') continue;     // bara för flygplanet
     const row = document.createElement('div'); row.className = 'mrow';
     const l = document.createElement('label'); l.textContent = label; row.appendChild(l);
+    const lockWhy = lockedSettings.get(k);
+    if (lockWhy) { row.title = lockWhy; row.style.opacity = '0.45'; row.style.pointerEvents = 'none'; l.textContent = label + ' 🔒'; }
     if (opts === ONOFF) {
       const on = String(settings[k]) === '1';
       const b = document.createElement('button');
@@ -910,7 +912,7 @@ if (SOLO && !EMBEDDED) {
 }
 
 function sendTv(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
-function sendState() { sendTv({ t: 'state', s: settings }); }
+function sendState() { sendTv({ t: 'state', s: settings, lock: [...lockedSettings.keys()] }); }
 function sendName() { sendTv({ t: 'mp', name: settings.name || '' }); }
 
 function onRemoteInput(a) {
@@ -1124,8 +1126,16 @@ function trainHud() {
   return '🚆 ' + o.label + ' · ' + Math.round(o.v * 3.6) + ' km/h · T = nästa tåg';
 }
 
-function setSetting(k, v) {
+// Inställningar som en modd har låst (t.ex. fordonet när tredje-person är på): nyckel -> skäl som visas
+const lockedSettings = new Map();
+function lockSetting(k, why) {
+  if (why) lockedSettings.set(k, String(why)); else lockedSettings.delete(k);
+  sendState();
+  if (!$('menu').classList.contains('hidden')) drawMenu();
+}
+function setSetting(k, v, force) {
   if (!(k in settings)) return;
+  if (!force && lockedSettings.has(k)) { showMsg('', lockedSettings.get(k)); sendState(); return; }
   if (k === 'start') {
     if (!v || !isFinite(v.lat) || !isFinite(v.lon)) return;
     settings.start = { lat: +v.lat, lon: +v.lon };
@@ -1585,7 +1595,9 @@ const modHost = new ModHost(BASE, {
     get playerId() { return mp.id; },
     get hp() { return myHp; },
     get wrecked() { return wrecked; },
-    showMsg, setSetting, showBoom,
+    showMsg, showBoom,
+    setSetting: (k, v) => setSetting(k, v, true),     // moddar får ändra även låsta inställningar
+    lockSetting,                                       // lockSetting(nyckel, 'skäl') låser, lockSetting(nyckel) låser upp
     respawn: (here) => respawn(here && here.x != null ? here : undefined),
     live,
     setFocus(v, hdg) { focusPos = v || null; focusHdg = hdg || 0; },   // null = fordonet igen

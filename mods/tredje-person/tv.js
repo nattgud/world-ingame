@@ -353,6 +353,12 @@ export default function (game) {
   window.addEventListener('contextmenu', onCtx);
   const setCursor = (on) => { renderer.domElement.style.cursor = on ? 'crosshair' : ''; document.body.style.cursor = on ? 'crosshair' : ''; };
 
+  // Fordonet byts bara genom att gå till ett annat (inte i inställningarna) – annars vore modden meningslös
+  const LOCK = 'Med tredje person byter du fordon genom att kliva ur och gå till ett annat (F)';
+  if (game.lockSetting) { game.lockSetting('vehicle', LOCK); game.lockSetting('planeMode', LOCK); }
+  // GPS- och tågläget går inte att lämna när valet är låst: börja i en bil i stället (på tåg kliver man på till fots)
+  if (!['car', 'plane', 'heli'].includes(game.settings.vehicle)) game.setSetting('vehicle', 'car');
+
   // --- Hooks ---------------------------------------------------------------------------------
   game.on('key', (e) => {
     if (e.code === 'KeyF') { if (!e.repeat) { if (me.on) enter(); else exitVehicle(); } return true; }
@@ -434,6 +440,7 @@ export default function (game) {
     api: { get onFoot() { return me.on; }, get pos() { return me.on ? me.pos : null; } },
     stop() {
       if (me.on) setOn(false);
+      if (game.lockSetting) { game.lockSetting('vehicle'); game.lockSetting('planeMode'); }
       window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
