@@ -16,6 +16,7 @@ const WHEELBASE = 2.6;       // m
 export const POWER = 120000;        // W (≈160 hk)
 export const FMAX = 7000;           // N, max dragkraft
 export const DRAG = 0.42;           // 0.5 · ρ · Cd · A
+const CRASH_V = 19.5;          // m/s (70 km/h): långsammare än så studsar bilen i stället för att krascha
 const ROLL = 0.015;          // rullmotstånd
 const MU = 1.0;              // däckfriktion (torr asfalt)
 const BRAKE = 9.5;           // m/s² vid full broms
@@ -180,10 +181,10 @@ export class Car {
         const newSlope = hdist > 0.01 ? Math.atan2(vg * dt, hdist) : this.slope;
         const dSlope = newSlope - this.slope;
         // Stötdämparna tar upp det mesta: bara en riktig vägg i hög fart kraschar, annars en duns som tar fart
-        if (hdist > 0.01 && dSlope > 1.1 && v > 14) return this.crash('Körde in i en brant kant');
+        if (hdist > 0.01 && dSlope > 1.1 && v > CRASH_V) return this.crash('Körde in i en brant kant');
         if (hdist > 0.01 && dSlope > 0.6) { const k = 1 - Math.min(0.3, (dSlope - 0.6) * 0.5); this.vx *= k; this.vz *= k; }
         if (newSlope > 0.95 && hdist > 0.01) {
-          if (v > 14) return this.crash('För brant – bilen voltade');
+          if (v > CRASH_V) return this.crash('För brant – bilen voltade');
           this.pos.x = ox; this.pos.z = oz; this.vx = this.vz = 0;      // långsamt: kommer inte upp
         } else {
           // Små språng i marken (< 0,6 m) glider bilen över på några bildrutor i stället för att rycka
@@ -224,7 +225,13 @@ export class Car {
       const top = world.buildingAt(px, pz, this.pos.y);
       if (top != null && this.pos.y < top) {
         inside = true;
-        if (!this.ghost) return this.crash('Krockade med en byggnad');
+        if (this.ghost) continue;
+        if (Math.hypot(this.vx, this.vz) > CRASH_V) return this.crash('Krockade med en byggnad');
+        // I lägre fart: bilen studsar tillbaka från väggen
+        this.pos.x = ox; this.pos.z = oz;
+        this.vx *= -0.25; this.vz *= -0.25; this.spinVel = 0;
+        inside = false;
+        break;
       }
     }
     if (!inside) this.ghost = false;
