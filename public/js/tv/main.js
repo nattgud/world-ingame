@@ -1652,4 +1652,4 @@ connect();
 updatePair();
 raf(frame);
 // För felsökning i webbläsarens konsol
-window.game = { roadSnap, gps, onGps, auto, setSetting, renderer, scene, camera, terrain, buildings, trees, lights, farLights, signs, clouds, live, daynight, mp, voice, sound, cockpit, pcoll, trail, plane, car, heli, settings, remote, get state() { return state; }, get fps() { return fps; } };
+window.game = { modHost, roadSnap, gps, onGps, auto, setSetting, renderer, scene, camera, terrain, buildings, trees, lights, farLights, signs, clouds, live, daynight, mp, voice, sound, cockpit, pcoll, trail, plane, car, heli, settings, remote, get state() { return state; }, get fps() { return fps; } };

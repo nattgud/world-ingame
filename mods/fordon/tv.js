@@ -146,7 +146,8 @@ export default function (game) {
   // --- Rutor -----------------------------------------------------------------------------------
   // tile: { tx, ty, spots, air: [...], cars: [...] | null }, fordon: { id, kind, v (färg), lx, lz (m från rutans hörn), yaw }
   const tiles = new Map();
-  const taken = new Set(), extra = [];
+  const taken = new Map(), extra = [];   // taken: id -> { x, z } (fordon någon har kört iväg med)
+  const BACK_R = 300, GONE_R = 500;       // tagna fordon kommer tillbaka / lämnade försvinner när ingen är så nära
   let nextExtra = 1;
 
   function loadTile(tx, ty) {
@@ -368,9 +369,20 @@ export default function (game) {
     for (const p of allPools()) p.end();
   }
 
-  game.on('frame', () => draw(performance.now()));
+  // Ett taget fordon står på sin plats igen när spelaren är mer än BACK_R bort; ett lämnat fordon
+  // (park) försvinner när spelaren är mer än GONE_R bort
+  let backT = 0;
+  function tidy(now) {
+    if (now - backT < 2000) return;
+    backT = now;
+    const cx = camera.position.x, cz = camera.position.z;
+    for (const [id, p] of taken) if (Math.hypot(p.x - cx, p.z - cz) > BACK_R) { taken.delete(id); dirty = true; }
+    for (let i = extra.length - 1; i >= 0; i--) if (Math.hypot(extra[i].x - cx, extra[i].z - cz) > GONE_R) { extra.splice(i, 1); dirty = true; }
+  }
+  game.on('frame', () => { const now = performance.now(); tidy(now); draw(now); });
   game.on('rebase', (dx, dz) => {
     for (const v of extra) { v.x -= dx; v.z -= dz; }
+    for (const p of taken.values()) { p.x -= dx; p.z -= dz; }
     for (const h of dyn) { h.x -= dx; h.z -= dz; }
     dirty = true;
   });
@@ -392,7 +404,12 @@ export default function (game) {
     },
     take(id) {
       const i = extra.findIndex((v) => v.id === id);
-      if (i >= 0) extra.splice(i, 1); else taken.add(id);
+      if (i >= 0) extra.splice(i, 1);
+      else {
+        let at = { x: camera.position.x, z: camera.position.z };
+        for (const t of tiles.values()) for (const list of [t.air, t.cars]) if (list) for (const v of list) if (v.id === id) { const o = geo.tileOrigin(Z, t.tx, t.ty); at = { x: o.x + v.lx, z: o.z + v.lz }; }
+        taken.set(id, at);
+      }
       dirty = true;
     },
     park(kind, x, z, yaw, variant) {
