@@ -2003,10 +2003,10 @@ async function trvInfoPoll() {
   try {
     const body = '<REQUEST><LOGIN authenticationkey="' + xmlEsc(TRV_KEY) + '"/>' +
       '<QUERY objecttype="TrainAnnouncement" namespace="" schemaversion="1.9" limit="5000"><FILTER><AND>' +
-      '<IN name="AdvertisedTrainIdentity" value="' + xmlEsc(nums.join(',')) + '"/>' +
+      '<IN name="AdvertisedTrainIdent" value="' + xmlEsc(nums.join(',')) + '"/>' +
       '<EQ name="ActivityType" value="Avgang"/>' +
       '<GT name="AdvertisedTimeAtLocation" value="$dateadd(-0.12:00:00)"/><LT name="AdvertisedTimeAtLocation" value="$dateadd(0.12:00:00)"/>' +
-      '</AND></FILTER><INCLUDE>AdvertisedTrainIdentity</INCLUDE><INCLUDE>ProductInformation</INCLUDE><INCLUDE>Operator</INCLUDE></QUERY></REQUEST>';
+      '</AND></FILTER><INCLUDE>AdvertisedTrainIdent</INCLUDE><INCLUDE>ProductInformation</INCLUDE><INCLUDE>Operator</INCLUDE></QUERY></REQUEST>';
     const r = await upFetch('https://api.trafikinfo.trafikverket.se/v2/data.json', {
       method: 'POST', headers: { 'Content-Type': 'text/xml', 'User-Agent': USER_AGENT }, body, signal: AbortSignal.timeout(20000) });
     const j = await r.json();
@@ -2014,7 +2014,7 @@ async function trvInfoPoll() {
     if (!R || R.ERROR) throw new Error('Trafikverket (tidtabell): ' + (R && R.ERROR ? R.ERROR.MESSAGE : 'HTTP ' + r.status));
     const now = Date.now();
     for (const a of R.TrainAnnouncement || []) {
-      const n = String(a.AdvertisedTrainIdentity || ''), pi = a.ProductInformation && a.ProductInformation[0];
+      const n = String(a.AdvertisedTrainIdent || ''), pi = a.ProductInformation && a.ProductInformation[0];
       const p = pi ? String(pi.Description || pi.Code || pi).slice(0, 40) : '';
       if (n && !trainInfo.has(n) && (p || a.Operator)) trainInfo.set(n, { p, op: String(a.Operator || '').slice(0, 30), t: now });
     }
