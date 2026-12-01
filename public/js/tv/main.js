@@ -235,7 +235,7 @@ function applySize() {
 window.addEventListener('resize', applySize);
 
 const terrain = new Terrain(scene);
-const craters = new Craters(scene, terrain, geo);
+const craters = new Craters(terrain, geo);
 const buildings = new Buildings(scene, terrain);
 const trees = new Trees(scene, terrain);
 const farForest = new FarForest(scene, terrain, trees);
@@ -342,7 +342,7 @@ function updateDayNight(now, p) {
       const c = daynight.tint;
       renderer.setClearColor(daynight.sky);
       scene.fog.color.copy(daynight.sky);
-      terrain.setTint(c); craters.setTint(c);
+      terrain.setTint(c);
       buildings.wallMat.color.copy(c);
       buildings.signMat.color.copy(c).lerp(new THREE.Color(1, 1, 1), 0.3);   // skyltarna är belysta
       trees.mat.color.copy(c);

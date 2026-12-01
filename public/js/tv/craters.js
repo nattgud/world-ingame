@@ -1,59 +1,30 @@
 /*
  * craters.js – Kratrar efter explosioner nära marken.
  *
- * Marken, vägarna och broarna (headlight.js) slänger bort sina pixlar inom kratern, och under hålet
- * ritas en skål av jord och grus med en upptryckt kant runt om. Fysiken (terrain.surfaceAt) följer
- * samma form, så fordon och figurer kör ned i kratern. Servern håller kratrarna (samma för alla) och
- * återställer marken när ingen spelare är inom 2 km; här visas de CRATER_MAX närmaste.
+ * Terrängen ändras själv: chunkarna där en krater ligger byggs om med ett finare nät som sänks i kraterns
+ * form (terrain.craterCells), och markens shader (headlight.js) ger kratern jord och grus. Fysiken
+ * (terrain.surfaceAt) följer samma form. Servern håller kratrarna (samma för alla) och återställer marken
+ * när ingen spelare är inom 2 km; här används de CRATER_MAX närmaste.
  */
-import * as THREE from '../../lib/three/three.module.js';
 import { craterUniforms, CRATER_MAX } from './headlight.js';
 
-const RINGS = 9, SEGS = 28, OUT = 1.35;      // skålen + kanten ut till OUT × radien
+const OUT = 1.35;                 // kanten (upptryckt jord) når ut till OUT × radien
 
-// Formen: djup ned till mitten, en kant (lip) strax utanför radien. t = avstånd / radie
+// Formen: djup ned till mitten, en kant strax utanför radien. t = avstånd / radie
 function profile(t, depth) {
   const lip = depth * 0.28 * Math.exp(-(((t - 1) / 0.2) ** 2));
   return (t < 1 ? -depth * (1 - t * t) : 0) + lip;
 }
 
-// Jord och grus: brun jord med småsten, klumpar och lite mörkare fläckar (ritas en gång)
-function soilTexture() {
-  const S = 256, c = document.createElement('canvas');
-  c.width = c.height = S;
-  const g = c.getContext('2d'), img = g.createImageData(S, S), d = img.data;
-  let seed = 7;
-  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-  for (let i = 0; i < S * S; i++) {
-    const n = rnd() * 0.25 + 0.75;
-    d[i * 4] = 104 * n; d[i * 4 + 1] = 84 * n; d[i * 4 + 2] = 64 * n; d[i * 4 + 3] = 255;
-  }
-  g.putImageData(img, 0, 0);
-  for (let i = 0; i < 900; i++) {                       // grus: grå småsten
-    const v = 110 + rnd() * 70, r = 0.6 + rnd() * 1.8;
-    g.fillStyle = `rgb(${v},${v * 0.97},${v * 0.92})`;
-    g.beginPath(); g.arc(rnd() * S, rnd() * S, r, 0, 7); g.fill();
-  }
-  for (let i = 0; i < 120; i++) {                       // jordklumpar: mörkare
-    const r = 2 + rnd() * 6;
-    g.fillStyle = `rgba(55,42,30,${0.25 + rnd() * 0.3})`;
-    g.beginPath(); g.ellipse(rnd() * S, rnd() * S, r, r * (0.5 + rnd() * 0.5), rnd() * 3, 0, 7); g.fill();
-  }
-  const tex = new THREE.CanvasTexture(c);
-  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
 export class Craters {
-  constructor(scene, terrain, geo) {
-    this.scene = scene; this.terrain = terrain; this.geo = geo;
+  constructor(terrain, geo) {
+    this.terrain = terrain; this.geo = geo;
     this.all = new Map();                               // id -> { id, lat, lon, alt, r } (från servern)
-    this.list = [];                                     // de som visas: { id, x, z, y, r, depth, mesh }
+    this.list = [];                                     // de som används: { id, x, z, y, r, depth }
     this.air = new Set();                               // explosioner i luften: ingen krater
-    this.mat = new THREE.MeshBasicMaterial({ map: soilTexture(), vertexColors: true, transparent: true });
     this.lastUpd = 0;
     terrain.craterAt = (x, z) => this.at(x, z);
+    terrain.craterList = this.list;
   }
 
   // Från servern: alla kratrar (när man ansluter), en ny (med explosionen) eller en som återställts
@@ -65,7 +36,7 @@ export class Craters {
     if (c) this.drop(c);
   }
 
-  // Varje sekund: de CRATER_MAX närmaste inom 2 km visas (och byggs när marken där har laddats)
+  // Varje sekund: de CRATER_MAX närmaste inom 2 km används (när marken där har laddats)
   update(pos, now) {
     if (now - this.lastUpd < 1000) return;
     this.lastUpd = now;
@@ -84,68 +55,27 @@ export class Craters {
       const y = T.heightAt(w.x, w.z);
       if (y == null) continue;                                       // marken har inte laddats
       if (c.alt - y > Math.max(3, c.r * 1.5) || (T.isWaterAt && T.isWaterAt(w.x, w.z))) { this.air.add(c.id); continue; }
-      this.build(c.id, w.x, w.z, y, c.r);
+      this.list.push({ id: c.id, x: w.x, z: w.z, y, r: c.r, depth: c.r * 0.38 });
+      this.changed(w.x, w.z, c.r);
     }
-  }
-
-  build(id, x, z, y, r) {
-    const T = this.terrain, depth = r * 0.38;
-    // Skålen: ringar ut från mitten, höjden från marken (utan kratrar) plus formen; kanten tonas ut
-    const n = (RINGS + 1) * SEGS + 1, P = new Float32Array(n * 3), C = new Float32Array(n * 4), U = new Float32Array(n * 2);
-    const idx = [];
-    const put = (k, dx, dz, t) => {
-      const g = T.heightAt(x + dx, z + dz);
-      P[k * 3] = dx; P[k * 3 + 1] = (g != null ? g : y) + profile(t, depth) + 0.06 - y; P[k * 3 + 2] = dz;
-      U[k * 2] = (x + dx) / 3; U[k * 2 + 1] = (z + dz) / 3;
-      const sh = t < 1 ? 0.45 + 0.55 * t : 1;                   // mörkare (sotigt) ned mot mitten
-      C[k * 4] = C[k * 4 + 1] = C[k * 4 + 2] = sh;
-      C[k * 4 + 3] = t <= 1.08 ? 1 : Math.max(0, 1 - (t - 1.08) / (OUT - 1.08));
-    };
-    put(0, 0, 0, 0);
-    for (let i = 1; i <= RINGS + 1; i++) {
-      const tt = i <= RINGS ? i / RINGS : OUT;
-      for (let s = 0; s < SEGS; s++) {
-        const a = s / SEGS * Math.PI * 2, jag = 1 + 0.08 * Math.sin(a * 5 + id) * Math.min(1, tt);
-        put(1 + (i - 1) * SEGS + s, Math.cos(a) * r * tt * jag, Math.sin(a) * r * tt * jag, tt);
-      }
-    }
-    for (let s = 0; s < SEGS; s++) idx.push(0, 1 + (s + 1) % SEGS, 1 + s);
-    for (let i = 1; i <= RINGS; i++) {
-      const a0 = 1 + (i - 1) * SEGS, b0 = 1 + i * SEGS;
-      for (let s = 0; s < SEGS; s++) {
-        const s1 = (s + 1) % SEGS;
-        idx.push(a0 + s, a0 + s1, b0 + s, a0 + s1, b0 + s1, b0 + s);
-      }
-    }
-    const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.BufferAttribute(P, 3));
-    geom.setAttribute('color', new THREE.BufferAttribute(C, 4));
-    geom.setAttribute('uv', new THREE.BufferAttribute(U, 2));
-    geom.setIndex(idx);
-    const mesh = new THREE.Mesh(geom, this.mat);
-    mesh.position.set(x, y, z);
-    mesh.renderOrder = 3;
-    this.scene.add(mesh);
-    this.list.push({ id, x, z, y, r, depth, mesh });
-    this.sync();
   }
 
   drop(c) {
-    this.scene.remove(c.mesh); c.mesh.geometry.dispose();
     this.list.splice(this.list.indexOf(c), 1);
-    this.sync();
+    this.changed(c.x, c.z, c.r);
   }
 
-  // Hålen i marken (shadern): lite innanför skålens kant, så att ingen springa syns
-  sync() {
+  // Terrängen där byggs om, och shadern får de nya kratrarna
+  changed(x, z, r) {
+    this.terrain.craterDirty(x, z, r * OUT + 1);
     const U = craterUniforms.uCrater.value;
     for (let i = 0; i < CRATER_MAX; i++) {
       const c = this.list[i];
-      if (c) U[i].set(c.x, c.y, c.z, c.r * 0.97); else U[i].set(0, 0, 0, 0);
+      if (c) U[i].set(c.x, c.y, c.z, c.r); else U[i].set(0, 0, 0, 0);
     }
   }
 
-  // Höjdändringen i (x, z) från kratrarna (för fysiken)
+  // Höjdändringen i (x, z) från kratrarna (terrängens nät och fysiken)
   at(x, z) {
     let h = 0;
     for (const c of this.list) {
@@ -156,12 +86,11 @@ export class Craters {
   }
 
   shift(dx, dz) {
-    for (const c of this.list) { c.x -= dx; c.z -= dz; c.mesh.position.x -= dx; c.mesh.position.z -= dz; }
-    this.sync();
+    for (const c of this.list) { c.x -= dx; c.z -= dz; }
+    const U = craterUniforms.uCrater.value;
+    for (let i = 0; i < this.list.length; i++) { U[i].x -= dx; U[i].z -= dz; }
   }
 
-  setTint(col) { this.mat.color.copy(col); }
-
-  // Ny startplats (marken laddas om): skålarna byggs igen när marken finns
-  reset() { while (this.list.length) this.drop(this.list[0]); this.air.clear(); this.lastUpd = 0; }
+  // Ny startplats (marken laddas om): kratrarna läggs in igen när marken finns
+  reset() { this.list.length = 0; this.air.clear(); this.lastUpd = 0; for (const u of craterUniforms.uCrater.value) u.set(0, 0, 0, 0); }
 }

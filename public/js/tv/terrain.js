@@ -159,7 +159,7 @@ export class Terrain {
     this.matMark = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.85, depthWrite: false, side: THREE.DoubleSide,
       polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -10 });
     this.matBridge = new THREE.MeshBasicMaterial({ vertexColors: true });
-    for (const m of [this.matColor, this.matRoad, this.matMark, this.matBridge]) addHeadlight(m);
+    addHeadlight(this.matColor, 'ground'); addHeadlight(this.matRoad, 'cut'); addHeadlight(this.matMark, 'cut'); addHeadlight(this.matBridge);
     this.waterData = new Map(); // z14-vägruta "x/y" -> vattenytor från OSM (följer med vägrutan)
     this.roadData = new Map();  // z14-vägruta "x/y" -> vägar (när de laddats)
     this.bridgeCache = new Map();   // z14-vägruta -> { t, list } (broarnas däck för fysiken)
@@ -817,6 +817,69 @@ export class Terrain {
     return best;
   }
 
+  // Kratrarna i chunken: rutorna (i, j) som en krater når (med kanten) delas upp i m × m små rutor, med
+  // höjden från rutans egna trianglar plus kraterns form (this.craterAt) och skuggning efter kraterns
+  // lutning. Rutornas kanter mot hela grannrutor ligger utanför kratern, så inga glipor uppstår.
+  // Returnerar { cells: Set(j * res + i), pos, col, uv, idx } (nya hörn, index från 0) eller null.
+  craterCells(d, res, cell, size, pos, col, uv, n) {
+    const L = this.craterList;
+    if (!L || !L.length || !this.craterAt) return null;
+    const o = geo.tileOrigin(d.z, d.tx, d.ty), near = [];
+    for (const c of L) {
+      const R = c.r * 1.35 + 0.5, lx = c.x - o.x, lz = c.z - o.z;
+      if (lx + R > 0 && lx - R < size && lz + R > 0 && lz - R < size) near.push({ lx, lz, R, r: c.r });
+    }
+    if (!near.length) return null;
+    const cells = new Map();                        // ruta -> minsta kraterradie där
+    for (const c of near) {
+      const i0 = Math.max(0, Math.floor((c.lx - c.R) / cell)), i1 = Math.min(res - 1, Math.floor((c.lx + c.R) / cell));
+      const j0 = Math.max(0, Math.floor((c.lz - c.R) / cell)), j1 = Math.min(res - 1, Math.floor((c.lz + c.R) / cell));
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+        const k = j * res + i, prev = cells.get(k);
+        cells.set(k, prev ? Math.min(prev, c.r) : c.r);
+      }
+    }
+    const P = [], C = [], U = [], I = [];
+    const SX = SUN.x, SY = SUN.y, SZ = SUN.z;
+    for (const [k, rmin] of cells) {
+      const i = k % res, j = (k - i) / res;
+      const m = Math.max(2, Math.min(32, Math.ceil(cell / (rmin / 5))));
+      const a = j * n + i, b = a + 1, c = a + n, dd = c + 1, base = P.length / 3;
+      for (let sj = 0; sj <= m; sj++) for (let si = 0; si <= m; si++) {
+        const fx = si / m, fz = sj / m;
+        // Samma trianglar som rutan (diagonal NO–SV): vikter för a, b, c, dd
+        let wa = 0, wb = 0, wc = 0, wd = 0;
+        if (fx + fz <= 1) { wa = 1 - fx - fz; wb = fx; wc = fz; } else { wd = fx + fz - 1; wc = 1 - fx; wb = 1 - fz; }
+        const lx = (i + fx) * cell, lz = (j + fz) * cell, wx = o.x + lx, wz = o.z + lz;
+        const h0 = wa * pos[a * 3 + 1] + wb * pos[b * 3 + 1] + wc * pos[c * 3 + 1] + wd * pos[dd * 3 + 1];
+        const ch = this.craterAt(wx, wz);
+        P.push(lx, h0 + ch, lz);
+        // Skuggning efter kraterns lutning (som den bakade belysningen)
+        let sh = 1;
+        if (ch !== 0) {
+          const gx = (this.craterAt(wx + 0.4, wz) - this.craterAt(wx - 0.4, wz)) / 0.8, gz = (this.craterAt(wx, wz + 0.4) - this.craterAt(wx, wz - 0.4)) / 0.8;
+          const l = Math.sqrt(gx * gx + 1 + gz * gz), dot = (-gx * SX + SY - gz * SZ) / l;
+          sh = clamp(1 + (dot - SUN_FLAT) * 1.8, 0.45, 1.15);
+        }
+        for (let q = 0; q < 3; q++) C.push(clamp((wa * col[a * 3 + q] + wb * col[b * 3 + q] + wc * col[c * 3 + q] + wd * col[dd * 3 + q]) * sh, 0, 255));
+        if (uv) U.push(wa * uv[a * 2] + wb * uv[b * 2] + wc * uv[c * 2] + wd * uv[dd * 2], wa * uv[a * 2 + 1] + wb * uv[b * 2 + 1] + wc * uv[c * 2 + 1] + wd * uv[dd * 2 + 1]);
+      }
+      for (let sj = 0; sj < m; sj++) for (let si = 0; si < m; si++) {
+        const q0 = base + sj * (m + 1) + si, q1 = q0 + 1, q2 = q0 + m + 1, q3 = q2 + 1;
+        I.push(q0, q2, q1, q1, q2, q3);
+      }
+    }
+    return { cells, pos: new Float32Array(P), col: new Uint8Array(C), uv: uv ? new Float32Array(U) : null, idx: I };
+  }
+
+  // En krater kom eller försvann i (x, z) med räckvidden R: chunkarna där byggs om
+  craterDirty(x, z, R) {
+    for (const ch of this.chunks.values()) {
+      const o = ch.mesh.position, s = geo.tileSize(ch.z);
+      if (x + R > o.x && x - R < o.x + s && z + R > o.z && z - R < o.z + s) ch.dirty = true;
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Bygga en chunk-mesh
   // ---------------------------------------------------------------------------
@@ -954,12 +1017,18 @@ export class Terrain {
       }
     }
 
+    // Kratrar (craters.js): rutorna som en krater når delas upp i ett finare nät som sänks i kraterns form
+    const cr = this.craterCells(d, res, cell, size, pos, col, uv, n);
+
     // Index: två trianglar per ruta, diagonalen från NO till SV (måste matcha sampleTri)
-    const tris = 2 * res * res + 8 * res;
-    const idx = new Uint16Array(tris * 3);
+    let tris = 2 * res * res + 8 * res;
+    if (cr) tris += cr.idx.length / 3 - cr.cells.size * 2;
+    const vtot = vcount + (cr ? cr.pos.length / 3 : 0);
+    const idx = vtot > 65535 ? new Uint32Array(tris * 3) : new Uint16Array(tris * 3);
     let p = 0;
     for (let j = 0; j < res; j++) {
       for (let i = 0; i < res; i++) {
+        if (cr && cr.cells.has(j * res + i)) continue;          // ersatt av kraterns nät
         const a = j * n + i, b = a + 1, c = a + n, dd = c + 1;
         idx[p++] = a; idx[p++] = c; idx[p++] = b;
         idx[p++] = b; idx[p++] = c; idx[p++] = dd;
@@ -972,11 +1041,18 @@ export class Terrain {
         idx[p++] = b; idx[p++] = sa; idx[p++] = sb;
       }
     }
+    let PS = pos, Cl = col, UV = uv;
+    if (cr) {
+      for (const v of cr.idx) idx[p++] = vcount + v;
+      PS = new Float32Array(vtot * 3); PS.set(pos); PS.set(cr.pos, pos.length);
+      Cl = new Uint8Array(vtot * 3); Cl.set(col); Cl.set(cr.col, col.length);
+      if (uv) { UV = new Float32Array(vtot * 2); UV.set(uv); UV.set(cr.uv, uv.length); }
+    }
 
     const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geom.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
-    if (uv) geom.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geom.setAttribute('position', new THREE.BufferAttribute(PS, 3));
+    geom.setAttribute('color', new THREE.BufferAttribute(Cl, 3, true));
+    if (UV) geom.setAttribute('uv', new THREE.BufferAttribute(UV, 2));
     geom.setIndex(new THREE.BufferAttribute(idx, 1));
     geom.computeBoundingSphere();
 
@@ -1821,7 +1897,7 @@ export class Terrain {
   activateTexture(key, t, tex) {
     if (this.textures.get(key) !== t) { tex.dispose(); return; }
     t.tex = tex;
-    t.mat = addHeadlight(new THREE.MeshBasicMaterial({ map: tex, vertexColors: true, side: THREE.DoubleSide }));
+    t.mat = addHeadlight(new THREE.MeshBasicMaterial({ map: tex, vertexColors: true, side: THREE.DoubleSide }), 'ground');
     t.mat.color.copy(this.tint);
     t.state = 'ok';
     t.born = performance.now();
