@@ -214,9 +214,28 @@ module.exports = function createMods(core) {
         healthApi.damage('p:' + p.id, dmg * (1 - d / r), { by: ev.by, cause: 'explosion', kind: ev.kind });
       }
     }
-    const msg = Object.assign({ t: 'boom' }, ev);
+    // Krater: spelet gör den om explosionen är nära marken (servern vet inte var marken är)
+    const cr = { id: nextCrater++, lat: e.lat, lon: e.lon, alt: pos.alt, r: Math.round(Math.max(1.5, Math.min(12, r * 0.45)) * 10) / 10, at: Date.now() };
+    if (craters.size >= 500) craters.delete(craters.keys().next().value);
+    craters.set(cr.id, cr);
+    const msg = Object.assign({ t: 'boom', crater: cr }, ev);
     for (const p of near(pos, 5000)) sendPlayer(p, msg);
   }
+  // Kratrarna finns kvar tills ingen spelare är inom CRATER_KEEP m: då återställs marken för alla
+  const craters = new Map();       // id -> { id, lat, lon, alt, r, at }
+  let nextCrater = 1;
+  const CRATER_KEEP = 2000;
+  setInterval(() => {
+    const now = Date.now(), ps = [];
+    for (const p of core.players.values()) { const q = pPos(p); if (q) ps.push(Object.assign({}, q, { alt: 0 })); }
+    for (const c of craters.values()) {
+      if (now - c.at < 20000) continue;
+      const q = llToPos(c.lat, c.lon, 0);
+      if (ps.some((p) => dist(p, q) <= CRATER_KEEP)) continue;
+      craters.delete(c.id);
+      for (const p of core.players.values()) sendPlayer(p, { t: 'uncrater', id: c.id });
+    }
+  }, 5000).unref();
 
   // --- Ladda / stoppa en modds serverdel ---
   function makeApi(m, L) {
@@ -305,7 +324,10 @@ module.exports = function createMods(core) {
     emit('leave', playerInfo(p));
     health.delete('p:' + p.id);
   }
-  function onJoin(p) { emit('join', playerInfo(p)); }
+  function onJoin(p) {
+    emit('join', playerInfo(p));
+    if (craters.size) sendPlayer(p, { t: 'craters', list: [...craters.values()] });
+  }
 
   // --- Spelets filer för påslagna moddar (/mods/<id>/...). Serverdelen skickas aldrig. ---
   function serve(req, res, pathname) {

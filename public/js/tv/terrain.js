@@ -1695,10 +1695,12 @@ export class Terrain {
 
   // Marken eller bron under fordonet
   surfaceAt(x, z, y) {
-    const g = this.heightAt(x, z);
+    let g = this.heightAt(x, z);
     if (g == null) return null;
     const b = this.bridgeAt(x, z, y);
-    return b != null && b > g ? b : g;
+    if (b != null && b > g) return b;
+    if (this.craterAt) g += this.craterAt(x, z);          // kratrar efter explosioner (craters.js)
+    return g;
   }
 
   waterMesh(d, res, step, cell) {

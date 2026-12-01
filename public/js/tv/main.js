@@ -30,6 +30,7 @@ import { Cockpit, aimHorizon } from './cockpit.js';
 import { Sound } from './sound.js';
 import { SpeedSigns } from './signs.js';
 import { ModHost } from './modhost.js';
+import { Craters } from './craters.js';
 
 const $ = (id) => document.getElementById(id);
 const STEP = 1 / 120;                 // fast fysiksteg (s)
@@ -234,6 +235,7 @@ function applySize() {
 window.addEventListener('resize', applySize);
 
 const terrain = new Terrain(scene);
+const craters = new Craters(scene, terrain, geo);
 const buildings = new Buildings(scene, terrain);
 const trees = new Trees(scene, terrain);
 const farForest = new FarForest(scene, terrain, trees);
@@ -340,7 +342,7 @@ function updateDayNight(now, p) {
       const c = daynight.tint;
       renderer.setClearColor(daynight.sky);
       scene.fog.color.copy(daynight.sky);
-      terrain.setTint(c);
+      terrain.setTint(c); craters.setTint(c);
       buildings.wallMat.color.copy(c);
       buildings.signMat.color.copy(c).lerp(new THREE.Color(1, 1, 1), 0.3);   // skyltarna är belysta
       trees.mat.color.copy(c);
@@ -426,6 +428,7 @@ function setOrigin() {
   geo.setOrigin(settings.start.lat, settings.start.lon);
   terrain.clear();
   buildings.clear();
+  craters.reset();
   trees.clear(); farForest.clear();
 }
 
@@ -638,6 +641,7 @@ function rebase() {
   const dx = Math.round(p.x), dz = Math.round(p.z);
   geo.shift(dx, dz);
   terrain.shift(dx, dz);
+  craters.shift(dx, dz);
   buildings.shift(dx, dz);
   trees.shift(dx, dz); farForest.shift(dx, dz);
   lights.shift(dx, dz); farLights.shift(dx, dz); signs.shift(dx, dz);
@@ -837,7 +841,9 @@ function connect() {
     if (m.t === 'mpSelf') { onSelf(m); return; }
     if (typeof m.t === 'string' && m.t.startsWith('mp') && mp.onJson(m)) return;
     if (m.t === 'mod') return modHost.emitTo(m.m, m.f === 'ctl' ? 'control' : 'server', m.d);
-    if (m.t === 'boom') { showBoom(m); return; }
+    if (m.t === 'boom') { if (m.crater) craters.addOne(m.crater); showBoom(m); return; }
+    if (m.t === 'craters') { craters.setAll(m.list || []); return; }
+    if (m.t === 'uncrater') { craters.removeOne(m.id); return; }
     if (m.t === 'hp') { onHp(m); return; }
     if (m.t === 'modsChanged') { modHost.reload(); if (SOLO && EMBEDDED) window.parent.postMessage({ t: 'modsChanged' }, location.origin); return; }
     if (m.t === 'room') {
@@ -1606,6 +1612,7 @@ function frame(now) {
   clouds.wasInside = inC > 0;
 
   if (booms.length) updateBooms(dt);
+  craters.update(focusPos || vehicle.pos, now);
   if (modHost.any) modHost.emit('frame', dt);
   renderer.render(scene, camera);
 
@@ -1784,4 +1791,4 @@ connect();
 updatePair();
 raf(frame);
 // För felsökning i webbläsarens konsol
-window.game = { modHost, roadSnap, gps, onGps, auto, setSetting, renderer, scene, camera, terrain, buildings, trees, lights, farLights, signs, clouds, live, daynight, mp, voice, sound, cockpit, pcoll, trail, plane, car, heli, settings, remote, get state() { return state; }, get fps() { return fps; } };
+window.game = { modHost, roadSnap, craters, gps, onGps, auto, setSetting, renderer, scene, camera, terrain, buildings, trees, lights, farLights, signs, clouds, live, daynight, mp, voice, sound, cockpit, pcoll, trail, plane, car, heli, settings, remote, get state() { return state; }, get fps() { return fps; } };

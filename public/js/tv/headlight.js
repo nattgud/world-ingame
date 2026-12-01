@@ -8,6 +8,10 @@
  */
 import * as THREE from '../../lib/three/three.module.js';
 
+// Kratrar (craters.js): marken slänger bort sina pixlar inom (x, y, z, radie) – skålen under syns
+export const CRATER_MAX = 16;
+export const craterUniforms = { uCrater: { value: Array.from({ length: CRATER_MAX }, () => new THREE.Vector4()) } };
+
 export const headlightUniforms = {
   uHeadPos: { value: new THREE.Vector3() },
   uHeadDir: { value: new THREE.Vector2(0, -1) },
@@ -16,12 +20,21 @@ export const headlightUniforms = {
 
 export function addHeadlight(mat) {
   mat.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, headlightUniforms);
+    Object.assign(sh.uniforms, headlightUniforms, craterUniforms);
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vHeadW;')
       .replace('#include <fog_vertex>', '#include <fog_vertex>\nvHeadW = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vHeadW;\nuniform vec3 uHeadPos;\nuniform vec2 uHeadDir;\nuniform float uHead;')
+      .replace('#include <common>', '#include <common>\nvarying vec3 vHeadW;\nuniform vec3 uHeadPos;\nuniform vec2 uHeadDir;\nuniform float uHead;\nuniform vec4 uCrater[' + CRATER_MAX + '];')
+      // Kratrar: marken (och vägen) har ett hål där skålen ligger
+      .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+        for (int i = 0; i < ${CRATER_MAX}; i++) {
+          vec4 c = uCrater[i];
+          if (c.w > 0.0) {
+            vec3 cd = vHeadW - c.xyz;
+            if (dot(cd.xz, cd.xz) < c.w * c.w && abs(cd.y) < c.w * 0.6 + 2.0) discard;
+          }
+        }`)
       .replace('#include <fog_fragment>', `
         if (uHead > 0.0) {
           vec3 hd = vHeadW - uHeadPos;
