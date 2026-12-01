@@ -16,6 +16,14 @@
   h2 { font-size: 16px; margin: 0 0 10px; color: var(--dim); font-weight: 600; }
   section { background: var(--panel); border-radius: 14px; padding: 14px 16px; margin-bottom: 14px; }
   .hidden { display: none !important; }
+  #pmap { position: relative; height: 340px; overflow: hidden; border-radius: 10px; background: #aac; margin-bottom: 10px; touch-action: none; cursor: grab; user-select: none; }
+  #pmap img { position: absolute; width: 256px; height: 256px; pointer-events: none; }
+  #pmapM .mk { position: absolute; transform: translate(-50%, -50%); pointer-events: none; white-space: nowrap; font: 600 12px system-ui, sans-serif; color: #fff; text-shadow: 0 0 3px #000, 0 0 3px #000; }
+  #pmapM .mk::before { content: ''; display: inline-block; width: 12px; height: 12px; border-radius: 50%; background: #e33; border: 2px solid #fff; vertical-align: middle; margin-right: 4px; }
+  #pmapM .mk.sel::before { background: #fc0; }
+  #pmap .zb { position: absolute; right: 8px; top: 8px; display: flex; flex-direction: column; gap: 4px; }
+  #pmap .zb button { width: 32px; height: 32px; padding: 0; font-size: 18px; }
+  #pmap .attr { position: absolute; right: 0; bottom: 0; font-size: 10px; background: #fffc; color: #333; padding: 1px 4px; }
   input[type=text], input[type=password] { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; width: 100%; }
   button { font: inherit; color: #fff; background: #24476b; border: 0; border-radius: 10px; padding: 8px 14px; cursor: pointer; }
   button.primary { background: var(--blue); font-weight: 700; }
@@ -101,6 +109,9 @@
 
     <section>
       <h2>Spelare just nu (<span id="pCount">0</span>)</h2>
+      <div id="pmap" class="hidden"><div id="pmapT"></div><div id="pmapM"></div>
+        <div class="zb"><button data-z="1">+</button><button data-z="-1">−</button><button data-z="0" title="Visa alla">⤢</button></div>
+        <div class="attr">© OpenStreetMap-bidragsgivare</div></div>
       <table><thead><tr><th>Namn</th><th>Fordon</th><th class="hideS">Plats</th><th class="hideS">Adress</th><th class="hideS">Tid</th><th></th></tr></thead><tbody id="players"></tbody></table>
       <div class="note" id="noPlayers">Inga spelare är anslutna.</div>
       <div class="note" style="margin-top:8px">Kicka = kopplas bort och kan komma tillbaka efter 2 minuter. Blockera = kan inte ansluta igen (efter IP-adress).</div>
@@ -135,6 +146,72 @@
       });
     });
   }
+  // Karta över spelarna, med serverns egna kartrutor (tiles/map, cachade OSM-rutor)
+  var pmap = (function () {
+    var el = $('pmap'), T = $('pmapT'), M = $('pmapM'), z = 5, cx = 0, cy = 0, list = [], touched = false, sel = null, imgs = {};
+    function px(lat, lon, zz) {
+      var n = 256 * Math.pow(2, zz), s = Math.sin(lat * Math.PI / 180);
+      return [(lon + 180) / 360 * n, (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n];
+    }
+    function fit() {
+      var pts = list.filter(function (p) { return p.lat != null; });
+      if (!pts.length) return;
+      var W = el.clientWidth || 600, H = el.clientHeight;
+      for (z = 16; z > 2; z--) {
+        var a = pts.map(function (p) { return px(p.lat, p.lon, z); });
+        var xs = a.map(function (q) { return q[0]; }), ys = a.map(function (q) { return q[1]; });
+        var w = Math.max.apply(0, xs) - Math.min.apply(0, xs), h = Math.max.apply(0, ys) - Math.min.apply(0, ys);
+        cx = (Math.max.apply(0, xs) + Math.min.apply(0, xs)) / 2; cy = (Math.max.apply(0, ys) + Math.min.apply(0, ys)) / 2;
+        if (w < W - 80 && h < H - 60) break;
+      }
+      if (pts.length === 1) z = Math.min(z, 13), (function (q) { cx = q[0]; cy = q[1]; })(px(pts[0].lat, pts[0].lon, z));
+    }
+    function draw() {
+      var W = el.clientWidth, H = el.clientHeight, n = Math.pow(2, z), keep = {};
+      var x0 = Math.floor((cx - W / 2) / 256), x1 = Math.floor((cx + W / 2) / 256), y0 = Math.max(0, Math.floor((cy - H / 2) / 256)), y1 = Math.min(n - 1, Math.floor((cy + H / 2) / 256));
+      for (var x = x0; x <= x1; x++) for (var y = y0; y <= y1; y++) {
+        var k = z + '/' + (((x % n) + n) % n) + '/' + y, id = k + ':' + x, im = imgs[id];
+        if (!im) { im = imgs[id] = new Image(); im.src = 'tiles/map/' + k + '.png'; T.appendChild(im); }
+        im.style.left = Math.round(x * 256 - cx + W / 2) + 'px'; im.style.top = Math.round(y * 256 - cy + H / 2) + 'px';
+        keep[id] = 1;
+      }
+      for (var i in imgs) if (!keep[i]) { imgs[i].remove(); delete imgs[i]; }
+      M.textContent = '';
+      list.forEach(function (p) {
+        if (p.lat == null) return;
+        var q = px(p.lat, p.lon, z), d = document.createElement('div');
+        d.className = 'mk' + (sel === p.id ? ' sel' : '');
+        d.textContent = (p.name || 'Spelare ' + p.id) + ' · ' + p.vehicle;
+        d.style.left = (q[0] - cx + W / 2) + 'px'; d.style.top = (q[1] - cy + H / 2) + 'px';
+        M.appendChild(d);
+      });
+    }
+    function zoom(dz, mx, my) {
+      var nz = Math.max(2, Math.min(18, z + dz)); if (nz === z) return;
+      var W = el.clientWidth, H = el.clientHeight, f = Math.pow(2, nz - z);
+      mx = mx == null ? W / 2 : mx; my = my == null ? H / 2 : my;
+      cx = (cx + mx - W / 2) * f - (mx - W / 2); cy = (cy + my - H / 2) * f - (my - H / 2); z = nz; draw();
+    }
+    var drag = null;
+    el.addEventListener('pointerdown', function (e) { if (e.target.tagName === 'BUTTON') return; drag = [e.clientX, e.clientY]; touched = true; el.setPointerCapture(e.pointerId); });
+    el.addEventListener('pointermove', function (e) { if (!drag) return; cx -= e.clientX - drag[0]; cy -= e.clientY - drag[1]; drag = [e.clientX, e.clientY]; draw(); });
+    el.addEventListener('pointerup', function () { drag = null; });
+    el.addEventListener('wheel', function (e) { e.preventDefault(); touched = true; var r = el.getBoundingClientRect(); zoom(e.deltaY < 0 ? 1 : -1, e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+    el.querySelectorAll('.zb button').forEach(function (b) {
+      b.onclick = function () { var d = +b.dataset.z; if (d) { touched = true; zoom(d); } else { touched = false; sel = null; fit(); draw(); } };
+    });
+    return {
+      set: function (players) {
+        list = players; el.classList.toggle('hidden', !players.some(function (p) { return p.lat != null; }));
+        if (!touched) fit();
+        draw();
+      },
+      show: function (p) {
+        touched = true; sel = p.id; z = 15; var q = px(p.lat, p.lon, z); cx = q[0]; cy = q[1]; draw();
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      },
+    };
+  })();
   function td(text) { var c = document.createElement('td'); c.textContent = text; return c; }
   function btn(text, cls, fn) { var b = document.createElement('button'); b.textContent = text; if (cls) b.className = cls; b.onclick = fn; return b; }
 
@@ -167,7 +244,7 @@
       tr.appendChild(td(p.name || 'Spelare ' + p.id));
       tr.appendChild(td(p.vehicle));
       var c = document.createElement('td'); c.className = 'hideS';
-      if (p.lat != null) { var a = document.createElement('a'); a.href = 'https://www.openstreetmap.org/?mlat=' + p.lat + '&mlon=' + p.lon + '#map=12/' + p.lat + '/' + p.lon; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'karta'; c.appendChild(a); }
+      if (p.lat != null) { var a = document.createElement('a'); a.href = '#pmap'; a.textContent = 'visa'; a.onclick = function (e) { e.preventDefault(); pmap.show(p); }; c.appendChild(a); }
       tr.appendChild(c);
       var ip = td(p.ip); ip.className = 'hideS'; tr.appendChild(ip);
       var t = td(p.min + ' min'); t.className = 'hideS'; tr.appendChild(t);
@@ -178,6 +255,7 @@
       }));
       tr.appendChild(act); pt.appendChild(tr);
     });
+    pmap.set(s.players);
 
     renderMods(s.moddar || []);
 
