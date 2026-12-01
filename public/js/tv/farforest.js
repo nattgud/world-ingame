@@ -11,6 +11,7 @@
 import * as THREE from '../../lib/three/three.module.js';
 import { geo } from './geo.js';
 import { work } from './work.js';
+import { ALPHA_MIP_FIX } from './trees.js';
 
 const FZ = 14;
 const GRID = 15;            // m mellan fjärrträden (± slump)
@@ -40,7 +41,11 @@ function farMaterial(map, uni) {
       .replace('#include <common>', '#include <common>\nvarying float vFarD;\nuniform float uInner;\nuniform float uOuter;')
       .replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\n' +
         'float fh = fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233))) * 43758.5453);\n' +
-        'if (vFarD < uInner + fh * 120.0 || vFarD > uOuter - fh * 400.0) discard;');
+        // Övergångarna (prickade) får högst en femtedel resp. en tredjedel av fjärrskogens bredd, annars blir
+        // hela skogen prickig när trädavståndet är kort (medelkvalitet, automatisk sänkning)
+        'float span = max(1.0, uOuter - uInner);\n' +
+        'if (vFarD < uInner + fh * min(120.0, span * 0.2) || vFarD > uOuter - fh * min(400.0, span * 0.33)) discard;')
+      .replace('#include <map_fragment>', ALPHA_MIP_FIX);
   };
   return mat;
 }
@@ -128,7 +133,7 @@ export class FarForest {
     this.loading++;
     Promise.all([this.trees.wood(t.wx, t.wy), this.terrain.roadTile(t.wx, t.wy).catch(() => null)])
       .then(([wood, roads]) => { t.wood = wood; t.roads = roads; t.state = 'ok'; })
-      .catch(() => { t.state = 'err'; t.retryAt = performance.now() + 30000; })
+      .catch(() => { t.state = 'err'; t.retryAt = performance.now() + 8000; })
       .finally(() => { this.loading--; });
   }
 

@@ -107,12 +107,18 @@ function crossGeometry() {
 }
 
 // Material: atlasen med alfatest; attributet aCell väljer cell per instans
+// Alfatest med mipmappar: på avstånd medelvärdesbildas bladens alfa i mipnivåerna, så kronorna tunnas ut
+// till genomskinliga prickar. Skala upp alfan med mipnivån (Ben Golus metod) så att täckningen behålls.
+export const ALPHA_MIP_FIX = '#include <map_fragment>\n#ifdef USE_MAP\n{ vec2 tsz = vec2(textureSize(map, 0));\n' +
+  'vec2 dd = max(abs(dFdx(vMapUv * tsz)), abs(dFdy(vMapUv * tsz)));\n' +
+  'diffuseColor.a *= 1.0 + max(0.0, log2(max(dd.x, dd.y))) * 0.3; }\n#endif';
 function treeMaterial() {
   const tex = new THREE.TextureLoader().load('img/trees-atlas.png');
   tex.anisotropy = 4;
   const mat = new THREE.MeshBasicMaterial({ map: tex, alphaTest: 0.45, side: THREE.DoubleSide, vertexColors: true });
   const C = ATLAS_COLS.toFixed(1), R = ATLAS_ROWS.toFixed(1);
   mat.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', ALPHA_MIP_FIX);
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\nattribute float aCell;')
       .replace('#include <uv_vertex>', '#include <uv_vertex>\n#ifdef USE_MAP\n' +
@@ -239,7 +245,7 @@ export class Trees {
         t.wood = wood; t.roads = roads;
         t.state = 'ok';
       })
-      .catch(() => { t.state = 'err'; t.retryAt = performance.now() + 30000; })
+      .catch(() => { t.state = 'err'; t.retryAt = performance.now() + 8000; })
       .finally(() => { this.loading--; });
     return t;
   }
@@ -250,8 +256,13 @@ export class Trees {
     const k = wx + '/' + wy;
     let p = this.woodCache.get(k);
     if (!p) {
-      p = fetch('api/skog/' + k + '.json').then((r) => (r.ok ? r.json() : null)).then((j) => (j ? j.w : null)).catch(() => null);
-      p.then((v) => { if (!v && this.woodCache.get(k) === p) this.woodCache.delete(k); });
+      // Servern nere eller nätet borta: avvisa (rutan försöker igen), annars blir skogen gles för gott.
+      // 404 och liknande = ingen skog här (null).
+      p = fetch('api/skog/' + k + '.json').then((r) => {
+        if (r.status >= 500) throw new Error('skog ' + r.status);
+        return r.ok ? r.json() : null;
+      }).then((j) => (j ? j.w : null));
+      p.then((v) => { if (!v && this.woodCache.get(k) === p) this.woodCache.delete(k); }, () => { if (this.woodCache.get(k) === p) this.woodCache.delete(k); });
       this.woodCache.set(k, p);
       if (this.woodCache.size > 100) this.woodCache.delete(this.woodCache.keys().next().value);
     }
@@ -273,7 +284,7 @@ export class Trees {
         this.woodVal.set(k, w || []);
         if (this.woodVal.size > 300) this.woodVal.delete(this.woodVal.keys().next().value);
         this.terrain.forestLoaded(k);
-      });
+      }, () => { this.woodWait.delete(k); });          // misslyckades: försök igen nästa gång rutan behövs
     }
     return undefined;
   }

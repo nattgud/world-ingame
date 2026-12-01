@@ -20,7 +20,7 @@ const ROLL = 0.015;          // rullmotstånd
 const MU = 1.0;              // däckfriktion (torr asfalt)
 const BRAKE = 9.5;           // m/s² vid full broms
 const REV_MAX = 14;          // m/s backfart
-const SUSPENSION = 2.0;      // m/s vertikal fartändring som fjädringen tar upp innan bilen lyfter
+const SUSPENSION = 0.7;      // m/s: så mycket snabbare än fritt fall marken kan falla undan (sammanlagt) innan bilen lyfter
 
 export class Car {
   constructor() {
@@ -161,11 +161,18 @@ export class Car {
         const hF = world.groundAt(nx + ux * 1.4, nz + uz * 1.4), hB = world.groundAt(nx - ux * 1.4, nz - uz * 1.4);
         if (hF != null && hB != null) vg = (hF - hB) / 2.8 * hdist / dt;
       }
-      if (vg < this.vy - G * dt - SUSPENSION && v > 4) {
+      // Lyfter bilen? Marken faller undan snabbare än fritt fall (krön i fart: v²·krökning > g). Underskottet
+      // samlas över stegen – fjädringen tar upp de första SUSPENSION m/s – så att även mjuka krön kastar
+      // bilen i luften i hög fart, inte bara tvära kanter.
+      const fall = this.vy - G * dt - vg;
+      this.lift = fall > 0 ? (this.lift || 0) + fall : 0;
+      if (this.lift > SUSPENSION && v > 4) {
+        this.lift = 0;
         // Marken faller bort snabbare än tyngdkraften drar ned bilen → hopp!
         this.airborne = true; this.airTime = 0;
         this.vy -= G * dt;
         this.pos.y = Math.max(gh, oyPrev + this.vy * dt);
+        if (this.pos.y <= gh + 0.01) this.pos.y = gh + 0.02;           // ovanför marken, annars landar den direkt
         this.pitch = Math.atan2(this.vy, Math.max(1, hdist / dt));
       } else {
         // Vinkelförändring i färdriktningen

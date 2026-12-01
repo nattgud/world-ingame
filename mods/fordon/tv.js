@@ -22,6 +22,7 @@ export default function (game) {
   const RANGE = { car: 650, plane: 1600, heli: 1600, jet: 3200 };
   const CAR_NEAR = 140;                   // m: längre bort ritas bilarna som enkla lådor (24 trianglar)
   const TILE_R = 3300;                    // rutor inom så många meter laddas (flygplan syns långt)
+  const CAR_GAP = 10;                     // m: minsta avstånd mellan två parkerade bilar
   const CAR_TILE_R = 1500;                //   – bilar (vägdata) bara närmare
 
   // --- Modeller i flera färger -----------------------------------------------------------------
@@ -206,7 +207,22 @@ export default function (game) {
     const r = rng(seedOf(t.tx, t.ty, 2)), sc = geo.tileSize(Z) / 4096, S = geo.tileSize(Z), out = [];
     const inTile = (x, z) => x >= 0 && x < S && z >= 0 && z < S;
     let n = 0;
-    const put = (x, z, yaw) => out.push({ id: t.k + '/c' + n++, kind: 'car', v: Math.floor(r() * COLORS.car.length), lx: x, lz: z, yaw });
+    // Glest: aldrig två bilar närmare än CAR_GAP m (en bil per ~10 m-cirkel räcker gott; det ska bara
+    // finnas bilar inom rimligt avstånd från spelaren, inte fullsatta parkeringar)
+    const grid = new Map(), cell = (x, z) => Math.floor(x / CAR_GAP) + ',' + Math.floor(z / CAR_GAP);
+    const free = (x, z) => {
+      const cx = Math.floor(x / CAR_GAP), cz = Math.floor(z / CAR_GAP);
+      for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+        const qs = grid.get((cx + i) + ',' + (cz + j));
+        if (qs) for (const q of qs) if (Math.hypot(q[0] - x, q[1] - z) < CAR_GAP) return false;
+      }
+      return true;
+    };
+    const put = (x, z, yaw) => {
+      if (!free(x, z)) return;
+      const k = cell(x, z); (grid.get(k) || grid.set(k, []).get(k)).push([x, z]);
+      out.push({ id: t.k + '/c' + n++, kind: 'car', v: Math.floor(r() * COLORS.car.length), lx: x, lz: z, yaw });
+    };
     const segs = [];                     // alla vägar (meter), för att inte ställa bilar på vägen
     for (const l of roads) {
       if ((l[0] & 15) === 7 || (l[0] & 0x200)) continue;
