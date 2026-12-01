@@ -370,6 +370,8 @@ const world = {
   // Broar: fordonet kör på däcket om det är på dess höjd (annars under bron)
   groundAt: (x, z) => terrain.surfaceAt(x, z, vehicle.pos.y),
   buildingAt: (x, z, y) => (buildingsActive ? buildings.hit(x, z, y) : null),
+  // Närmaste plats utanför husen om (x, z) ligger i ett, annars null (för moddar: figuren till fots)
+  freeSpot: (x, z, y) => freeSpot(x, z, y),
   waterAt: (x, z) => terrain.isWaterAt(x, z) && terrain.bridgeAt(x, z, vehicle.pos.y) == null,
   normalAt(x, z) {
     const h0 = terrain.heightAt(x, z), hx = terrain.heightAt(x + 1.5, z), hz = terrain.heightAt(x, z + 1.5);
@@ -449,9 +451,41 @@ function onSelf(m) {
   respawn({ x: (m.X - geo.X0) * geo.M, y: m.alt, z: (m.Y - geo.Y0) * geo.M, hdg: vehicle === car ? car.headingCompass() : vehicle.heading(), vel: Array.isArray(m.v) ? m.v : null });
 }
 
+// Fordon på marken ska aldrig stå i en byggnad: står (x, z) i ett hus (fordonets storlek) ges närmaste
+// fria plats, annars null
+const FOOT = [[0, 0], [2.6, 0], [-2.6, 0], [0, 2.6], [0, -2.6]];
+function inBuilding(x, z, y) {
+  for (const [dx, dz] of FOOT) { const t = buildings.hit(x + dx, z + dz, y); if (t != null && y < t) return true; }
+  return false;
+}
+function freeSpot(x, z, y) {
+  const g = y != null ? y : terrain.heightAt(x, z);
+  if (g == null || !inBuilding(x, z, g + 0.5)) return null;
+  for (let r = 4; r <= 240; r += 4) {
+    const n = Math.ceil(Math.PI * r / 2);
+    for (let i = 0; i < n; i++) {
+      const a = i / n * Math.PI * 2, px = x + Math.cos(a) * r, pz = z + Math.sin(a) * r, h = terrain.heightAt(px, pz);
+      if (h != null && !terrain.isWaterAt(px, pz) && !inBuilding(px, pz, h + 0.5)) return { x: px, z: pz };
+    }
+  }
+  return null;
+}
+// Bilen inne i ett hus (husen kom efter att den placerades, eller den har tagit sig in): flytta ut den
+let lastFree = 0;
+function keepOutOfBuildings(now) {
+  if (now - lastFree < 400 || vehicle !== car || car.airborne || state !== 'play') return;
+  lastFree = now;
+  const f = freeSpot(car.pos.x, car.pos.z, car.pos.y);
+  if (!f) return;
+  const h = terrain.surfaceAt(f.x, f.z, car.pos.y);
+  if (h != null) car.reset(f.x, h, f.z, car.headingCompass());
+}
+
 // Placera fordonet när marken under startpunkten är laddad
 function tryPlace() {
   if (!terrain.ready(spawnPos)) return;
+  // På marken: aldrig inne i en byggnad
+  if (vehicle === car || spawnGround) { const f = freeSpot(spawnPos.x, spawnPos.z); if (f) spawnPos.set(f.x, 0, f.z); }
   const gh = terrain.heightAt(spawnPos.x, spawnPos.z);
   if (gh == null) return;
   // Byte av fordon i luften: samma höjd (flygplanet minst 200 m över marken så det hinner ta fart)
@@ -1364,6 +1398,7 @@ function frame(now) {
     }
     if (steps >= 12) acc = 0;              // för långsam dator: hoppa över istället för att spiralera
     if (state === 'play' && !wrecked && settings.vehicle !== 'gps' && settings.vehicle !== 'train') collidePlayers(now);
+    if (settings.vehicle !== 'gps' && settings.vehicle !== 'train') keepOutOfBuildings(now);
     recordTrail(now);
   } else if (state === 'crash') {
     crashTimer -= dt;

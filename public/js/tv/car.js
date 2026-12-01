@@ -61,6 +61,7 @@ export class Car {
 
   // inp: { roll -1..1 (styrning, + = höger), throttle -1..1 (negativ = broms/back), brake 0/1 }
   step(dt, inp, world) {
+    const oHead = this.heading;                                        // för studsen mot en vägg
     const fx = -Math.sin(this.heading), fz = -Math.cos(this.heading);   // framåt
     const rx = Math.cos(this.heading), rz = -Math.sin(this.heading);    // höger
     let vf = this.vx * fx + this.vz * fz;
@@ -228,7 +229,8 @@ export class Car {
         if (this.ghost) continue;
         if (Math.hypot(this.vx, this.vz) > CRASH_V) return this.crash('Krockade med en byggnad');
         // I lägre fart: bilen studsar tillbaka från väggen
-        this.pos.x = ox; this.pos.z = oz;
+        // (även riktningen: annars sitter ett hörn kvar i väggen när bilen svängt in mot den, och bilen fastnar)
+        this.pos.x = ox; this.pos.z = oz; this.heading = oHead; this.yawRate = 0;
         this.vx *= -0.25; this.vz *= -0.25; this.spinVel = 0;
         inside = false;
         break;

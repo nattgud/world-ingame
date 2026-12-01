@@ -231,7 +231,14 @@ function addBridge(B, pts, code, ends, hAt, size, onRoad, DT, uvAt, deckBelow) {
   const top = c === 8 ? BALLAST : c === 7 ? DECK_PATH : roadColor(c);
   const nrm = normals(pts);
   const bumps = ends.bumps || null;
-  const dk = (s) => ends[0] + (ends[1] - ends[0]) * s / total + LIFT + deckBump(bumps, s);
+  // Samma höjd som fysiken (bridgeDeckAt): rak linje, lyft vid korsningar och mjuk övergång vid ändarna
+  const R = ends.ramp;
+  const dk = (s) => {
+    let h = ends[0] + (ends[1] - ends[0]) * s / total + LIFT + deckBump(bumps, s);
+    if (R && R.gA != null && s < R.r) { const w = smooth(s / R.r); h = (R.gA + R.kA * s) * (1 - w) + h * w; }
+    if (R && R.gB != null && total - s < R.r) { const u = total - s, w = smooth(u / R.r); h = (R.gB + R.kB * u) * (1 - w) + h * w; }
+    return h;
+  };
   let nextPillar = PILLAR_EVERY / 2;
   for (let k = 0; k + 1 < P; k++) {
     const ax = pts[k * 3], az = pts[k * 3 + 1], sa = pts[k * 3 + 2], bx = pts[k * 3 + 3], bz = pts[k * 3 + 4], sb = pts[k * 3 + 5];
@@ -579,7 +586,13 @@ const GROUP_DH = 1.2;        // m: största höjdskillnad där däck möts / gli
 const GROUP_CELLS = 60000;
 const groupCache = new Map();   // signatur → grupp (samma broar i samma höjd: räknas inte om)
 
-const deckH = (b, s) => b.hA + (b.hB - b.hA) * s / (b.len || 1) + LIFT + deckBump(b.bumps, s);
+const deckH = (b, s) => {
+  const len = b.len || 1, R = b.ramp;
+  let h = b.hA + (b.hB - b.hA) * s / len + LIFT + deckBump(b.bumps, s);
+  if (R && R.gA != null && s < R.r) { const w = smooth(s / R.r); h = (R.gA + R.kA * s) * (1 - w) + h * w; }
+  if (R && R.gB != null && len - s < R.r) { const u = len - s, w = smooth(u / R.r); h = (R.gB + R.kB * u) * (1 - w) + h * w; }
+  return h;
+};
 
 // Avstånd in i däcket (m, > 0 = på däcket, raka ändar) och båglängden där
 // Segmentens omslutande rutor (x0, x1, z0, z1 per segment) utökade med m, sparas på bron

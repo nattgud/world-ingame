@@ -333,6 +333,13 @@ export default function (game) {
     // Animationens fart: framåt positiv, bakåt negativ (benen går baklänges)
     const fy = fwdOf(me.yaw);
     me.v = Math.hypot(me.wx, me.wz) * (me.wx * fy.x + me.wz * fy.z < -0.3 ? -1 : 1);
+    // Inne i ett hus (kom ur ett fordon där, eller husen laddades runt en): ut till närmaste fria plats
+    const now = performance.now();
+    if (game.world && game.world.freeSpot && now - freeT > 400) {
+      freeT = now;
+      const f = game.world.freeSpot(me.pos.x, me.pos.z, me.pos.y);
+      if (f) { me.pos.x = f.x; me.pos.z = f.z; me.fx = me.fz = 0; const g0 = groundAt(f.x, f.z, me.pos.y + 2); if (g0 != null) me.pos.y = g0; }
+    }
     const nx = me.pos.x + (me.wx + me.fx) * dt, nz = me.pos.z + (me.wz + me.fz) * dt;
     // Hus: väggen stoppar (taket går att stå på om man kommer åt det). I hög fart in i en vägg gör ont.
     const b = game.world && game.world.buildingAt ? game.world.buildingAt(nx, nz, me.pos.y) : null;
@@ -349,6 +356,7 @@ export default function (game) {
     } else me.pos.y = g;                                                   // steg upp/ned till marken
   }
   const has = (...c) => c.some((k) => keys.has(k));
+  let freeT = 0;
 
   // --- Skott -----------------------------------------------------------------------------------
   let shotT = 0;
