@@ -817,56 +817,122 @@ export class Terrain {
     return best;
   }
 
-  // Kratrarna i chunken: rutorna (i, j) som en krater når (med kanten) delas upp i m × m små rutor, med
-  // höjden från rutans egna trianglar plus kraterns form (this.craterAt) och skuggning efter kraterns
-  // lutning. Rutornas kanter mot hela grannrutor ligger utanför kratern, så inga glipor uppstår.
+  // Kratrar i chunken. Varje krater är ett klot (x, y, z, r) där jorden sprängts bort. Marken runt
+  // kloten byggs om som en volym (surface nets): fast mark = under terrängens yta och utanför alla klot.
+  // Så kan klot på klot gräva hur djupt som helst, och klot in i en sluttning blir en tunnel. Rutorna
+  // runt kloten (plus en ruta marginal) ersätts. Kanterna sätts på rutornas kanter med samma höjd som
+  // grannrutorna, så det blir inga glipor.
   // Returnerar { cells: Set(j * res + i), pos, col, uv, idx } (nya hörn, index från 0) eller null.
   craterCells(d, res, cell, size, pos, col, uv, n) {
     const L = this.craterList;
-    if (!L || !L.length || !this.craterAt) return null;
-    const o = geo.tileOrigin(d.z, d.tx, d.ty), near = [];
+    if (!L || !L.length) return null;
+    const o = geo.tileOrigin(d.z, d.tx, d.ty);
+    // Klotens rutor (med en rutas marginal); överlappande lådor slås ihop
+    let boxes = [];
     for (const c of L) {
-      const R = c.r * 1.35 + 0.5, lx = c.x - o.x, lz = c.z - o.z;
-      if (lx + R > 0 && lx - R < size && lz + R > 0 && lz - R < size) near.push({ lx, lz, R, r: c.r });
+      const lx = c.x - o.x, lz = c.z - o.z, r = c.r;
+      if (lx + r < 0 || lx - r > size || lz + r < 0 || lz - r > size) continue;
+      const s = { x: lx, y: c.y, z: lz, r };
+      boxes.push({
+        i0: Math.max(0, Math.floor((lx - r) / cell) - 1), i1: Math.min(res - 1, Math.floor((lx + r) / cell) + 1),
+        j0: Math.max(0, Math.floor((lz - r) / cell) - 1), j1: Math.min(res - 1, Math.floor((lz + r) / cell) + 1), S: [s],
+      });
     }
-    if (!near.length) return null;
-    const cells = new Map();                        // ruta -> minsta kraterradie där
-    for (const c of near) {
-      const i0 = Math.max(0, Math.floor((c.lx - c.R) / cell)), i1 = Math.min(res - 1, Math.floor((c.lx + c.R) / cell));
-      const j0 = Math.max(0, Math.floor((c.lz - c.R) / cell)), j1 = Math.min(res - 1, Math.floor((c.lz + c.R) / cell));
-      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
-        const k = j * res + i, prev = cells.get(k);
-        cells.set(k, prev ? Math.min(prev, c.r) : c.r);
+    if (!boxes.length) return null;
+    for (let merged = true; merged;) {
+      merged = false;
+      for (let a = 0; a < boxes.length && !merged; a++) for (let b = a + 1; b < boxes.length; b++) {
+        const A = boxes[a], B = boxes[b];
+        if (A.i0 > B.i1 || B.i0 > A.i1 || A.j0 > B.j1 || B.j0 > A.j1) continue;
+        A.i0 = Math.min(A.i0, B.i0); A.i1 = Math.max(A.i1, B.i1); A.j0 = Math.min(A.j0, B.j0); A.j1 = Math.max(A.j1, B.j1);
+        A.S.push(...B.S); boxes.splice(b, 1); merged = true; break;
       }
     }
-    const P = [], C = [], U = [], I = [];
+    // Terrängens höjd, färg och uv i en punkt: samma trianglar som rutan (diagonal NO–SV)
+    const W = [0, 0, 0, 0, 0];
+    const tri = (x, z) => {
+      const i = Math.min(res - 1, Math.max(0, Math.floor(x / cell))), j = Math.min(res - 1, Math.max(0, Math.floor(z / cell)));
+      const fx = x / cell - i, fz = z / cell - j, a = j * n + i;
+      W[4] = a;
+      if (fx + fz <= 1) { W[0] = 1 - fx - fz; W[1] = fx; W[2] = fz; W[3] = 0; } else { W[0] = 0; W[3] = fx + fz - 1; W[2] = 1 - fx; W[1] = 1 - fz; }
+      return W;
+    };
+    const mix = (arr, k, q) => { const a = W[4]; return W[0] * arr[a * k + q] + W[1] * arr[(a + 1) * k + q] + W[2] * arr[(a + n) * k + q] + W[3] * arr[(a + n + 1) * k + q]; };
+    const H = (x, z) => { tri(x, z); return mix(pos, 3, 1); };
+
+    const cells = new Set(), P = [], C = [], U = [], I = [];
     const SX = SUN.x, SY = SUN.y, SZ = SUN.z;
-    for (const [k, rmin] of cells) {
-      const i = k % res, j = (k - i) / res;
-      const m = Math.max(2, Math.min(32, Math.ceil(cell / (rmin / 5))));
-      const a = j * n + i, b = a + 1, c = a + n, dd = c + 1, base = P.length / 3;
-      for (let sj = 0; sj <= m; sj++) for (let si = 0; si <= m; si++) {
-        const fx = si / m, fz = sj / m;
-        // Samma trianglar som rutan (diagonal NO–SV): vikter för a, b, c, dd
-        let wa = 0, wb = 0, wc = 0, wd = 0;
-        if (fx + fz <= 1) { wa = 1 - fx - fz; wb = fx; wc = fz; } else { wd = fx + fz - 1; wc = 1 - fx; wb = 1 - fz; }
-        const lx = (i + fx) * cell, lz = (j + fz) * cell, wx = o.x + lx, wz = o.z + lz;
-        const h0 = wa * pos[a * 3 + 1] + wb * pos[b * 3 + 1] + wc * pos[c * 3 + 1] + wd * pos[dd * 3 + 1];
-        const ch = this.craterAt(wx, wz);
-        P.push(lx, h0 + ch, lz);
-        // Skuggning efter kraterns lutning (som den bakade belysningen)
-        let sh = 1;
-        if (ch !== 0) {
-          const gx = (this.craterAt(wx + 0.4, wz) - this.craterAt(wx - 0.4, wz)) / 0.8, gz = (this.craterAt(wx, wz + 0.4) - this.craterAt(wx, wz - 0.4)) / 0.8;
-          const l = Math.sqrt(gx * gx + 1 + gz * gz), dot = (-gx * SX + SY - gz * SZ) / l;
-          sh = clamp(1 + (dot - SUN_FLAT) * 1.8, 0.45, 1.15);
+    for (const B of boxes) {
+      const S = B.S;
+      // > 0 = luft (ovanför marken eller i ett klot)
+      const f = (x, y, z, h) => {
+        let v = y - h;
+        for (const s of S) { const dx = x - s.x, dy = y - s.y, dz = z - s.z, e = s.r - Math.sqrt(dx * dx + dy * dy + dz * dz); if (e > v) v = e; }
+        return v;
+      };
+      for (let j = B.j0; j <= B.j1; j++) for (let i = B.i0; i <= B.i1; i++) cells.add(j * res + i);
+      // Voxlar: storleken efter minsta klotet, rutorna delas jämnt (kanterna hamnar på rutornas kanter)
+      const x0 = B.i0 * cell, z0 = B.j0 * cell, cw = B.i1 - B.i0 + 1, chh = B.j1 - B.j0 + 1;
+      let rmin = Infinity; for (const s of S) rmin = Math.min(rmin, s.r);
+      let per = Math.max(1, Math.ceil(cell / Math.max(0.5, rmin / 3.5)));
+      let lo = Infinity, hi = -Infinity;
+      for (const s of S) lo = Math.min(lo, s.y - s.r);
+      for (let j = B.j0; j <= B.j1 + 1; j++) for (let i = B.i0; i <= B.i1 + 1; i++) { const h = pos[(j * n + i) * 3 + 1]; lo = Math.min(lo, h); hi = Math.max(hi, h); }
+      while (per > 1 && (cw * per + 1) * (chh * per + 1) * ((hi - lo) / (cell / per) + 5) > 6e5) per--;
+      const v = cell / per, nx = cw * per + 1, nz = chh * per + 1;
+      const yb = lo - 2 * v, ny = Math.ceil((hi - lo) / v) + 5;
+      // Värdena i hörnen
+      const HC = new Float32Array(nx * nz), F = new Float32Array(nx * ny * nz);
+      for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) HC[k * nx + i] = H(x0 + i * v, z0 + k * v);
+      for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++)
+        F[i + nx * (j + ny * k)] = f(x0 + i * v, yb + j * v, z0 + k * v, HC[k * nx + i]);
+      // Ett hörn per voxel som ytan går igenom: medel av kanternas skärningar
+      const vx = nx - 1, vy = ny - 1, vz = nz - 1, VI = new Int32Array(vx * vy * vz).fill(-1), base = P.length / 3;
+      const E = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+      const cv = new Float32Array(8);
+      let cnt = 0;
+      for (let k = 0; k < vz; k++) for (let j = 0; j < vy; j++) for (let i = 0; i < vx; i++) {
+        let pos0 = 0, neg = 0;
+        for (let q = 0; q < 8; q++) { const val = F[(i + (q & 1)) + nx * ((j + ((q >> 1) & 1)) + ny * (k + (q >> 2)))]; cv[q] = val; if (val > 0) pos0++; else neg++; }
+        if (!pos0 || !neg) continue;
+        let sx = 0, sy = 0, sz = 0, m = 0;
+        for (const [a, b] of E) {
+          if ((cv[a] > 0) === (cv[b] > 0)) continue;
+          const t = cv[a] / (cv[a] - cv[b]);
+          sx += (a & 1) + ((b & 1) - (a & 1)) * t; sy += ((a >> 1) & 1) + (((b >> 1) & 1) - ((a >> 1) & 1)) * t; sz += (a >> 2) + ((b >> 2) - (a >> 2)) * t; m++;
         }
-        for (let q = 0; q < 3; q++) C.push(clamp((wa * col[a * 3 + q] + wb * col[b * 3 + q] + wc * col[c * 3 + q] + wd * col[dd * 3 + q]) * sh, 0, 255));
-        if (uv) U.push(wa * uv[a * 2] + wb * uv[b * 2] + wc * uv[c * 2] + wd * uv[dd * 2], wa * uv[a * 2 + 1] + wb * uv[b * 2 + 1] + wc * uv[c * 2 + 1] + wd * uv[dd * 2 + 1]);
+        let x = x0 + (i + sx / m) * v, y = yb + (j + sy / m) * v, z = z0 + (k + sz / m) * v;
+        // Lådans kant: på rutornas kant och (om inget klot når dit) på terrängens höjd, som grannrutan
+        const ex = i === 0 ? x0 : i === vx - 1 ? x0 + cw * cell : null, ez = k === 0 ? z0 : k === vz - 1 ? z0 + chh * cell : null;
+        if (ex != null || ez != null) {
+          if (ex != null) x = ex;
+          if (ez != null) z = ez;
+          const h = H(x, z);
+          if (f(x, h, z, h) <= 0.01) y = h;
+        }
+        VI[i + vx * (j + vy * k)] = base + cnt++;
+        // Skuggning efter ytans lutning, färg och uv från terrängen där
+        const h = H(x, z), e = 0.3, g0 = f(x, y, z, h);
+        tri(x, z);
+        const cl = [mix(col, 3, 0), mix(col, 3, 1), mix(col, 3, 2)], u = uv ? [mix(uv, 2, 0), mix(uv, 2, 1)] : null;
+        let sh = 1;
+        if (g0 > (y - h) + 0.02 || y < h - 0.05) {                     // bortsprängd yta
+          const gx = f(x + e, y, z, H(x + e, z)) - f(x - e, y, z, H(x - e, z)), gy = f(x, y + e, z, h) - f(x, y - e, z, h), gz = f(x, y, z + e, H(x, z + e)) - f(x, y, z - e, H(x, z - e));
+          const l = Math.hypot(gx, gy, gz) || 1, dot = (gx * SX + gy * SY + gz * SZ) / l;
+          sh = clamp(1 + (dot - SUN_FLAT) * 1.8, 0.4, 1.15);
+        }
+        P.push(x, y, z);
+        C.push(clamp(cl[0] * sh, 0, 255), clamp(cl[1] * sh, 0, 255), clamp(cl[2] * sh, 0, 255));
+        if (u) U.push(u[0], u[1]);
       }
-      for (let sj = 0; sj < m; sj++) for (let si = 0; si < m; si++) {
-        const q0 = base + sj * (m + 1) + si, q1 = q0 + 1, q2 = q0 + m + 1, q3 = q2 + 1;
-        I.push(q0, q2, q1, q1, q2, q3);
+      // Fyrhörningar över varje kant där ytan går igenom
+      const at = (i, j, k) => (i < 0 || j < 0 || k < 0 || i >= vx || j >= vy || k >= vz) ? -1 : VI[i + vx * (j + vy * k)];
+      const quad = (a, b, c, dd) => { if (a < 0 || b < 0 || c < 0 || dd < 0) return; I.push(a, b, c, b, dd, c); };
+      for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+        const s0 = F[i + nx * (j + ny * k)] > 0;
+        if (i < vx && (F[i + 1 + nx * (j + ny * k)] > 0) !== s0) quad(at(i, j - 1, k - 1), at(i, j, k - 1), at(i, j - 1, k), at(i, j, k));
+        if (j < vy && (F[i + nx * (j + 1 + ny * k)] > 0) !== s0) quad(at(i - 1, j, k - 1), at(i, j, k - 1), at(i - 1, j, k), at(i, j, k));
+        if (k < vz && (F[i + nx * (j + ny * (k + 1))] > 0) !== s0) quad(at(i - 1, j - 1, k), at(i, j - 1, k), at(i - 1, j, k), at(i, j, k));
       }
     }
     return { cells, pos: new Float32Array(P), col: new Uint8Array(C), uv: uv ? new Float32Array(U) : null, idx: I };
@@ -1775,7 +1841,7 @@ export class Terrain {
     if (g == null) return null;
     const b = this.bridgeAt(x, z, y);
     if (b != null && b > g) return b;
-    if (this.craterAt) g += this.craterAt(x, z);          // kratrar efter explosioner (craters.js)
+    if (this.craterFloor) g = this.craterFloor(x, z, y, g);   // bortsprängt (craters.js)
     return g;
   }
 

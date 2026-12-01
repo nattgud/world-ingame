@@ -1,29 +1,23 @@
 /*
  * craters.js – Kratrar efter explosioner nära marken.
  *
- * Terrängen ändras själv: chunkarna där en krater ligger byggs om med ett finare nät som sänks i kraterns
- * form (terrain.craterCells), och markens shader (headlight.js) ger kratern jord och grus. Fysiken
- * (terrain.surfaceAt) följer samma form. Servern håller kratrarna (samma för alla) och återställer marken
- * när ingen spelare är inom 2 km; här används de CRATER_MAX närmaste.
+ * En explosion spränger bort ett klot av jord (mitt i explosionen, kraterns radie) – ingen kant läggs
+ * till. Terrängen ändras själv: chunkarna där byggs om runt kloten (terrain.craterCells), så klot på klot
+ * gräver djupare och klot in i en sluttning blir en tunnel. Markens shader (headlight.js) ger de
+ * bortsprängda ytorna jord och grus, och fysiken (terrain.surfaceAt) följer samma klot. Servern håller
+ * kratrarna (samma för alla) och återställer marken när ingen spelare är inom 2 km; här används de
+ * CRATER_MAX närmaste.
  */
 import { craterUniforms, CRATER_MAX } from './headlight.js';
-
-const OUT = 1.35;                 // kanten (upptryckt jord) når ut till OUT × radien
-
-// Formen: djup ned till mitten, en kant strax utanför radien. t = avstånd / radie
-function profile(t, depth) {
-  const lip = depth * 0.28 * Math.exp(-(((t - 1) / 0.2) ** 2));
-  return (t < 1 ? -depth * (1 - t * t) : 0) + lip;
-}
 
 export class Craters {
   constructor(terrain, geo) {
     this.terrain = terrain; this.geo = geo;
     this.all = new Map();                               // id -> { id, lat, lon, alt, r } (från servern)
-    this.list = [];                                     // de som används: { id, x, z, y, r, depth }
+    this.list = [];                                     // de som används: { id, x, y, z, r }
     this.air = new Set();                               // explosioner i luften: ingen krater
     this.lastUpd = 0;
-    terrain.craterAt = (x, z) => this.at(x, z);
+    terrain.craterFloor = (x, z, y, g) => this.floor(x, z, y, g);
     terrain.craterList = this.list;
   }
 
@@ -52,10 +46,10 @@ export class Craters {
     for (const c of [...this.list]) if (!keep.has(c.id)) this.drop(c);
     for (const [, c, w] of want) {
       if (this.list.some((o) => o.id === c.id)) continue;
-      const y = T.heightAt(w.x, w.z);
-      if (y == null) continue;                                       // marken har inte laddats
-      if (c.alt - y > Math.max(3, c.r * 1.5) || (T.isWaterAt && T.isWaterAt(w.x, w.z))) { this.air.add(c.id); continue; }
-      this.list.push({ id: c.id, x: w.x, z: w.z, y, r: c.r, depth: c.r * 0.38 });
+      const g = T.heightAt(w.x, w.z);
+      if (g == null) continue;                                       // marken har inte laddats
+      if (c.alt - g > c.r * 0.8 || (T.isWaterAt && T.isWaterAt(w.x, w.z))) { this.air.add(c.id); continue; }
+      this.list.push({ id: c.id, x: w.x, y: c.alt, z: w.z, r: c.r });
       this.changed(w.x, w.z, c.r);
     }
   }
@@ -65,32 +59,42 @@ export class Craters {
     this.changed(c.x, c.z, c.r);
   }
 
-  // Terrängen där byggs om, och shadern får de nya kratrarna
+  // Terrängen där byggs om, och shadern får kloten
   changed(x, z, r) {
-    this.terrain.craterDirty(x, z, r * OUT + 1);
+    this.terrain.craterDirty(x, z, r + 1);
+    this.upload();
+  }
+
+  upload() {
     const U = craterUniforms.uCrater.value;
     for (let i = 0; i < CRATER_MAX; i++) {
       const c = this.list[i];
       if (c) U[i].set(c.x, c.y, c.z, c.r); else U[i].set(0, 0, 0, 0);
     }
+    craterUniforms.uCraterN.value = this.list.length;
   }
 
-  // Höjdändringen i (x, z) från kratrarna (terrängens nät och fysiken)
-  at(x, z) {
-    let h = 0;
-    for (const c of this.list) {
-      const dx = x - c.x, dz = z - c.z, R = c.r * OUT;
-      if (dx * dx + dz * dz < R * R) h += profile(Math.hypot(dx, dz) / c.r, c.depth);
+  // Marken i (x, z) under höjden y (fordonet; null = översta): terrängen g, eller botten av kloten där
+  floor(x, z, y, g) {
+    let s = y == null ? g : Math.min(g, y + 1);
+    for (let it = 0; it < 30; it++) {
+      let moved = false;
+      for (const c of this.list) {
+        const dx = x - c.x, dz = z - c.z, q = c.r * c.r - dx * dx - dz * dz;
+        if (q <= 0) continue;
+        const h = Math.sqrt(q), p = s - 0.01;
+        if (p < c.y + h && p > c.y - h) { s = c.y - h; moved = true; }
+      }
+      if (!moved) break;
     }
-    return h;
+    return s;
   }
 
   shift(dx, dz) {
     for (const c of this.list) { c.x -= dx; c.z -= dz; }
-    const U = craterUniforms.uCrater.value;
-    for (let i = 0; i < this.list.length; i++) { U[i].x -= dx; U[i].z -= dz; }
+    this.upload();
   }
 
   // Ny startplats (marken laddas om): kratrarna läggs in igen när marken finns
-  reset() { this.list.length = 0; this.air.clear(); this.lastUpd = 0; for (const u of craterUniforms.uCrater.value) u.set(0, 0, 0, 0); }
+  reset() { this.list.length = 0; this.air.clear(); this.lastUpd = 0; this.upload(); }
 }
