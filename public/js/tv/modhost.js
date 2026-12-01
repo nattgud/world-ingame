@@ -43,6 +43,7 @@ export class ModHost {
       id: m.id,
       manifest: m,
       url: this.base + 'mods/' + m.id + '/',         // för modellfiler, ljud m.m. i moddens mapp
+      addon: (p) => import(this.base + 'lib/three-addons/' + p),   // three.js tillägg, t.ex. 'loaders/GLTFLoader.js'
       on(ev, f) {
         if (!L.hooks.has(ev)) L.hooks.set(ev, new Set());
         L.hooks.get(ev).add(f);

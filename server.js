@@ -177,6 +177,7 @@ const MIME = {
 // URL-prefix -> mapp på disk. Endast dessa mappar exponeras.
 const STATIC_ROOTS = [
   ['/lib/three/', path.join(NM, 'three', 'build')],
+  ['/lib/three-addons/', path.join(NM, 'three', 'examples', 'jsm')],
   ['/lib/leaflet/', path.join(NM, 'leaflet', 'dist')],
   ['/', PUBLIC],
 ];

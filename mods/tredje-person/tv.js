@@ -33,8 +33,9 @@ export default function (game) {
   const SKIN = [0.93, 0.76, 0.62], PANTS = [0.18, 0.2, 0.28], SHOE = [0.08, 0.08, 0.08], HAIR = [0.25, 0.17, 0.1], GUN = [0.1, 0.1, 0.11];
   function makeChar(colorIdx) {
     const shirt = SHIRTS[colorIdx % SHIRTS.length];
-    const root = new THREE.Group();
-    const part = (geo, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); root.add(m); return m; };
+    const root = new THREE.Group(), fig = new THREE.Group();
+    root.add(fig);
+    const part = (geo, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); fig.add(m); return m; };
     const leg = () => { const g = box(0.17, 0.8, 0.2, PANTS, -0.4); const s = box(0.18, 0.1, 0.27, SHOE, -0.82); s.translate(0, 0, -0.03); return mergeTwo(g, s); };
     const legs = [part(leg(), -0.11, 0.9, 0), part(leg(), 0.11, 0.9, 0)];
     part(box(0.46, 0.62, 0.26, shirt, 0.31), 0, 0.9, 0);                          // bål
@@ -44,9 +45,65 @@ export default function (game) {
     const gun = new THREE.Mesh(mergeTwo(box(0.06, 0.1, 0.38, GUN, 0), box(0.05, 0.14, 0.06, GUN, -0.1)), mat);
     gun.position.set(0, -0.6, -0.12); gun.rotation.x = Math.PI / 2;
     arms[1].add(gun);
-    root.userData = { legs, arms, gun, phase: 0 };
+    root.userData = { legs, arms, gun, phase: 0, fig, colorIdx };
     root.traverse((o) => { o.frustumCulled = false; });
+    if (human) upgrade(root); else waiting.add(root);
     return root;
+  }
+
+  // --- Animerad figur ("Animated Human" av Quaternius, CC0) -----------------------------------------
+  // Laddas i bakgrunden; lådgubben ovan syns tills den är klar (eller om den inte går att ladda).
+  let human = null;
+  const waiting = new Set();
+  const SHIRT_SRC = [115 / 255, 167 / 255, 196 / 255];
+  if (game.addon) (async () => {
+    try {
+      const [{ GLTFLoader }, SU] = await Promise.all([game.addon('loaders/GLTFLoader.js'), game.addon('utils/SkeletonUtils.js')]);
+      const g = await new GLTFLoader().loadAsync(game.url + 'human.glb');
+      human = { g, SU };
+      for (const r of waiting) upgrade(r);
+      waiting.clear();
+    } catch (e) { console.warn('tredje-person: figuren kunde inte laddas', e); }
+  })();
+  const _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion(), _cv = new THREE.Vector3(), _d = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0);
+  function upgrade(root) {
+    const u = root.userData, shirt = SHIRTS[u.colorIdx % SHIRTS.length];
+    const m = human.SU.clone(human.g.scene);
+    m.updateMatrixWorld(true);
+    const nm = new THREE.Matrix3();
+    m.traverse((o) => {
+      o.frustumCulled = false;
+      if (!o.isMesh) return;
+      // Egen färgkopia: tröjan i spelarens färg, ljuset inbakat som i spelets övriga modeller
+      o.geometry = o.geometry.clone();
+      const c = o.geometry.attributes.color, n = o.geometry.attributes.normal;
+      nm.getNormalMatrix(o.matrixWorld);
+      for (let i = 0; i < c.count; i++) {
+        let r = c.getX(i), gg = c.getY(i), b = c.getZ(i);
+        if (Math.abs(r - SHIRT_SRC[0]) + Math.abs(gg - SHIRT_SRC[1]) + Math.abs(b - SHIRT_SRC[2]) < 0.03) [r, gg, b] = shirt;
+        _cv.fromBufferAttribute(n, i).applyMatrix3(nm).normalize();
+        const sh = 0.5 + 0.42 * Math.max(0, _cv.dot(SUN)) + 0.08 * (0.5 + 0.5 * _cv.y);
+        c.setXYZ(i, r * sh, gg * sh, b * sh);
+      }
+      o.material = mat;
+    });
+    m.scale.setScalar(0.01); m.rotation.y = Math.PI;   // modellen är i cm och tittar åt +z
+    const mixer = new THREE.AnimationMixer(m), acts = {};
+    for (const a of human.g.animations) acts[a.name] = mixer.clipAction(a);
+    if (acts.jump) { acts.jump.setLoop(THREE.LoopOnce); acts.jump.clampWhenFinished = true; }
+    u.fig.visible = false;
+    root.add(m);
+    root.add(u.gun);
+    u.anim = { mixer, acts, cur: null, arm: m.getObjectByName('RightArm'), fore: m.getObjectByName('RightForeArm'), hand: m.getObjectByName('RightHand') };
+  }
+  function play(A, name, ts) {
+    const a = A.acts[name];
+    if (!a) return;
+    a.timeScale = ts;
+    if (A.cur === a) return;
+    a.reset().play();
+    if (A.cur) a.crossFadeFrom(A.cur, 0.2, false);
+    A.cur = a;
   }
   function mergeTwo(a, b) {
     const g = new THREE.BufferGeometry();
@@ -59,6 +116,7 @@ export default function (game) {
   }
   // Gång: benen och armarna pendlar efter farten; i luften böjda ben; med vapen pekar höger arm framåt
   function animate(ch, speed, dt, air, gun, pitch) {
+    if (ch.userData.anim) return animateModel(ch, speed, dt, air, gun, pitch || 0);
     const u = ch.userData, a = Math.min(1, Math.abs(speed) / 2) * (Math.abs(speed) > 3 ? 0.9 : 0.55);
     u.phase += dt * (2 + Math.abs(speed) * 1.6) * Math.sign(speed || 1);
     const s = Math.sin(u.phase) * a;
@@ -66,6 +124,31 @@ export default function (game) {
     u.arms[0].rotation.x = -s * 0.8;
     u.arms[1].rotation.x = gun ? -Math.PI / 2 + 0.1 - (pitch || 0) : s * 0.8;
     u.gun.visible = !!gun;
+  }
+
+  // Animerad figur: stå, gå (även baklänges), spring, hopp; med vapen pekar höger arm dit man siktar
+  function animateModel(ch, speed, dt, air, gun, pitch) {
+    const u = ch.userData, A = u.anim, sp = Math.abs(speed);
+    if (air) play(A, 'jump', 1.2);
+    else if (sp < 0.3) play(A, 'idle', 1);
+    else if (sp < 3.2) play(A, 'walk', Math.max(0.5, sp / 1.6) * Math.sign(speed));
+    else play(A, 'run', sp / 5.5);
+    A.mixer.update(dt);
+    u.gun.visible = !!gun;
+    if (!gun || !A.arm) return;
+    ch.updateMatrixWorld(true);
+    // Armen rakt mot siktet: riktningen framåt (−z) lutad med pitch, i världen
+    _d.set(0, Math.sin(pitch), -Math.cos(pitch)).applyQuaternion(ch.getWorldQuaternion(_q2)).normalize();
+    A.arm.parent.getWorldQuaternion(_q).invert();
+    A.arm.quaternion.setFromUnitVectors(UP, _d).premultiply(_q);
+    if (A.fore) A.fore.quaternion.identity();
+    if (A.hand) A.hand.quaternion.identity();
+    A.arm.updateMatrixWorld(true);
+    // Vapnet i handen
+    (A.hand || A.arm).getWorldPosition(_cv);
+    ch.worldToLocal(_cv);
+    u.gun.position.copy(_cv);
+    u.gun.rotation.set(pitch, 0, 0);
   }
 
   // --- Eget läge -----------------------------------------------------------------------------------
@@ -345,7 +428,7 @@ export default function (game) {
       r.to = to; r.yawTo = d.yaw; r.s = d.s; r.g = d.g; r.t = performance.now();
     } else if (d.t === 'off') {
       const r = others.get(d.id);
-      if (r) { scene.remove(r.ch); others.delete(d.id); }
+      if (r) { scene.remove(r.ch); waiting.delete(r.ch); others.delete(d.id); }
     } else if (d.t === 'shot') showShot(d);
   });
 

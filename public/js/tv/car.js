@@ -179,9 +179,11 @@ export class Car {
         // Vinkelförändring i färdriktningen
         const newSlope = hdist > 0.01 ? Math.atan2(vg * dt, hdist) : this.slope;
         const dSlope = newSlope - this.slope;
-        if (hdist > 0.01 && dSlope > 0.6 && v > 6) return this.crash('Körde in i en brant kant');
-        if (newSlope > 0.85 && hdist > 0.01) {
-          if (v > 8) return this.crash('För brant – bilen voltade');
+        // Stötdämparna tar upp det mesta: bara en riktig vägg i hög fart kraschar, annars en duns som tar fart
+        if (hdist > 0.01 && dSlope > 1.1 && v > 14) return this.crash('Körde in i en brant kant');
+        if (hdist > 0.01 && dSlope > 0.6) { const k = 1 - Math.min(0.3, (dSlope - 0.6) * 0.5); this.vx *= k; this.vz *= k; }
+        if (newSlope > 0.95 && hdist > 0.01) {
+          if (v > 14) return this.crash('För brant – bilen voltade');
           this.pos.x = ox; this.pos.z = oz; this.vx = this.vz = 0;      // långsamt: kommer inte upp
         } else {
           // Små språng i marken (< 0,6 m) glider bilen över på några bildrutor i stället för att rycka
@@ -202,12 +204,12 @@ export class Car {
         const vn = -(this.vx * n.x + this.vy * n.y + this.vz * n.z);
         const groundPitch = Math.atan2(-(n.x * fx + n.z * fz), n.y);
         const angErr = Math.abs(this.pitch - groundPitch) + Math.abs(this.roll) * 0.5;
-        if (vn > 14) return this.crash('För hård landning');
-        if (angErr > 0.75 && this.airTime > 0.25) return this.crash('Landade i fel vinkel');
+        if (vn > 18) return this.crash('För hård landning');
+        if (angErr > 1.05 && this.airTime > 0.35) return this.crash('Landade i fel vinkel');
         this.airborne = false;
         this.pos.y = gh;
         this.vy = 0;
-        const loss = 1 - Math.min(0.4, vn * 0.02);                       // stöten tar lite fart
+        const loss = 1 - Math.min(0.4, vn * 0.015);                       // stöten tar lite fart
         this.vx *= loss; this.vz *= loss;
         this.slope = Math.atan2(-(n.x * fx + n.z * fz), n.y);
       }

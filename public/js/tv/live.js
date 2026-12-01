@@ -184,7 +184,7 @@ export class LiveTraffic {
         o.odd = false;
         o.a = dts > 0 && dts < 180 ? Math.max(-1.2, Math.min(0.8, (v - o.rv) / dts)) : 0;
         o.rv = v; o.rt = rt;
-      } else { o.seen = now; continue; }                // samma rapport som förut
+      } else if (!o.fresh) { o.seen = now; continue; }  // samma rapport som förut (utom efter dold flik)
       o.label = 'Tåg ' + (num || key.split('/')[0]) + (kind ? ' · ' + kind : '');
       // Var tåget är nu enligt rapporten: från rapportens läge framåt längs spåret
       const M = geo.M, px = (lonToX(lon) - geo.X0) * M, pz = (latToY(lat) - geo.Y0) * M;
@@ -464,6 +464,13 @@ export class LiveTraffic {
   update(p, camera, now, dt, night, active) {
     if (!this.enabled) return;
     const t = Date.now();
+    // Fliken var dold (eller spelet stod still): tågen har inte rört sig under tiden. Låt nästa rapport
+    // från servern bestämma var de är, direkt, i stället för att låta dem köra ikapp.
+    if (this.lastUpd && t - this.lastUpd > 1500) {
+      for (const o of this.trains.values()) o.fresh = true;
+      this.lastTrain = -1e9;
+    }
+    this.lastUpd = t;
     if (active) {
       if (!this.airBusy && t - this.lastAir > AIR_MS) { this.lastAir = t; this.fetchAir(p); }
       if (!this.shipBusy && t - this.lastShip > SHIP_MS) { this.lastShip = t; this.fetchShips(p); }
