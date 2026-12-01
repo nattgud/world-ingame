@@ -1,0 +1,349 @@
+/*
+ * tredje-person – kliv ur fordonet och gå, kliv in i parkerade fordon (modden fordon), hoppa på tåg
+ * som står still eller kör långsamt, och skjut (servern avgör träffarna).
+ *
+ * Tangenter till fots: W/S eller ↑/↓ gå, A/D eller ←/→ svänga, Shift springa, Mellanslag hoppa,
+ * G skjuta. F kliver ur och in (i fordonet eller ett parkerat fordon, eller på/av ett tåg).
+ * Mobilen: styrspak och knappar (kontroll.js).
+ */
+export default function (game) {
+  const { THREE, scene, camera, terrain } = game;
+  const WALK = 1.8, RUN = 5.5, BACK = 1.2, TURN = 2.6, JUMP = 4.6, G = 9.81;
+  const TRAIN_MAX = 2.8;                 // m/s: på och av tåget bara under ~10 km/h
+  const fordon = () => game.mod('fordon');
+
+  // --- Figuren: lådor med inbakat ljus (som spelets modeller), lemmar som pendlar ---------------
+  const SUN = new THREE.Vector3(0.35, 0.85, 0.4).normalize();
+  function box(w, h, d, col, y0) {
+    const g = new THREE.BoxGeometry(w, h, d).toNonIndexed();
+    g.translate(0, y0, 0);
+    const n = g.attributes.normal, c = new Float32Array(n.count * 3);
+    for (let i = 0; i < n.count; i++) {
+      const s = 0.42 + 0.48 * Math.max(0, n.getX(i) * SUN.x + n.getY(i) * SUN.y + n.getZ(i) * SUN.z) + 0.1 * (0.5 + 0.5 * n.getY(i));
+      c[i * 3] = col[0] * s; c[i * 3 + 1] = col[1] * s; c[i * 3 + 2] = col[2] * s;
+    }
+    g.setAttribute('color', new THREE.BufferAttribute(c, 3));
+    g.deleteAttribute('normal'); g.deleteAttribute('uv');
+    return g;
+  }
+  const mat = new THREE.MeshBasicMaterial({ vertexColors: true });
+  const SHIRTS = [[0.8, 0.2, 0.15], [0.15, 0.5, 0.3], [0.2, 0.35, 0.8], [0.9, 0.65, 0.1], [0.55, 0.25, 0.7], [0.1, 0.6, 0.7], [0.9, 0.9, 0.9]];
+  const SKIN = [0.93, 0.76, 0.62], PANTS = [0.18, 0.2, 0.28], SHOE = [0.08, 0.08, 0.08], HAIR = [0.25, 0.17, 0.1], GUN = [0.1, 0.1, 0.11];
+  function makeChar(colorIdx) {
+    const shirt = SHIRTS[colorIdx % SHIRTS.length];
+    const root = new THREE.Group();
+    const part = (geo, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); root.add(m); return m; };
+    const leg = () => { const g = box(0.17, 0.8, 0.2, PANTS, -0.4); const s = box(0.18, 0.1, 0.27, SHOE, -0.82); s.translate(0, 0, -0.03); return mergeTwo(g, s); };
+    const legs = [part(leg(), -0.11, 0.9, 0), part(leg(), 0.11, 0.9, 0)];
+    part(box(0.46, 0.62, 0.26, shirt, 0.31), 0, 0.9, 0);                          // bål
+    part(mergeTwo(box(0.24, 0.26, 0.24, SKIN, 0.13), box(0.25, 0.08, 0.25, HAIR, 0.27)), 0, 1.55, 0);   // huvud
+    const arm = () => mergeTwo(box(0.12, 0.5, 0.13, shirt, -0.25), box(0.1, 0.12, 0.11, SKIN, -0.56));
+    const arms = [part(arm(), -0.3, 1.48, 0), part(arm(), 0.3, 1.48, 0)];
+    const gun = new THREE.Mesh(mergeTwo(box(0.06, 0.1, 0.38, GUN, 0), box(0.05, 0.14, 0.06, GUN, -0.1)), mat);
+    gun.position.set(0, -0.6, -0.12); gun.rotation.x = Math.PI / 2;
+    arms[1].add(gun);
+    root.userData = { legs, arms, gun, phase: 0 };
+    root.traverse((o) => { o.frustumCulled = false; });
+    return root;
+  }
+  function mergeTwo(a, b) {
+    const g = new THREE.BufferGeometry();
+    for (const n of ['position', 'color']) {
+      const A = a.attributes[n].array, B = b.attributes[n].array, arr = new Float32Array(A.length + B.length);
+      arr.set(A); arr.set(B, A.length);
+      g.setAttribute(n, new THREE.BufferAttribute(arr, 3));
+    }
+    return g;
+  }
+  // Gång: benen och armarna pendlar efter farten; i luften böjda ben; med vapen pekar höger arm framåt
+  function animate(ch, speed, dt, air, gun) {
+    const u = ch.userData, a = Math.min(1, Math.abs(speed) / 2) * (Math.abs(speed) > 3 ? 0.9 : 0.55);
+    u.phase += dt * (2 + Math.abs(speed) * 1.6) * Math.sign(speed || 1);
+    const s = Math.sin(u.phase) * a;
+    u.legs[0].rotation.x = air ? -0.6 : s; u.legs[1].rotation.x = air ? 0.3 : -s;
+    u.arms[0].rotation.x = -s * 0.8;
+    u.arms[1].rotation.x = gun ? -Math.PI / 2 + 0.1 : s * 0.8;
+    u.gun.visible = !!gun;
+  }
+
+  // --- Eget läge -----------------------------------------------------------------------------------
+  const me = { on: false, pos: new THREE.Vector3(), yaw: 0, v: 0, vy: 0, air: false, train: null, gun: true, sentT: 0, camYaw: 0 };
+  const myColor = () => Math.abs(game.playerId | 0);
+  let body = null, quiet = false;
+  const keys = new Set();
+  let joy = { x: 0, y: 0, t: 0 }, jumpReq = false;
+  const fwdOf = (yaw) => ({ x: -Math.sin(yaw), z: -Math.cos(yaw) });
+  const vehYaw = () => {
+    const v = game.vehicle;
+    if (game.kind === 'car') return v.heading;                            // bilens heading = yaw
+    if (game.kind === 'heli') return v.yaw;
+    const f = new THREE.Vector3(0, 0, -1).applyQuaternion(v.q); return Math.atan2(-f.x, -f.z);
+  };
+  const vehSpeed = () => { const v = game.vehicle; return v.speed ? v.speed() : 0; };
+
+  function exitVehicle() {
+    if (game.state !== 'play' || !['car', 'plane', 'heli'].includes(game.kind)) return;
+    const v = game.vehicle;
+    if (vehSpeed() > 3 || (game.kind !== 'car' && !v.onGround)) { game.showMsg('', 'Stanna först'); return; }
+    const yaw = vehYaw(), side = game.kind === 'plane' ? 7 : game.kind === 'heli' ? 3 : 1.9;
+    me.pos.set(v.pos.x + Math.cos(yaw) * side * -1, 0, v.pos.z - Math.sin(yaw) * side * -1);
+    // vänster sida (förarsidan): höger = (cos yaw, −sin yaw)
+    me.pos.y = groundAt(me.pos.x, me.pos.z, v.pos.y + 2) ?? v.pos.y;
+    me.yaw = yaw; me.camYaw = yaw; me.v = 0; me.vy = 0; me.train = null;
+    setOn(true);
+  }
+
+  function setOn(on) {
+    me.on = on;
+    if (on) {
+      if (!body) { body = makeChar(myColor()); scene.add(body); }
+      body.visible = true;
+      game.setFocus(me.pos, -me.yaw);
+    } else {
+      if (body) body.visible = false;
+      game.setFocus(null);
+      game.send({ t: 'off' });
+    }
+    game.sendControl({ foot: on });
+  }
+
+  // Kliv in: det egna fordonet, ett parkerat fordon eller ett tåg som står (nästan) still
+  function enter() {
+    const v = game.vehicle, P = me.pos;
+    if (me.train) { leaveTrain(); return; }
+    const reach = { car: 4, heli: 6, plane: 10 }[game.kind] || 4;
+    if (Math.hypot(v.pos.x - P.x, v.pos.z - P.z) < reach + 1.5 && Math.abs(v.pos.y - P.y) < 4) { setOn(false); return; }
+    const F = fordon();
+    if (F) {
+      let best = null, bd = Infinity;
+      for (const o of F.parkedNear(P.x, P.z, 14)) {
+        const r = o.kind === 'car' ? 4 : o.kind === 'heli' ? 6 : o.kind === 'plane' ? 8 : 14;
+        const d = Math.hypot(o.x - P.x, o.z - P.z);
+        if (d < r && d < bd) { bd = d; best = o; }
+      }
+      if (best) {
+        // Det gamla fordonet blir parkerat där det står, det nya tas från parkeringen
+        F.park(game.kind === 'plane' ? (game.settings.planeMode === 'slow' ? 'plane' : 'jet') : game.kind, v.pos.x, v.pos.z, vehYaw());
+        F.take(best.id);
+        quiet = true;
+        const kind = best.kind === 'jet' ? 'plane' : best.kind;
+        if (best.kind === 'jet' && game.settings.planeMode === 'slow') game.setSetting('planeMode', 'jet');
+        if (best.kind === 'plane') game.setSetting('planeMode', 'slow');
+        if (kind !== game.kind) game.setSetting('vehicle', kind);
+        game.respawn({ x: best.x, y: best.y, z: best.z, hdg: -best.yaw, ground: true });
+        quiet = false;
+        setOn(false);
+        return;
+      }
+    }
+    if (boardTrain()) return;
+    game.showMsg('', 'Inget fordon här');
+  }
+
+  // --- Tåg -------------------------------------------------------------------------------------
+  const _v = new THREE.Vector3();
+  function boardTrain() {
+    const live = game.live;
+    if (!live || !live.trains) return false;
+    for (const o of live.trains.values()) {
+      if (!o.shown || !o.group || (o.v || 0) > TRAIN_MAX) continue;
+      for (const m of o.group.children) {
+        m.updateMatrixWorld();
+        _v.copy(me.pos); m.worldToLocal(_v);
+        if (Math.abs(_v.x) < 3.2 && Math.abs(_v.z) < 12.5 && _v.y > -2 && _v.y < 4) {
+          me.train = { o, m, local: new THREE.Vector3(Math.max(-0.8, Math.min(0.8, _v.x)), 1.1, Math.max(-10, Math.min(10, _v.z))), dyaw: me.yaw - m.rotation.y };
+          game.showMsg('', 'På tåget – F för att kliva av');
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function leaveTrain() {
+    const t = me.train;
+    if ((t.o.v || 0) > TRAIN_MAX) { game.showMsg('', 'Vänta tills tåget stannar'); return; }
+    const m = t.m, side = t.local.x >= 0 ? 1 : -1;
+    _v.set(side * 3.4, 0, t.local.z); m.localToWorld(_v);
+    me.pos.set(_v.x, groundAt(_v.x, _v.z, _v.y + 1) ?? _v.y, _v.z);
+    me.train = null; me.v = 0; me.vy = 0;
+  }
+
+  // --- Mark och hus ----------------------------------------------------------------------------
+  function groundAt(x, z, y) {
+    let g = terrain.surfaceAt ? terrain.surfaceAt(x, z, y) : terrain.heightAt(x, z);
+    const b = game.world && game.world.buildingAt ? game.world.buildingAt(x, z, y) : null;
+    if (b != null && b <= y + 0.7 && (g == null || b > g)) g = b;       // på ett tak
+    return g;
+  }
+
+  function step(dt) {
+    if (me.train) {
+      const t = me.train;
+      if (!t.o.shown || !t.m.parent) { me.train = null; }
+      else {
+        // Svänga går, annars följer man med tåget
+        const turn = (has('KeyD', 'ArrowRight') ? 1 : 0) - (has('KeyA', 'ArrowLeft') ? 1 : 0) || joy.x;
+        t.dyaw -= turn * TURN * dt;
+        t.m.updateMatrixWorld();
+        _v.copy(t.local); t.m.localToWorld(_v);
+        me.pos.copy(_v); me.yaw = t.m.rotation.y + t.dyaw; me.v = 0; me.air = false;
+        return;
+      }
+    }
+    const fw = ((has('KeyW', 'ArrowUp') ? 1 : 0) - (has('KeyS', 'ArrowDown') ? 1 : 0)) || joy.y;
+    const turn = ((has('KeyD', 'ArrowRight') ? 1 : 0) - (has('KeyA', 'ArrowLeft') ? 1 : 0)) || joy.x;
+    const run = has('ShiftLeft', 'ShiftRight') || Math.hypot(joy.x, joy.y) > 0.85;
+    me.yaw -= turn * TURN * dt * (run ? 0.8 : 1);
+    const water = terrain.isWaterAt && terrain.isWaterAt(me.pos.x, me.pos.z);
+    let target = fw > 0 ? fw * (run ? RUN : WALK) : fw * BACK;
+    if (water) target *= 0.4;
+    if (!me.air) me.v += Math.max(-14 * dt, Math.min(14 * dt, target - me.v));
+    const f = fwdOf(me.yaw), nx = me.pos.x + f.x * me.v * dt, nz = me.pos.z + f.z * me.v * dt;
+    // Hus: väggen stoppar (taket går att stå på om man kommer åt det)
+    const b = game.world && game.world.buildingAt ? game.world.buildingAt(nx, nz, me.pos.y) : null;
+    if (b != null && b > me.pos.y + 0.7) me.v = 0;
+    else { me.pos.x = nx; me.pos.z = nz; }
+    const g = groundAt(me.pos.x, me.pos.z, me.pos.y + 0.7);
+    if (jumpReq && !me.air) { me.vy = JUMP; me.air = true; }
+    jumpReq = false;
+    if (g == null) return;
+    if (me.air || me.pos.y > g + 0.6) {
+      me.air = true;
+      me.vy -= G * dt; me.pos.y += me.vy * dt;
+      if (me.pos.y <= g) { me.pos.y = g; me.vy = 0; me.air = false; }
+    } else me.pos.y = g;                                                   // steg upp/ned till marken
+  }
+  const has = (...c) => c.some((k) => keys.has(k));
+
+  // --- Skott -----------------------------------------------------------------------------------
+  let shotT = 0;
+  function shoot() {
+    const now = performance.now();
+    if (!me.on || now - shotT < 220) return;
+    shotT = now;
+    const o = new THREE.Vector3(me.pos.x, me.pos.y + 1.4, me.pos.z), f = fwdOf(me.yaw);
+    const dir = new THREE.Vector3(f.x, 0, f.z);
+    // Siktet: närmaste figur inom 12° framåt (höjden och sidan rättas mot den)
+    let best = null, bc = Math.cos(12 * Math.PI / 180);
+    for (const r of others.values()) {
+      _v.set(r.pos.x - o.x, r.pos.y + 1.1 - o.y, r.pos.z - o.z);
+      const L = _v.length();
+      if (L > 200 || L < 0.5) continue;
+      const c = (_v.x * f.x + _v.z * f.z) / Math.hypot(_v.x, _v.z);
+      if (c > bc) { bc = c; best = _v.clone().divideScalar(L); }
+    }
+    if (best) dir.copy(best);
+    const ll = game.toLatLon(o);
+    game.send({ t: 'shoot', lat: ll.lat, lon: ll.lon, alt: o.y, dx: dir.x, dy: dir.y, dz: dir.z });
+  }
+  const tracers = [];
+  const trMat = [new THREE.LineBasicMaterial({ color: 0xffe08a, transparent: true, opacity: 0.9 }), new THREE.LineBasicMaterial({ color: 0xff4030, transparent: true, opacity: 0.9 })];
+  function showShot(d) {
+    const p = game.toWorld(d.lat, d.lon, d.alt), len = Math.max(1, d.len || 250);
+    const g = new THREE.BufferGeometry().setFromPoints([p, p.clone().add(new THREE.Vector3(d.dx, d.dy, d.dz).multiplyScalar(len))]);
+    const l = new THREE.Line(g, trMat[d.hit ? 1 : 0]);
+    l.frustumCulled = false;
+    scene.add(l);
+    tracers.push({ l, t: performance.now() });
+    const r = others.get(d.id);
+    if (r) r.fireT = performance.now();
+    if (d.id === game.playerId && d.hit) game.showMsg('', 'Träff!');
+  }
+
+  // --- Andra spelare till fots ----------------------------------------------------------------
+  const others = new Map();   // id -> { ch, pos, to, yaw, s, g, t }
+  game.on('server', (d) => {
+    if (!d || typeof d !== 'object') return;
+    if (d.t === 'p') {
+      if (d.id === game.playerId) return;
+      let r = others.get(d.id);
+      const to = game.toWorld(d.lat, d.lon, d.alt);
+      if (!r) { r = { ch: makeChar(Math.abs(d.id | 0)), pos: to.clone(), to, yaw: d.yaw }; scene.add(r.ch); others.set(d.id, r); }
+      r.to = to; r.yawTo = d.yaw; r.s = d.s; r.g = d.g; r.t = performance.now();
+    } else if (d.t === 'off') {
+      const r = others.get(d.id);
+      if (r) { scene.remove(r.ch); others.delete(d.id); }
+    } else if (d.t === 'shot') showShot(d);
+  });
+
+  // --- Hooks ---------------------------------------------------------------------------------
+  game.on('key', (e) => {
+    if (e.code === 'KeyF') { if (!e.repeat) { if (me.on) enter(); else exitVehicle(); } return true; }
+    if (!me.on) return false;
+    if (e.code === 'KeyG') { shoot(); return true; }
+    if (e.code === 'Space') { if (!e.repeat) jumpReq = true; e.preventDefault(); return true; }
+    if (/^(Key[WASD]|Arrow|Shift)/.test(e.code)) { keys.add(e.code); e.preventDefault(); return true; }
+    return false;
+  });
+  game.on('keyup', (e) => { keys.delete(e.code); });
+  game.on('control', (d) => {
+    if (!d || typeof d !== 'object') return;
+    if (d.t === 'j') joy = { x: Math.max(-1, Math.min(1, +d.x || 0)), y: Math.max(-1, Math.min(1, +d.y || 0)), t: performance.now() };
+    else if (d.t === 'f') { if (me.on) enter(); else exitVehicle(); }
+    else if (d.t === 'shoot') shoot();
+    else if (d.t === 'jump') jumpReq = true;
+  });
+  // Till fots: fordonet får ingen styrning (står kvar där det är)
+  game.on('input', (dt, input) => {
+    if (!me.on) return;
+    input.pitch = 0; input.roll = 0; input.yaw = 0; input.throttle = 0; input.brake = 1;
+    if (performance.now() - joy.t > 1500) joy = { x: 0, y: 0, t: 0 };
+    step(Math.min(dt, 0.1));
+    game.setFocus(me.pos, -me.yaw);
+    body.position.copy(me.pos); body.rotation.y = me.yaw;
+    animate(body, me.v, dt, me.air, me.gun);
+    const now = performance.now();
+    if (now - me.sentT > 120) {
+      me.sentT = now;
+      const ll = game.toLatLon(me.pos);
+      game.send({ t: 'p', lat: ll.lat, lon: ll.lon, alt: me.pos.y, yaw: me.yaw, s: me.v, g: me.gun });
+    }
+  });
+  // Kameran bakom och lite ovanför figuren
+  game.on('camera', (dt) => {
+    if (!me.on) return;
+    let d = me.yaw - me.camYaw; d = Math.atan2(Math.sin(d), Math.cos(d));
+    me.camYaw += d * Math.min(1, dt * 5);
+    const f = fwdOf(me.camYaw), D = 4.4;
+    const cx = me.pos.x - f.x * D, cz = me.pos.z - f.z * D;
+    let cy = me.pos.y + 2.1;
+    const g = terrain.heightAt(cx, cz);
+    if (g != null && cy < g + 0.6) cy = g + 0.6;
+    camera.position.set(cx, cy, cz);
+    camera.up.set(0, 1, 0);
+    camera.lookAt(me.pos.x + f.x * 2, me.pos.y + 1.5, me.pos.z + f.z * 2);
+  });
+  game.on('frame', (dt) => {
+    const now = performance.now();
+    for (const [id, r] of others) {
+      if (now - r.t > 6000) { scene.remove(r.ch); others.delete(id); continue; }
+      const k = Math.min(1, dt * 8);
+      const moved = Math.hypot(r.to.x - r.pos.x, r.to.z - r.pos.z);
+      if (moved > 50) r.pos.copy(r.to); else r.pos.lerp(r.to, k);
+      let dy = r.yawTo - r.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy)); r.yaw += dy * k;
+      r.ch.position.copy(r.pos); r.ch.rotation.y = r.yaw;
+      animate(r.ch, r.s || 0, dt, false, r.g);
+    }
+    for (let i = tracers.length - 1; i >= 0; i--) {
+      if (now - tracers[i].t > 90) { scene.remove(tracers[i].l); tracers[i].l.geometry.dispose(); tracers.splice(i, 1); }
+    }
+  });
+  game.on('rebase', (dx, dz) => {
+    if (!me.on) { /* me.pos används inte */ } else { me.pos.x -= dx; me.pos.z -= dz; }
+    for (const r of others.values()) { r.pos.x -= dx; r.pos.z -= dz; r.to.x -= dx; r.to.z -= dz; }
+    for (const t of tracers) { t.l.position.x -= dx; t.l.position.z -= dz; }
+  });
+  // Kraschar fordonet, eller dör man (hälsan 0), eller startar om: tillbaka i fordonet
+  game.on('crash', () => { if (me.on) setOn(false); });
+  game.on('respawn', () => { if (me.on && !quiet) setOn(false); });
+
+  return {
+    api: { get onFoot() { return me.on; }, get pos() { return me.on ? me.pos : null; } },
+    stop() {
+      if (me.on) setOn(false);
+      if (body) scene.remove(body);
+      for (const r of others.values()) scene.remove(r.ch);
+      for (const t of tracers) scene.remove(t.l);
+    },
+  };
+}

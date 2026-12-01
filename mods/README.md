@@ -119,6 +119,7 @@ flytta egna saker med `x -= dx, z -= dz` i `'rebase'`.
 Kartdata för moddar: `api/platser/<x>/<y>.json` (z14) ger flygplatsernas plattor, helikopterplattor,
 parkeringar och parkeringsgångar från OpenStreetMap (se `fetchSpots` i `server.js`). Modden [fordon](fordon/)
 använder den och har ett api för andra moddar (parkerade fordon, ta/ställa fordon, rörliga fordon).
+Modden [tredje-person](tredje-person/) använder fordons api för att kliva in i parkerade fordon, och `game.setFocus(pos, hdg)` för att låta kartan, terrängen och minikartan följa gubben i stället för fordonet.
 
 ### Handkontrollen: kontroll.js
 

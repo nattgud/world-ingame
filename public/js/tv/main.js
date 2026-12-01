@@ -400,7 +400,9 @@ function setOrigin() {
 // Spår: var fordonet har varit (en punkt per sekund, i lat/lon så att flytande origo inte stör).
 // Efter en krasch återuppstår man där man var ~3 s innan – nära kraschen men inte inne i huset.
 const trail = [];
-let spawnHdg = 0, spawnAlt = null, spawnVel = null, lastTrailT = 0;
+let spawnHdg = 0, spawnAlt = null, spawnVel = null, spawnGround = false, lastTrailT = 0;
+// En modd (t.ex. tredje-person) kan flytta världens mittpunkt från fordonet (terräng, kartor, origo)
+let focusPos = null, focusHdg = 0;
 function recordTrail(now) {
   if (state !== 'play' || now - lastTrailT < 1000) return;
   if (vehicle === car && car.airborne) return;
@@ -430,6 +432,7 @@ function respawn(here) {
   spawnHdg = here && here.x != null ? here.hdg : at ? at.hdg : 0;
   spawnAlt = here && here.x != null ? here.y : null;
   spawnVel = here && here.vel || null;
+  spawnGround = !!(here && here.ground);
   spawnPos.set(w.x, 0, w.z);
   state = 'loading';
   showMsg('', 'Laddar terräng…');
@@ -451,7 +454,11 @@ function tryPlace() {
   if (gh == null) return;
   // Byte av fordon i luften: samma höjd (flygplanet minst 200 m över marken så det hinner ta fart)
   const a = spawnAlt;
-  if (vehicle === plane) plane.reset(spawnPos.x, a != null ? Math.max(a, gh + 200) : gh + 350, spawnPos.z, spawnHdg);
+  if (spawnGround && vehicle !== car) {             // på marken (t.ex. ett parkerat flygplan man kliver in i)
+    if (vehicle === plane) { plane.reset(spawnPos.x, gh + 1.6, spawnPos.z, spawnHdg); plane.vel.set(0, 0, 0); }
+    else { heli.reset(spawnPos.x, gh + 0.3, spawnPos.z, spawnHdg); }
+  }
+  else if (vehicle === plane) plane.reset(spawnPos.x, a != null ? Math.max(a, gh + 200) : gh + 350, spawnPos.z, spawnHdg);
   else if (vehicle === heli) heli.reset(spawnPos.x, a != null ? Math.max(a, gh + 40) : gh + 40, spawnPos.z, spawnHdg);
   else car.reset(spawnPos.x, gh, spawnPos.z, spawnHdg);
   // Tillbaka från bakgrunden: fordonet behåller farten som servern räknat fram (rullar vidare)
@@ -511,7 +518,7 @@ function showMsg(big, small) {
 
 // Flytande origo: håll fordonet nära (0,0) så att flyttalsprecisionen räcker
 function rebase() {
-  const p = vehicle.pos;
+  const p = focusPos || vehicle.pos;
   if (Math.abs(p.x) < 4000 && Math.abs(p.z) < 4000) return;
   const dx = Math.round(p.x), dz = Math.round(p.z);
   geo.shift(dx, dz);
@@ -1361,31 +1368,32 @@ function frame(now) {
   // medan världen laddas (ingen spelar än) får de ta mer tid.
   work.ms = state === 'loading' ? 40 : workMs;
   work.begin();
-  const speed = vehicle.speed();
-  terrain.setMotion(vehicle === car ? car.vx : vehicle.vel.x, vehicle === car ? car.vz : vehicle.vel.z);
-  terrain.update(p, camera, settings.vehicle, Math.max(0, agl), speed, now);
+  const speed = focusPos ? 0 : vehicle.speed();
+  const F = focusPos || p, fgh = focusPos ? terrain.heightAt(F.x, F.z) : gh, fagl = fgh == null ? F.y : F.y - fgh;
+  if (focusPos) terrain.setMotion(0, 0); else terrain.setMotion(vehicle === car ? car.vx : vehicle.vel.x, vehicle === car ? car.vz : vehicle.vel.z);
+  terrain.update(F, camera, focusPos ? 'car' : settings.vehicle, Math.max(0, fagl), speed, now);
   const q = QUALITY[settings.quality];
-  buildingsActive = vehicle === car || agl < 400;
+  buildingsActive = vehicle === car || fagl < 400;
   // Hög fps: byggnader upp till 5 gånger längre bort (men aldrig bortom terrängens siktavstånd)
   const bNear = q.bRadius * autoM.bld, bb = bBoost();
   const bRad = bb > 1 ? Math.max(bNear, Math.min(bNear * bb, terrain.viewDistance() * 0.9)) : bNear;
   const bk = bRad / bNear;
-  buildings.update(p, buildingsActive, bk > 1 ? q.bBudget * Math.max(1, bk * bk * 0.5) : q.bBudget, bRad, now, bNear);
-  farLights.update(p, daynight.night, now, terrain.viewDistance(), buildingsActive ? bRad * 0.8 : 0, renderer.domElement.height / 1080);
-  const hdgC = vehicle === car ? car.headingCompass() : vehicle.heading();
-  minimap.update(p, hdgC, speed, Math.max(0, agl), now);
-  if (bigmap.enabled) { bigmap.update(p, hdgC, now); $('bigmapAddr').textContent = address; }
-  updateDayNight(now, p);
+  buildings.update(F, buildingsActive, bk > 1 ? q.bBudget * Math.max(1, bk * bk * 0.5) : q.bBudget, bRad, now, bNear);
+  farLights.update(F, daynight.night, now, terrain.viewDistance(), buildingsActive ? bRad * 0.8 : 0, renderer.domElement.height / 1080);
+  const hdgC = focusPos ? focusHdg : vehicle === car ? car.headingCompass() : vehicle.heading();
+  minimap.update(F, hdgC, speed, Math.max(0, fagl), now);
+  if (bigmap.enabled) { bigmap.update(F, hdgC, now); $('bigmapAddr').textContent = address; }
+  updateDayNight(now, F);
   // Multiplayer: skicka eget läge, rita de andra
   {
     const kind = vehicle === plane ? 'plane' : vehicle === heli ? 'heli' : 'car';
     if (vehicle === car) { mpQ.setFromEuler(mpE.set(car.pitch, car.heading, car.roll, 'YXZ')); mpV.set(car.vx, 0, car.vz); }
     else { mpQ.copy(vehicle.q); mpV.copy(vehicle.vel); }
     mp.tick(ws, now, kind, state !== 'play', p, mpQ, mpV);
-    mp.update(dt, now, camera, p, kind);
+    mp.update(dt, now, camera, F, kind);
     voice.update(camera, (id) => mp.positionOf(id));
     // Riktiga flygplan (adsb.fi) och fartyg (AISStream) i realtid
-    live.update(p, camera, now, dt, daynight.night, (state === 'play' || settings.vehicle === 'train') && !document.hidden);
+    live.update(F, camera, now, dt, daynight.night, (state === 'play' || settings.vehicle === 'train') && !document.hidden);
     // Kartorna: alla spelare. De nära har exakt läge, de långt bort kommer från serverns lista (var 2:a s).
     const list = [];
     for (const o of mp.others.values()) if (!o.hidden && !o.fresh) list.push({ x: o.disp.x, z: o.disp.z, c: mp.colorOf(o.id), name: mp.displayName(o.id) });
@@ -1567,7 +1575,9 @@ const modHost = new ModHost(BASE, {
     get playerId() { return mp.id; },
     get hp() { return myHp; },
     showMsg, setSetting, showBoom,
-    respawn: () => respawn(),
+    respawn: (here) => respawn(here && here.x != null ? here : undefined),
+    live,
+    setFocus(v, hdg) { focusPos = v || null; focusHdg = hdg || 0; },   // null = fordonet igen
     toWorld(lat, lon, alt) { const w = geo.toWorld(lat, lon); return new THREE.Vector3(w.x, alt || 0, w.z); },
     toLatLon(v) { const ll = geo.toLatLon(v.x, v.z); return { lat: ll.lat, lon: ll.lon, alt: v.y }; },
   },
