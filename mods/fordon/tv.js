@@ -376,13 +376,40 @@ export default function (game) {
     if (now - backT < 2000) return;
     backT = now;
     const cx = camera.position.x, cz = camera.position.z;
-    for (const [id, p] of taken) if (Math.hypot(p.x - cx, p.z - cz) > BACK_R) { taken.delete(id); dirty = true; }
-    for (let i = extra.length - 1; i >= 0; i--) if (Math.hypot(extra[i].x - cx, extra[i].z - cz) > GONE_R) { extra.splice(i, 1); dirty = true; }
+    // Bara det servern inte känner till (servern bestämmer annars, utifrån alla spelare)
+    for (const [id, p] of taken) if (!p.srv && Math.hypot(p.x - cx, p.z - cz) > BACK_R) { taken.delete(id); dirty = true; }
+    for (let i = extra.length - 1; i >= 0; i--) if (!extra[i].sid && Math.hypot(extra[i].x - cx, extra[i].z - cz) > GONE_R) { extra.splice(i, 1); dirty = true; }
   }
+
+  // --- Samma för alla spelare: servern håller reda på tagna och lämnade fordon -------------------
+  const addPark = (d) => {
+    if (!pools[d.kind] || extra.some((e) => e.sid === d.sid)) return;
+    if (d.by === game.playerId) { const e = extra.find((x) => x.id === d.lid && !x.sid); if (e) { e.sid = d.sid; return; } }
+    const w = game.toWorld(d.lat, d.lon, 0);
+    extra.push({ id: d.sid, sid: d.sid, kind: d.kind, v: (d.v | 0) % pools[d.kind].length, x: w.x, z: w.z, yaw: d.yaw || 0 });
+  };
+  game.on('server', (d) => {
+    if (!d || typeof d !== 'object') return;
+    if (d.t === 'all') {
+      synced = true;
+      for (const id of d.taken || []) taken.set(id, { srv: true });
+      for (const p of d.parks || []) addPark(p);
+    } else if (d.t === 'take') {
+      const p = taken.get(d.id);
+      if (p) p.srv = true; else taken.set(d.id, { srv: true });
+    } else if (d.t === 'free') taken.delete(d.id);
+    else if (d.t === 'park') addPark(d);
+    else if (d.t === 'unpark') { const i = extra.findIndex((e) => e.sid === d.sid); if (i >= 0) extra.splice(i, 1); }
+    else return;
+    dirty = true;
+  });
+  let synced = false;                    // fråga tills servern svarat (anslutningen kan vara på väg upp)
+  const hello = setInterval(() => { if (synced) clearInterval(hello); else game.send({ t: 'hello' }); }, 3000);
+  game.send({ t: 'hello' });
   game.on('frame', () => { const now = performance.now(); tidy(now); draw(now); });
   game.on('rebase', (dx, dz) => {
     for (const v of extra) { v.x -= dx; v.z -= dz; }
-    for (const p of taken.values()) { p.x -= dx; p.z -= dz; }
+    for (const p of taken.values()) if (!p.srv) { p.x -= dx; p.z -= dz; }
     for (const h of dyn) { h.x -= dx; h.z -= dz; }
     dirty = true;
   });
@@ -404,18 +431,24 @@ export default function (game) {
     },
     take(id) {
       const i = extra.findIndex((v) => v.id === id);
-      if (i >= 0) extra.splice(i, 1);
-      else {
+      if (i >= 0) {
+        const [e] = extra.splice(i, 1);
+        if (e.sid) game.send({ t: 'take', id: e.sid });          // ett lämnat fordon: borta för alla
+      } else {
         let at = { x: camera.position.x, z: camera.position.z };
         for (const t of tiles.values()) for (const list of [t.air, t.cars]) if (list) for (const v of list) if (v.id === id) { const o = geo.tileOrigin(Z, t.tx, t.ty); at = { x: o.x + v.lx, z: o.z + v.lz }; }
         taken.set(id, at);
+        const ll = game.toLatLon(new THREE.Vector3(at.x, 0, at.z));
+        game.send({ t: 'take', id, lat: ll.lat, lon: ll.lon });
       }
       dirty = true;
     },
     park(kind, x, z, yaw, variant) {
       if (!pools[kind]) return null;
-      const id = 'x' + nextExtra++;
-      extra.push({ id, kind, v: (variant | 0) % pools[kind].length, x, z, yaw: yaw || 0 });
+      const id = 'x' + nextExtra++, v = (variant | 0) % pools[kind].length;
+      extra.push({ id, kind, v, x, z, yaw: yaw || 0 });
+      const ll = game.toLatLon(new THREE.Vector3(x, 0, z));
+      game.send({ t: 'park', lid: id, kind, v, lat: ll.lat, lon: ll.lon, yaw: yaw || 0 });
       dirty = true;
       return id;
     },
@@ -437,6 +470,6 @@ export default function (game) {
 
   return {
     api,
-    stop() { if (game.setCarSpec) game.setCarSpec(null); for (const p of allPools()) p.dispose(); tiles.clear(); dyn.clear(); },
+    stop() { clearInterval(hello); if (game.setCarSpec) game.setCarSpec(null); for (const p of allPools()) p.dispose(); tiles.clear(); dyn.clear(); },
   };
 }
