@@ -49,13 +49,15 @@
   #gyroDot { position:absolute; width:26px; height:26px; margin:-13px 0 0 -13px; border-radius:50%; background:var(--blue); left:50%; top:50%; box-shadow:0 0 12px #2a7fff; }
   #dz { position:absolute; left:50%; top:50%; border-radius:50%; border:1px dashed #fff4; transform: translate(-50%,-50%); }
   #info { font-size: 13px; color: var(--dim); text-align:center; font-variant-numeric: tabular-nums; }
-  /* Gir (helikopterns pedaler): vågrätt reglage som fjädrar tillbaka till mitten */
+  /* Sidled (helikopter): vågrätt reglage som fjädrar tillbaka till mitten. Svängen sker genom att luta mobilen. */
   #yawWrap { width: min(100%, 320px); }
   #yaw { position:relative; height:52px; border-radius:16px; background:var(--panel); border:2px solid var(--line); overflow:hidden; touch-action:none; }
   #yawFill { position:absolute; top:0; bottom:0; left:50%; width:0; background: linear-gradient(90deg, #2a7fff, #1b5bc0); }
   #yawMid { position:absolute; top:0; bottom:0; left:50%; width:2px; background:#fff6; }
   #yawLabel { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:15px; pointer-events:none; }
   body.solo #yaw { background: rgba(22,41,58,0.55); }
+  /* Spela på mobilen: reglaget nere till höger, vid högra tummen, så att mitten är fri */
+  body.solo #yawWrap { position:absolute; right: calc(84px + 24vh + env(safe-area-inset-right)); bottom: calc(10px + env(safe-area-inset-bottom)); width: min(22vw, 190px); }
   #hudMini { font-size: 15px; font-weight:600; text-align:center; font-variant-numeric: tabular-nums; }
   #sensorErr { background: #4a1518; border:1px solid var(--red); color:#ffd7d8; border-radius:12px; padding:10px 12px; font-size:14px; max-width: 340px; }
 
@@ -185,7 +187,7 @@
     <div id="sensorErr" class="hidden"></div>
     <div id="gyroBox"><div id="dz"></div><div id="gyroDot"></div></div>
     <div id="yawWrap" class="hidden">
-      <div id="yaw"><div id="yawFill"></div><div id="yawMid"></div><div id="yawLabel">◀ Gir ▶</div></div>
+      <div id="yaw"><div id="yawFill"></div><div id="yawMid"></div><div id="yawLabel">◀ Sidled ▶</div></div>
     </div>
     <div id="hudMini"></div>
     <div id="info">Håll mobilen liggande som en ratt</div>

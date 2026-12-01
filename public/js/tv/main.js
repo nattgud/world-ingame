@@ -229,6 +229,7 @@ function toggleBigMap(show) {
   bigmap.setEnabled(show);
   $('bigmapBox').classList.toggle('hidden', !show);
 }
+$('bigmapZoom').addEventListener('click', (e) => { e.stopPropagation(); const z = e.target.dataset.z; if (z) bigmap.zoomBy(+z); });
 $('bigmapBox').addEventListener('wheel', (e) => { e.preventDefault(); bigmap.zoomBy(e.deltaY > 0 ? 1.25 : 0.8); }, { passive: false });
 $('bigmapBox').addEventListener('click', () => toggleBigMap(false));
 const hud = new Hud();
@@ -655,6 +656,8 @@ function readInput(dt) {
     input.throttle = vehicle === plane ? Math.max(0, remote.throttle) : (stale ? 0 : remote.throttle);
     input.brake = stale ? 0 : remote.brake;
     input.yaw = stale ? 0 : remote.yaw;
+    // Helikoptern med mobilen: luta som en ratt = sväng, det vågräta reglaget = förflyttning i sidled
+    if (vehicle === heli) { const r = input.roll; input.roll = input.yaw; input.yaw = r; }
   }
 }
 

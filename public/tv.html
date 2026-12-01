@@ -51,6 +51,8 @@
   /* Minikarta nere till höger */
   #bigmapBox { position: fixed; inset: 0; z-index: 30; background: #dfe6d8; }
   #bigmapBox.hidden { display: none; }
+  #bigmapZoom { position: absolute; right: 90px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 10px; }
+  #bigmapZoom button { width: 56px; height: 56px; border-radius: 14px; border: 0; background: rgba(13,27,38,0.85); color: #fff; font: 700 30px system-ui, sans-serif; touch-action: manipulation; }
   #bigmap { width: 100%; height: 100%; display: block; }
   #bigmapBar { position: absolute; left: 0; right: 0; top: 0; padding: 1.2vh 2vw; font: 600 2.2vh system-ui, sans-serif; color: #fff;
     background: linear-gradient(#000a, #0000); text-shadow: 0 0.2vh 0.5vh #000; display: flex; gap: 1vw; align-items: baseline; }
@@ -143,7 +145,8 @@
 
 <canvas class="hud" id="minimap"></canvas>
 <div id="bigmapBox" class="hidden"><canvas id="bigmap"></canvas>
-  <div id="bigmapBar">🗺 Karta · <span id="bigmapAddr"></span><span class="k">M / Esc stäng · + / − eller scrollhjul zoomar</span></div></div>
+  <div id="bigmapBar">🗺 Karta · <span id="bigmapAddr"></span><span class="k">M / Esc stäng · + / − eller scrollhjul zoomar</span></div>
+  <div id="bigmapZoom"><button data-z="0.67">+</button><button data-z="1.5">−</button></div></div>
 <div class="hud" id="fps"></div>
 <div class="hud" id="debug"></div>
 

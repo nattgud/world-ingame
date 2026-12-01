@@ -243,7 +243,7 @@
     }
   }
 
-  // Gir (helikopter): vågrätt reglage, −1 = vänster, +1 = höger, fjädrar tillbaka till mitten
+  // Sidled (helikopter): vågrätt reglage, −1 = vänster, +1 = höger, fjädrar tillbaka till mitten
   var yaw = 0, yawTouch = null, yawEl = $('yaw');
   function yawFromEvent(e) {
     var r = yawEl.getBoundingClientRect();
@@ -255,7 +255,7 @@
     var f = $('yawFill');
     if (yaw >= 0) { f.style.left = '50%'; f.style.width = (yaw * 50) + '%'; }
     else { f.style.left = (50 + yaw * 50) + '%'; f.style.width = (-yaw * 50) + '%'; }
-    $('yawLabel').textContent = yaw > 0 ? 'Gir ▶ ' + Math.round(yaw * 100) + '%' : yaw < 0 ? Math.round(-yaw * 100) + '% ◀ Gir' : '◀ Gir ▶';
+    $('yawLabel').textContent = yaw > 0 ? 'Sidled ▶ ' + Math.round(yaw * 100) + '%' : yaw < 0 ? Math.round(-yaw * 100) + '% ◀ Sidled' : '◀ Sidled ▶';
   }
   yawEl.addEventListener('pointerdown', function (e) { yawTouch = e.pointerId; try { yawEl.setPointerCapture(e.pointerId); } catch (x) { } yawFromEvent(e); });
   yawEl.addEventListener('pointermove', function (e) { if (e.pointerId === yawTouch) yawFromEvent(e); });
