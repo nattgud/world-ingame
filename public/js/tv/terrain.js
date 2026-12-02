@@ -1242,8 +1242,8 @@ export class Terrain {
   // för ritningen och fysiken. b: en bro ur bridgeList, (ox, oz): rutans hörn i världen.
   bridgeRamps(b, ox, oz) {
     const n = b.x.length;
-    // Marken som bilen kör på (finaste höjddatan); saknas den byggs chunken om när den kommit (fineHeight)
-    const g = (i) => this.fineHeight(ox + b.x[i], oz + b.z[i]);
+    // Den ursprungliga marken (sänkningen under når aldrig ändarna); saknas finaste höjddatan byggs chunken om
+    const g = (i) => this.origHeight(ox + b.x[i], oz + b.z[i]);
     // En ände som sitter på en annan bro (crossBridges) får den brons höjd (hA/hB), inte markens
     return { gA: b.attA ? null : g(0), gB: b.attB ? null : g(n - 1) };
   }
@@ -1407,9 +1407,13 @@ export class Terrain {
       if (!src) continue;
       b.hA = src.hA; b.hB = src.hB; b.bumps = src.bumps; b.cut = src.cut; b.attA = src.attA; b.attB = src.attB;
     }
+    const pc = this._deckCoarse;
+    this._deckCoarse = false;
     for (const b of list) b.ramp = this.bridgeRamps(b, o.x, o.z);   // för grupperade däck (deckH)
+    const coarse = this._deckCoarse;
+    this._deckCoarse = pc || coarse;
     bridgeGroups(list);
-    this.bridgeListCache.set(k, { raw, owners, list });
+    if (!coarse) this.bridgeListCache.set(k, { raw, owners, list });   // grova ändhöjder: räknas om nästa gång
     if (this.bridgeListCache.size > 200) this.bridgeListCache.delete(this.bridgeListCache.keys().next().value);
     return list;
   }
@@ -2201,6 +2205,7 @@ export class Terrain {
     for (const J of jobs) { J.gA = this.origHeight(J.E[0], J.E[1]); J.gB = this.origHeight(J.E[2], J.E[3]); }
     const rawEnds = [];
     for (const l of new Set(br.map((q) => q[5]))) rawEnds.push([o14.x + l[1] * sc, o14.z + l[2] * sc], [o14.x + l[l.length - 2] * sc, o14.z + l[l.length - 1] * sc]);
+    const ends = rawEnds.concat(jobs.flatMap((J) => [[J.E[0], J.E[1]], [J.E[2], J.E[3]]])), mc = S / this.nearRes();
     const hl = jobs.length ? d.h.slice() : null;
     for (const { cx, cz, ux, uz, Lh, W, T, h1, h2, c, E, gA, gB } of jobs) {
       if (gA == null || gB == null) { d.needDeck = true; continue; }
@@ -2210,10 +2215,11 @@ export class Terrain {
       const Wr = Math.PI * dd / (2 * UNDER_SLOPE);
       // Smalare än alla broars ändar (OSM-ändarna, innanför de förlängda: oberoende av vad som hunnit laddas)
       // som ligger längs sänkningen – marken där bilen kör upp på bron sänks aldrig
+      // Marginalen räknar med markens trianglar (S / nearRes, ~20 m): en sänkt punkt drar ner hela triangeln
       let Wt = W;
-      for (const P of rawEnds) {
+      for (const P of ends) {
         const px = P[0] - cx, pz = P[1] - cz;
-        if (Math.abs(px * ux + pz * uz) < Lh + Wr + T) Wt = Math.min(Wt, Math.abs(px * uz - pz * ux) - T - 2);
+        if (Math.abs(px * ux + pz * uz) < Lh + Wr + T + mc) Wt = Math.min(Wt, Math.abs(px * uz - pz * ux) - T - 2 - mc);
       }
       if (Wt <= 0) continue;
       const R = Lh + Wr + Wt + T;
@@ -2224,6 +2230,17 @@ export class Terrain {
         const e = Math.abs(px * ux + pz * uz) - Lh, lat = Math.abs(px * uz - pz * ux);
         const f = e <= 0 ? 1 : e < Wr ? 0.5 + 0.5 * Math.cos(Math.PI * e / Wr) : 0, wd = lat <= Wt ? 1 : 1 - (lat - Wt) / T;
         if (f > 0 && wd > 0) { const k = j * N + i; d.h[k] = Math.min(d.h[k], hl[k] - dd * f * wd * wd * (3 - 2 * wd)); changed = true; }
+      }
+    }
+    // Runt varje broände (där bilen kör upp på bron) gäller alltid den ursprungliga marken: alla hörn i
+    // trianglarna där (mc · 1,5) – inga gropar eller trappsteg vid övergången
+    if (changed) for (const P of ends) {
+      const R = 1.5 * mc, i0 = Math.max(0, Math.floor((P[0] - R - o.x) / cell)), i1 = Math.min(N - 1, Math.ceil((P[0] + R - o.x) / cell));
+      const j0 = Math.max(0, Math.floor((P[1] - R - o.z) / cell)), j1 = Math.min(N - 1, Math.ceil((P[1] + R - o.z) / cell));
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+        const r = Math.hypot(o.x + i * cell - P[0], o.z + j * cell - P[1]);
+        if (r >= R) continue;
+        d.h[j * N + i] = orig[j * N + i];
       }
     }
     // Däcket okänt (broarnas vägrutor laddas): gör om om en stund (högst 10 gånger)
