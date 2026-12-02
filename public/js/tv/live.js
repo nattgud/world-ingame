@@ -14,7 +14,7 @@
  */
 import * as THREE from '../../lib/three/three.module.js';
 import { geo, lonToX, latToY } from './geo.js';
-import { makePlane, makeHeli, makeAirliner, makeShip, SHIP_SIZE, makeTrainCar, TRAIN_CAR } from './models.js';
+import { makePlane, makeHeli, makeAirliner, makeShip, SHIP_SIZE, makeTrainCar, TRAIN_CAR, TRAIN_LOOKS, trainLook } from './models.js';
 
 const AIR_MS = 5000, SHIP_MS = 15000, TRAIN_MS = 5000;
 const TRAIN_NUDGE = 0.15;    // tågets fart ändras högst så mycket (andel) för att komma ikapp rapporten
@@ -90,8 +90,7 @@ export class LiveTraffic {
     // Modeller (delas av alla plan/fartyg av samma sort)
     this.protos = { jet: makeAirliner(), ga: makePlane(), heli: makeHeli() };
     for (const k of Object.keys(SHIP_SIZE)) this.protos['ship_' + k] = makeShip(k);
-    this.protos.trainFront = makeTrainCar(true);
-    this.protos.trainMid = makeTrainCar(false);
+    this.trainProtos = {};                             // färg -> [front, mellanvagn] (görs när de behövs)
     this.mats = [];
     for (const p of Object.values(this.protos)) p.traverse((o) => { if (o.material && !this.mats.includes(o.material)) this.mats.push(o.material); });
     for (const m of this.mats) m.fog = true;
@@ -173,11 +172,18 @@ export class LiveTraffic {
       const r = brg * Math.PI / 180, bx = Math.sin(r), bz = -Math.cos(r);
       const rt = now - lag - age;                     // när rapporten gjordes (vår klocka)
       let o = this.trains.get(key);
+      const isNew = !o;
       if (!o) {
         let h = 0; for (const c of String(key)) h = (h * 31 + c.charCodeAt(0)) | 0;
         o = { X: 0, Y: 0, dir: { x: bx, z: bz }, v, rv: v, rt, a: 0, err: 0, cars: 3 + (Math.abs(h) % 4), group: null, shown: false, len: TRAIN_CAR, y: null, fresh: true };
         this.trains.set(key, o);
-      } else if (Math.abs(rt - o.rt) > 1000) {
+      }
+      // Namnet (operatören) kan komma först i en senare rapport: tåget får då rätt färger
+      if (kind && kind !== o.kind) {
+        o.kind = kind;
+        if (o.group && o.look !== trainLook(kind)) { this.group.remove(o.group); o.group = null; o.shown = false; }
+      }
+      if (!isNew && Math.abs(rt - o.rt) > 1000) {
         // Ny rapport: accelerationen sedan förra (rimliga gränser för ett tåg)
         const dts = (rt - o.rt) / 1000;
         if (dts > 0 && !o.odd && Math.abs(v - this.trainSpeed(o, rt)) > 4 + 1.5 * dts) { o.odd = true; o.seen = now; continue; }
@@ -315,8 +321,10 @@ export class LiveTraffic {
       if (hd > TRAIN_RANGE || !s2) { if (o.group) o.group.visible = false; o.shown = false; continue; }
       if (!o.group) {
         o.group = new THREE.Group();
+        const lk = o.look = trainLook(o.kind);
+        const pr = this.trainProtos[lk] || (this.trainProtos[lk] = [makeTrainCar(true, TRAIN_LOOKS[lk]), makeTrainCar(false, TRAIN_LOOKS[lk])]);
         for (let i = 0; i < o.cars; i++) {
-          const m = (i === 0 || i === o.cars - 1 ? this.protos.trainFront : this.protos.trainMid).clone();
+          const m = (i === 0 || i === o.cars - 1 ? pr[0] : pr[1]).clone();
           m.rotation.order = 'YXZ';
           o.group.add(m);
         }

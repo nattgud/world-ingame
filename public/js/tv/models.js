@@ -425,12 +425,24 @@ export function makeShip(kind) {
 }
 
 // Tågvagn (motorvagnståg): 25 m lång, origo på rälsen mitt under vagnen, fronten åt −z.
-// front = förarhytt med sluttande nos (vänds för sista vagnen), annars mellanvagn.
+// front = förarhytt med sluttande nos (vänds för sista vagnen), annars mellanvagn. look = färger (TRAIN_LOOKS).
 export const TRAIN_CAR = 25;
-export function makeTrainCar(front) {
+// Färger efter tågets namn/operatör (Trafikverkets produkt): korg, rand och nederkant
+export const TRAIN_LOOKS = {
+  oresund: { body: [0.56, 0.58, 0.6], stripe: [0.4, 0.42, 0.45], bottom: [0.3, 0.31, 0.33] },
+  paga:    { body: [0.42, 0.28, 0.58], stripe: [0.2, 0.3, 0.68], bottom: [0.25, 0.17, 0.38] },
+  krosa:   { body: [0.86, 0.87, 0.86], stripe: [0.96, 0.78, 0.1], bottom: [0.72, 0.1, 0.1] },
+  sj:      { body: [0.5, 0.51, 0.53], stripe: [0.08, 0.08, 0.09], bottom: [0.08, 0.08, 0.09] },
+  other:   { body: [0.88, 0.89, 0.9], stripe: [0.15, 0.3, 0.6], bottom: null },
+};
+export function trainLook(name) {
+  const n = String(name || '');
+  return /öresund/i.test(n) ? 'oresund' : /påga/i.test(n) ? 'paga' : /krösa/i.test(n) ? 'krosa' : /(^|\W)SJ(\W|$)|snabbtåg/i.test(n) ? 'sj' : 'other';
+}
+export function makeTrainCar(front, look = TRAIN_LOOKS.other) {
   const P = [], C = [];
   const L = TRAIN_CAR - 0.6, W = 3.1, H = 3.9, y0 = 0.95, h = L / 2;
-  const body = [0.88, 0.89, 0.9], glass = [0.1, 0.12, 0.16], dark = [0.16, 0.16, 0.18], stripe = [0.15, 0.3, 0.6], grey = [0.45, 0.46, 0.5];
+  const body = look.body, glass = [0.1, 0.12, 0.16], dark = [0.16, 0.16, 0.18], stripe = look.stripe, grey = [0.45, 0.46, 0.5];
   const nose = front ? 3.2 : 0;
   // Vagnskorg
   box(P, C, W, H, L - nose, 0, y0 + H / 2, nose / 2, body);
@@ -438,6 +450,7 @@ export function makeTrainCar(front) {
   for (const sx of [-1, 1]) {
     box(P, C, 0.06, 1.0, L - nose - 2, sx * (W / 2 + 0.02), y0 + 2.45, nose / 2, glass);
     box(P, C, 0.06, 0.35, L - nose, sx * (W / 2 + 0.02), y0 + 1.25, nose / 2, stripe);
+    if (look.bottom) box(P, C, 0.06, 0.7, L - nose, sx * (W / 2 + 0.02), y0 + 0.35, nose / 2, look.bottom);   // nederkant
     for (const dz of [-h * 0.62, h * 0.62]) box(P, C, 0.07, 2.2, 1.3, sx * (W / 2 + 0.03), y0 + 1.3, dz + nose / 2, grey);   // dörrar
   }
   if (front) {
