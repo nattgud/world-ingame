@@ -1244,8 +1244,48 @@ export class Terrain {
     const n = b.x.length;
     // Den ursprungliga marken (sänkningen under når aldrig ändarna); saknas finaste höjddatan byggs chunken om
     const g = (i) => this.origHeight(ox + b.x[i], oz + b.z[i]);
+    // En bro i flera OSM-bitar i rad (t.ex. Ölandsbron): EN rak linje mellan kedjans ändar på land
+    const xA = ox + b.x[0], zA = oz + b.z[0], xB = ox + b.x[n - 1], zB = oz + b.z[n - 1];
+    const A = this.bridgeChain(xA, zA, xB, zB), B = this.bridgeChain(xB, zB, xA, zA);
+    if (A || B) {
+      const hS = A ? A.h : g(0), hE = B ? B.h : g(n - 1), dA = A ? A.d : 0, tot = dA + b.len + (B ? B.d : 0);
+      return { gA: hS + (hE - hS) * dA / tot, gB: hS + (hE - hS) * (dA + b.len) / tot };
+    }
     // En ände som sitter på en annan bro (crossBridges) får den brons höjd (hA/hB), inte markens
     return { gA: b.attA ? null : g(0), gB: b.attB ? null : g(n - 1) };
+  }
+
+  // Bitar av samma bro som fortsätter från (x, z) (bort från (px, pz)), bro för bro tills kedjan når land.
+  // { d: sträckan från (x, z) till kedjans ände, h: marken där } eller null om ingen bro fortsätter här.
+  bridgeChain(x, z, px, pz) {
+    const sc = geo.tileSize(14) / 4096;
+    let d = 0, h = null, found = false;
+    for (let step = 0; step < 40; step++) {
+      const t = geo.worldToTile(14, x, z);
+      let next = null;
+      for (let dy = -1; dy <= 1 && !next; dy++) for (let dx = -1; dx <= 1 && !next; dx++) {
+        const r = this.roadData.get((t.tx + dx) + '/' + (t.ty + dy));
+        if (!r) continue;
+        const o = geo.tileOrigin(14, t.tx + dx, t.ty + dy);
+        for (const l of r) {
+          if (!(l[0] & 0x200) || l.length < 5) continue;
+          const m = l.length;
+          const sx = o.x + l[1] * sc, sz = o.z + l[2] * sc, ex = o.x + l[m - 2] * sc, ez = o.z + l[m - 1] * sc;
+          const atS = Math.hypot(sx - x, sz - z) < 5, atE = Math.hypot(ex - x, ez - z) < 5;
+          if (!atS && !atE) continue;
+          const fx = atS ? ex : sx, fz = atS ? ez : sz;
+          if (Math.hypot(fx - px, fz - pz) < 5 || Math.hypot(fx - x, fz - z) < 5) continue;   // samma bit / tillbaka
+          let len = 0;
+          for (let k = 1; k + 3 < m; k += 2) len += Math.hypot(l[k + 2] - l[k], l[k + 3] - l[k + 1]) * sc;
+          const X = this.bridgeExt(l, o.x, o.z, sc);
+          next = { fx, fz, len, h: X ? (atS ? X.hB : X.hA) : this.origHeight(fx, fz) };
+          break;
+        }
+      }
+      if (!next) break;
+      found = true; d += next.len; h = next.h; px = x; pz = z; x = next.fx; z = next.fz;
+    }
+    return found && h != null ? { d, h } : null;
   }
 
   bridgeAt(x, z, y) {
@@ -1407,6 +1447,21 @@ export class Terrain {
       if (!src) continue;
       b.hA = src.hA; b.hB = src.hB; b.bumps = src.bumps; b.cut = src.cut; b.attA = src.attA; b.attB = src.attB;
     }
+    // En bro vars båda ändar ligger på en längre bro (samma bro i flera OSM-bitar, t.ex. Ölandsbron) tas
+    // bort: annars ligger flera raka däck med olika lutning omlott (sicksack)
+    const onLine = (c, x, z) => {
+      for (let i = 0; i + 1 < c.x.length; i++) {
+        const ex = c.x[i + 1] - c.x[i], ez = c.z[i + 1] - c.z[i], L2 = ex * ex + ez * ez || 1;
+        const t = Math.max(0, Math.min(1, ((x - c.x[i]) * ex + (z - c.z[i]) * ez) / L2));
+        if (Math.hypot(c.x[i] + ex * t - x, c.z[i] + ez * t - z) < 3) return true;
+      }
+      return false;
+    };
+    for (let i = list.length - 1; i >= 0; i--) {
+      const b = list[i], n = b.x.length;
+      if (list.some((c) => c !== b && (c.len > b.len || (c.len === b.len && list.indexOf(c) < i)) &&
+          onLine(c, b.x[0], b.z[0]) && onLine(c, b.x[n - 1], b.z[n - 1]))) list.splice(i, 1);
+    }
     const pc = this._deckCoarse;
     this._deckCoarse = false;
     for (const b of list) b.ramp = this.bridgeRamps(b, o.x, o.z);   // för grupperade däck (deckH)
@@ -1491,7 +1546,7 @@ export class Terrain {
     const end = (i, j) => {
       const dx = X(i) - X(j), dz = Z(i) - Z(j), L = Math.hypot(dx, dz) || 1, ux = dx / L, uz = dz / L;
       let s = 0, h = this.origHeight(X(i), Z(i));
-      if (h == null) return null;
+      if (h == null) return { e: BRIDGE_IN / sc, ux, uz, h: 0 };   // ingen höjddata ännu: provisoriskt (räknas om när den kommit)
       while (s < BRIDGE_CLIMB) {
         // Lutningen över 4 m (mindre brus än 2 m)
         const h4 = this.origHeight(X(i) + ux * (s + 4), Z(i) + uz * (s + 4));
@@ -1505,7 +1560,10 @@ export class Terrain {
     if (!A || !B) { this._deckCoarse = prev || this._deckCoarse; return null; }
     // Ingen svacka under bron och bara gång-/cykelvägar under: vägen går i markhöjd
     // över en tunnel (en cykeltunnel under en rondell) – ingen bro, vägen ritas som vanligt
-    const flat = this.bridgeIsFlat(l, ox, oz, sc);
+    // Långa broar (över 200 m) är alltid broar: deras grannrutor kan ligga långt bort och aldrig laddas
+    let rawLen = 0;
+    for (let k = 1; k + 3 < l.length; k += 2) rawLen += Math.hypot(l[k + 2] - l[k], l[k + 3] - l[k + 1]) * sc;
+    const flat = rawLen > 200 ? false : this.bridgeIsFlat(l, ox, oz, sc);
     if (flat !== false) {
       const coarse = this._deckCoarse || flat == null;
       this._deckCoarse = prev || coarse;
