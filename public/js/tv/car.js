@@ -225,7 +225,25 @@ export class Car {
       else if (!world.waterAt(ox, oz)) {
         const hv = Math.hypot(this.vx, this.vz);
         // Fronten kör ut i vattnet: bilen går sönder (ingen studs mot stranden)
-        if (hv > 0.5 && world.waterAt(nx + this.vx / hv * 2.2, nz + this.vz / hv * 2.2)) return this.crash('Körde ner i vattnet');
+        if (hv > 0.5 && world.waterAt(nx + this.vx / hv * 2.2, nz + this.vz / hv * 2.2)) {
+          if (!world.bridgeAt || world.bridgeAt(ox, oz) == null) return this.crash('Körde ner i vattnet');
+          // På en bro: räcket tar emot bilen (som en vägg) – den glider längs kanten i stället för att köra ner.
+          // Räckets normal: mot det torra runt bilen (inget torrt = rakt bakåt)
+          let ex = 0, ez = 0;
+          for (let i = 0; i < 8; i++) {
+            const a = i * Math.PI / 4, dx = Math.cos(a), dz = Math.sin(a);
+            if (!world.waterAt(ox + dx * 2.5, oz + dz * 2.5)) { ex += dx; ez += dz; }
+          }
+          const el = Math.hypot(ex, ez);
+          if (el > 0.01) { ex /= el; ez /= el; } else { ex = -this.vx / hv; ez = -this.vz / hv; }
+          const into = -(this.vx * ex + this.vz * ez);
+          if (into > 0) {
+            this.vx += ex * into * 1.3; this.vz += ez * into * 1.3; this.wallHit = Math.max(this.wallHit || 0, into);
+            this.heading = Math.atan2(-this.vx, -this.vz); this.yawRate = 0;      // bilen vrids längs räcket
+          }
+          this.pos.x = ox + this.vx * dt; this.pos.z = oz + this.vz * dt;
+          if (world.waterAt(this.pos.x, this.pos.z)) { this.pos.x = ox; this.pos.z = oz; }
+        }
       }
     }
 

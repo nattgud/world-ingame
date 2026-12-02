@@ -414,6 +414,7 @@ const world = {
     return L > 0.01 ? { x: nx / L, z: nz / L } : null;
   },
   waterAt: (x, z, y = vehicle.pos.y) => terrain.waterAt(x, z) && terrain.bridgeAt(x, z, y) == null,
+  bridgeAt: (x, z, y = vehicle.pos.y) => terrain.bridgeAt(x, z, y),
   normalAt(x, z) {
     const h0 = terrain.heightAt(x, z), hx = terrain.heightAt(x + 1.5, z), hz = terrain.heightAt(x, z + 1.5);
     if (h0 == null || hx == null || hz == null) return null;
