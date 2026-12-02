@@ -1244,48 +1244,86 @@ export class Terrain {
     const n = b.x.length;
     // Den ursprungliga marken (sänkningen under når aldrig ändarna); saknas finaste höjddatan byggs chunken om
     const g = (i) => this.origHeight(ox + b.x[i], oz + b.z[i]);
-    // En bro i flera OSM-bitar i rad (t.ex. Ölandsbron): EN rak linje mellan kedjans ändar på land
+    // En bro i flera OSM-bitar (t.ex. Ölandsbron, bitar i rad eller omlott): alla bitar delar EN rak linje
+    // mellan hela brons två yttersta ändar
     const xA = ox + b.x[0], zA = oz + b.z[0], xB = ox + b.x[n - 1], zB = oz + b.z[n - 1];
-    const A = this.bridgeChain(xA, zA, xB, zB), B = this.bridgeChain(xB, zB, xA, zA);
-    if (A || B) {
-      const hS = A ? A.h : g(0), hE = B ? B.h : g(n - 1), dA = A ? A.d : 0, tot = dA + b.len + (B ? B.d : 0);
-      return { gA: hS + (hE - hS) * dA / tot, gB: hS + (hE - hS) * (dA + b.len) / tot };
+    const S = this.bridgeSystem(xA, zA, xB, zB);
+    if (S) {
+      const ex = S.x1 - S.x0, ez = S.z1 - S.z0, L2 = ex * ex + ez * ez || 1;
+      const at = (x, z) => S.h0 + (S.h1 - S.h0) * Math.max(0, Math.min(1, ((x - S.x0) * ex + (z - S.z0) * ez) / L2));
+      return { gA: at(xA, zA), gB: at(xB, zB) };
     }
     // En ände som sitter på en annan bro (crossBridges) får den brons höjd (hA/hB), inte markens
-    return { gA: b.attA ? null : g(0), gB: b.attB ? null : g(n - 1) };
+    let gA = b.attA ? null : g(0), gB = b.attB ? null : g(n - 1);
+    if (gA != null && gB != null) {   // en ände i vattnet: plant i den andra ändens höjd
+      const wA = this.waterAt(xA, zA), wB = this.waterAt(xB, zB);
+      if (wA && !wB) gA = gB; else if (wB && !wA) gB = gA;
+    }
+    return { gA, gB };
   }
 
-  // Bitar av samma bro som fortsätter från (x, z) (bort från (px, pz)), bro för bro tills kedjan når land.
-  // { d: sträckan från (x, z) till kedjans ände, h: marken där } eller null om ingen bro fortsätter här.
-  bridgeChain(x, z, px, pz) {
-    const sc = geo.tileSize(14) / 4096;
-    let d = 0, h = null, found = false;
-    for (let step = 0; step < 40; step++) {
-      const t = geo.worldToTile(14, x, z);
-      let next = null;
-      for (let dy = -1; dy <= 1 && !next; dy++) for (let dx = -1; dx <= 1 && !next; dx++) {
-        const r = this.roadData.get((t.tx + dx) + '/' + (t.ty + dy));
+  // Alla broar (OSM-linjer) som hänger ihop med bron A–B: en ände ligger på (inom 5 m från) en annan. Ger de två
+  // ändar som ligger längst isär { x0, z0, h0, x1, z1, h1 } eller null om bron är ensam. Höjden är marken där;
+  // en ände i vattnet eller utan höjddata får den andra ändens höjd (aldrig ner till havsytan mitt i bron).
+  bridgeSystem(xA, zA, xB, zB) {
+    // Sparas tills fler vägrutor eller höjdrutor kommit
+    if (!this.sysCache) this.sysCache = new Map();
+    const ck = Math.round(xA) + ',' + Math.round(zA) + ',' + Math.round(xB) + ',' + Math.round(zB), gen = this.roadData.size + ':' + (this.fineGen || 0);
+    const hit = this.sysCache.get(ck);
+    if (hit && hit.gen === gen) return hit.v;
+    const v = this.bridgeSystemCalc(xA, zA, xB, zB);
+    this.sysCache.set(ck, { gen, v });
+    if (this.sysCache.size > 500) this.sysCache.delete(this.sysCache.keys().next().value);
+    return v;
+  }
+
+  bridgeSystemCalc(xA, zA, xB, zB) {
+    const sc = geo.tileSize(14) / 4096, lines = [], seen = new Set();
+    const tilesOf = (x0, z0, x1, z1) => {
+      const a = geo.worldToTile(14, Math.min(x0, x1), Math.min(z0, z1)), b = geo.worldToTile(14, Math.max(x0, x1), Math.max(z0, z1)), out = [];
+      for (let ty = a.ty - 1; ty <= b.ty + 1; ty++) for (let tx = a.tx - 1; tx <= b.tx + 1; tx++) out.push([tx, ty]);
+      return out;
+    };
+    const near = (P, x, z) => {
+      for (let i = 0; i + 1 < P.length; i += 1) {
+        const [ax, az] = P[i], [bx, bz] = P[i + 1] || P[i], ex = bx - ax, ez = bz - az, L2 = ex * ex + ez * ez || 1;
+        const t = Math.max(0, Math.min(1, ((x - ax) * ex + (z - az) * ez) / L2));
+        if (Math.hypot(ax + ex * t - x, az + ez * t - z) < 5) return true;
+      }
+      return false;
+    };
+    const ptsOf = (l, o) => { const P = []; for (let k = 1; k + 1 < l.length; k += 2) P.push([o.x + l[k] * sc, o.z + l[k + 1] * sc]); return P; };
+    const touches = (P, Q) => near(P, Q[0][0], Q[0][1]) || near(P, Q[Q.length - 1][0], Q[Q.length - 1][1]) ||
+      near(Q, P[0][0], P[0][1]) || near(Q, P[P.length - 1][0], P[P.length - 1][1]);
+    const queue = [[[xA, zA], [xB, zB]]];
+    for (let q = 0; q < queue.length && q < 60; q++) {
+      const P = queue[q];
+      let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+      for (const [x, z] of P) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); z0 = Math.min(z0, z); z1 = Math.max(z1, z); }
+      for (const [tx, ty] of tilesOf(x0, z0, x1, z1)) {
+        const r = this.roadData.get(tx + '/' + ty);
         if (!r) continue;
-        const o = geo.tileOrigin(14, t.tx + dx, t.ty + dy);
+        const o = geo.tileOrigin(14, tx, ty);
         for (const l of r) {
-          if (!(l[0] & 0x200) || l.length < 5) continue;
-          const m = l.length;
-          const sx = o.x + l[1] * sc, sz = o.z + l[2] * sc, ex = o.x + l[m - 2] * sc, ez = o.z + l[m - 1] * sc;
-          const atS = Math.hypot(sx - x, sz - z) < 5, atE = Math.hypot(ex - x, ez - z) < 5;
-          if (!atS && !atE) continue;
-          const fx = atS ? ex : sx, fz = atS ? ez : sz;
-          if (Math.hypot(fx - px, fz - pz) < 5 || Math.hypot(fx - x, fz - z) < 5) continue;   // samma bit / tillbaka
-          let len = 0;
-          for (let k = 1; k + 3 < m; k += 2) len += Math.hypot(l[k + 2] - l[k], l[k + 3] - l[k + 1]) * sc;
-          const X = this.bridgeExt(l, o.x, o.z, sc);
-          next = { fx, fz, len, h: X ? (atS ? X.hB : X.hA) : this.origHeight(fx, fz) };
-          break;
+          if (!(l[0] & 0x200) || seen.has(l)) continue;
+          const Q = ptsOf(l, o);
+          if (Q.length < 2 || !touches(P, Q)) continue;
+          seen.add(l); lines.push(Q); queue.push(Q);
         }
       }
-      if (!next) break;
-      found = true; d += next.len; h = next.h; px = x; pz = z; x = next.fx; z = next.fz;
     }
-    return found && h != null ? { d, h } : null;
+    if (lines.length < 2) return null;
+    const E = [];
+    for (const Q of lines) E.push(Q[0], Q[Q.length - 1]);
+    let best = -1, e0 = null, e1 = null;
+    for (let i = 0; i < E.length; i++) for (let j = i + 1; j < E.length; j++) {
+      const d = Math.hypot(E[i][0] - E[j][0], E[i][1] - E[j][1]);
+      if (d > best) { best = d; e0 = E[i]; e1 = E[j]; }
+    }
+    const hOf = (P) => { const h = this.waterAt(P[0], P[1]) ? null : this.origHeight(P[0], P[1]); return h == null || !isFinite(h) ? null : h; };
+    let h0 = hOf(e0), h1 = hOf(e1);
+    if (h0 == null && h1 == null) h0 = h1 = 2; else if (h0 == null) h0 = h1; else if (h1 == null) h1 = h0;
+    return { x0: e0[0], z0: e0[1], h0, x1: e1[0], z1: e1[1], h1 };
   }
 
   bridgeAt(x, z, y) {
