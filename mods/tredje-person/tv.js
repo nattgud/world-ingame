@@ -260,16 +260,21 @@ export default function (game) {
   function enter() {
     const v = game.vehicle, P = me.pos;
     if (me.train) { leaveTrain(); return; }
+    // Det fordon man står närmast (avstånd i förhållande till fordonets storlek) – det egna eller ett parkerat
     const reach = { car: 4, heli: 6, plane: 10 }[game.kind] || 4;
-    if (!game.wrecked && vehSpeed() < 3 && Math.hypot(v.pos.x - P.x, v.pos.z - P.z) < reach + 1.5 && Math.abs(v.pos.y - P.y) < 4) { setOn(false); return; }
+    const dOwn = Math.hypot(v.pos.x - P.x, v.pos.z - P.z) / (reach + 1.5);
+    const own = !game.wrecked && vehSpeed() < 3 && dOwn < 1 && Math.abs(v.pos.y - P.y) < 4;
     const F = fordon();
+    let best = null, bd = own ? dOwn : Infinity;
     if (F) {
-      let best = null, bd = Infinity;
       for (const o of F.parkedNear(P.x, P.z, 14)) {
         const r = o.kind === 'car' ? 4 : o.kind === 'heli' ? 6 : o.kind === 'plane' ? 8 : 14;
-        const d = Math.hypot(o.x - P.x, o.z - P.z);
-        if (d < r && d < bd) { bd = d; best = o; }
+        const d = Math.hypot(o.x - P.x, o.z - P.z) / r;
+        if (d < 1 && d < bd) { bd = d; best = o; }
       }
+    }
+    if (own && !best) { setOn(false); return; }
+    if (F) {
       if (best) {
         // Det gamla fordonet blir parkerat där det står, det nya tas från parkeringen
         if (!game.wrecked) F.park(game.kind === 'plane' ? (game.settings.planeMode === 'slow' ? 'plane' : 'jet') : game.kind, v.pos.x, v.pos.z, vehYaw(), game.kind === 'car' ? F.playerCar : 0);
