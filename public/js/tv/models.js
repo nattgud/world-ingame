@@ -437,7 +437,7 @@ export const TRAIN_LOOKS = {
 };
 export function trainLook(name) {
   const n = String(name || '');
-  return /öresund/i.test(n) ? 'oresund' : /påga/i.test(n) ? 'paga' : /krösa/i.test(n) ? 'krosa' : /(^|\W)SJ(\W|$)|snabbtåg/i.test(n) ? 'sj' : 'other';
+  return /öresund/i.test(n) ? 'oresund' : /påga/i.test(n) ? 'paga' : /krösa/i.test(n) ? 'krosa' : /(^|\W)SJ(\W|$)/.test(n) ? 'sj' : 'other';
 }
 export function makeTrainCar(front, look = TRAIN_LOOKS.other) {
   const P = [], C = [];
