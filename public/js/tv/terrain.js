@@ -27,7 +27,7 @@ const underSlope = (code) => ((code & 15) === 7 ? 0.5 : UNDER_SLOPE);
 const BRIDGE_EXT = 25;
 // Sluttar marken brant ned mot brons ände (höjddatan har bron/dalen bredare än OSM-linjen, eller OSM-linjen
 // slutar för tidigt) flyttas änden ut till där sluttningen börjar: brantare än BRIDGE_DIP, högst BRIDGE_CLIMB m
-const BRIDGE_DIP = 0.06, BRIDGE_CLIMB = 60;
+const BRIDGE_DIP = 0.06, BRIDGE_CLIMB = 60, BRIDGE_IN = 3;
 const FLAT_DIP = 1.2;         // m: så djup svacka under en bro krävs (vatten, en väg i skärning) om inget annat kräver bron
 
 // Delar av vägen l (kod, x0, y0, … i z14-enheter, sc m per enhet) som går genom eller längs skog.
@@ -1238,22 +1238,13 @@ export class Terrain {
     return wait.length ? wait : null;
   }
 
-  // Brodäck under punkten för fysiken: högsta däck som fordonet (på höjden y) är på eller över,
-  // annars null (då gäller marken – man kan köra under bron).
-  // Övergången vid en bros ändar: markens höjd och lutning precis utanför landfästet (samma mark som
-  // bilen kör på fram till bron). Däcket startar där och glider över till sin raka linje. Samma för
-  // ritningen och fysiken. b: en bro ur bridgeList, (ox, oz): rutans hörn i världen.
+  // Brons ändar: markens höjd där (ändarna ligger en bit in i marken). Däcket går rakt mellan dem – samma
+  // för ritningen och fysiken. b: en bro ur bridgeList, (ox, oz): rutans hörn i världen.
   bridgeRamps(b, ox, oz) {
     const n = b.x.length;
-    const endInfo = (i, j) => {
-      const L = Math.hypot(b.x[j] - b.x[i], b.z[j] - b.z[i]) || 1, ux = (b.x[j] - b.x[i]) / L, uz = (b.z[j] - b.z[i]) / L;
-      const g = this.heightAt(ox + b.x[i], oz + b.z[i]), g2 = this.heightAt(ox + b.x[i] - ux * 5, oz + b.z[i] - uz * 5);
-      if (g == null || g2 == null) return null;
-      return { g, k: Math.max(-0.12, Math.min(0.12, (g - g2) / 5)) };
-    };
-    // En ände som sitter på en annan bro (crossBridges) har ingen övergång från marken
-    const A = b.attA ? null : endInfo(0, 1), B = b.attB ? null : endInfo(n - 1, n - 2);
-    return { r: Math.min(18, b.len * 0.3), gA: A ? A.g : null, kA: A ? A.k : 0, gB: B ? B.g : null, kB: B ? B.k : 0 };
+    const g = (i) => this.heightAt(ox + b.x[i], oz + b.z[i]);
+    // En ände som sitter på en annan bro (crossBridges) får den brons höjd (hA/hB), inte markens
+    return { gA: b.attA ? null : g(0), gB: b.attB ? null : g(n - 1) };
   }
 
   bridgeAt(x, z, y) {
@@ -1282,7 +1273,7 @@ export class Terrain {
         }
         const hw = bridgeHalfWidth(l[0]), R = this.bridgeRamps(br, o.x, o.z);
         list.push({ x: bx, z: bz, s: bs, len, hA, hB, hw, minx: minx - hw, maxx: maxx + hw, minz: minz - hw, maxz: maxz + hw,
-          gA: R.gA, kA: R.kA, rA: R.r, gB: R.gB, kB: R.kB, rB: R.r, bumps: br.bumps });
+          gA: R.gA, gB: R.gB, bumps: br.bumps });
       }
       const groups = new Set();
       for (const br of this.bridgeList(t.tx, t.ty)) if (br.group) groups.add(br.group);
@@ -1503,7 +1494,7 @@ export class Terrain {
         const h2 = this.fineHeight(X(i) + ux * (s + 2), Z(i) + uz * (s + 2));
         s += 2; h = Math.max(h, h2 == null ? h : h2);
       }
-      return { e: s / sc, ux, uz, h };
+      return { e: (s + BRIDGE_IN) / sc, ux, uz, h };   // änden en bit in i marken: ingen glipa
     };
     const A = end(0, 1), B = end(n - 1, n - 2);
     if (!A || !B) { this._deckCoarse = prev || this._deckCoarse; return null; }

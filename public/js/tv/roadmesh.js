@@ -231,14 +231,8 @@ function addBridge(B, pts, code, ends, hAt, size, onRoad, DT, uvAt, deckBelow) {
   const top = c === 8 ? BALLAST : c === 7 ? DECK_PATH : roadColor(c);
   const nrm = normals(pts);
   const bumps = ends.bumps || null;
-  // Samma höjd som fysiken (bridgeDeckAt): rak linje, lyft vid korsningar och mjuk övergång vid ändarna
-  const R = ends.ramp;
-  const dk = (s) => {
-    let h = ends[0] + (ends[1] - ends[0]) * s / total + LIFT + deckBump(bumps, s);
-    if (R && R.gA != null && s < R.r) { const w = smooth(s / R.r); h = (R.gA + R.kA * s) * (1 - w) + h * w; }
-    if (R && R.gB != null && total - s < R.r) { const u = total - s, w = smooth(u / R.r); h = (R.gB + R.kB * u) * (1 - w) + h * w; }
-    return h;
-  };
+  // Samma höjd som fysiken (bridgeDeckAt): rak linje mellan ändarna (marken där) och lyft vid korsningar
+  const dk = (s) => straightDeck(ends[0], ends[1], ends.ramp, total, s, bumps);
   let nextPillar = PILLAR_EVERY / 2;
   for (let k = 0; k + 1 < P; k++) {
     const ax = pts[k * 3], az = pts[k * 3 + 1], sa = pts[k * 3 + 2], bx = pts[k * 3 + 3], bz = pts[k * 3 + 4], sb = pts[k * 3 + 5];
@@ -295,9 +289,7 @@ function addBridge(B, pts, code, ends, hAt, size, onRoad, DT, uvAt, deckBelow) {
 }
 
 // Däckhöjd för en bro vid en punkt (för fysiken). b: { x, z (Float32Array), s, len, hA, hB, hw }
-// Bortom brons ändar finns inget däck (där gäller marken). Vid ändarna (b.rA/b.rB meter in) går däcket
-// mjukt över från markens höjd och lutning (b.gA/b.kA, b.gB/b.kB – samma mark som fysiken kör på) till
-// brons raka linje: ingen kant och ingen vinkelknyck, så bilen hoppar inte vid landfästena.
+// Bortom brons ändar finns inget däck (där gäller marken).
 // Hur långt in från däckets kant (m) den senaste träffen i bridgeDeckAt låg
 export let deckEdge = 0;
 export function bridgeDeckAt(b, x, z) {
@@ -314,13 +306,16 @@ export function bridgeDeckAt(b, x, z) {
   }
   if (best == null) return null;
   const s = best, len = b.len || 1;
-  let h = b.hA + (b.hB - b.hA) * s / len + LIFT + deckBump(b.bumps, s);
-  if (b.gA != null && s < b.rA) { const w = smooth(s / b.rA); h = (b.gA + b.kA * s) * (1 - w) + h * w; }
-  if (b.gB != null && len - s < b.rB) { const u = len - s, w = smooth(u / b.rB); h = (b.gB + b.kB * u) * (1 - w) + h * w; }
   deckEdge = b.hw - Math.sqrt(bd);
-  return h;
+  return straightDeck(b.hA, b.hB, b, len, s, b.bumps) - LIFT;   // som marken: utan ritningens lyft (ingen kant vid ändarna)
 }
-const smooth = (t) => t * t * (3 - 2 * t);
+// Däckets höjd s m in på bron: en rak linje mellan ändarna. Ändarna ligger en bit in i marken (bridgeExtCalc)
+// och får markens höjd där (R.gA/R.gB, samma mark som vägen och fysiken), så det blir varken glipa eller knyck.
+// Lyft bara där bron korsar något (bumps).
+export function straightDeck(hA, hB, R, len, s, bumps) {
+  const a = R && R.gA != null ? R.gA : hA, b = R && R.gB != null ? R.gB : hB;
+  return a + (b - a) * s / (len || 1) + LIFT + deckBump(bumps, s);
+}
 
 export function bridgeHalfWidth(code) { return deckWidth(code) / 2; }
 
@@ -587,11 +582,7 @@ const GROUP_CELLS = 60000;
 const groupCache = new Map();   // signatur → grupp (samma broar i samma höjd: räknas inte om)
 
 const deckH = (b, s) => {
-  const len = b.len || 1, R = b.ramp;
-  let h = b.hA + (b.hB - b.hA) * s / len + LIFT + deckBump(b.bumps, s);
-  if (R && R.gA != null && s < R.r) { const w = smooth(s / R.r); h = (R.gA + R.kA * s) * (1 - w) + h * w; }
-  if (R && R.gB != null && len - s < R.r) { const u = len - s, w = smooth(u / R.r); h = (R.gB + R.kB * u) * (1 - w) + h * w; }
-  return h;
+  return straightDeck(b.hA, b.hB, b.ramp, b.len, s, b.bumps);
 };
 
 // Avstånd in i däcket (m, > 0 = på däcket, raka ändar) och båglängden där
