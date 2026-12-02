@@ -1,7 +1,7 @@
 {
   "id": "tredje-person",
   "namn": "Tredje person",
-  "version": "1.9.3",
+  "version": "1.10.0",
   "beskrivning": "Kliv ur fordonet (F eller ðŸšª) och gÃ¥, spring och hoppa. Kliv in i parkerade bilar, flygplan och helikoptrar, hoppa pÃ¥ tÃ¥g som stÃ¥r still. Hoppa ur flygplanet och dra fallskÃ¤rmen med Mellanslag. Vapen: pistol, bazooka och granater (1/2/3, Q eller ðŸ”„ byter) â€“ raketer och granater sprÃ¤nger hus och fordon. Servern avgÃ¶r trÃ¤ffarna.",
   "ikon": "ðŸš¶",
   "api": 1,

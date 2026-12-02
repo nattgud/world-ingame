@@ -869,7 +869,11 @@ export default function (game) {
     if (!d || typeof d !== 'object') return;
     if (d.t === 'j') joy = { x: Math.max(-1, Math.min(1, +d.x || 0)), y: Math.max(-1, Math.min(1, +d.y || 0)), t: performance.now() };
     else if (d.t === 'f') { if (me.on) enter(); else exitVehicle(); }
-    else if (d.t === 'shoot') fire();
+    else if (d.t === 'look' && me.on) {                       // mobilens siktesyta: pixlar fingret dragits
+      me.camYaw -= (+d.dx || 0) * 0.006;
+      me.pitch = Math.max(-1.2, Math.min(0.9, me.pitch - (+d.dy || 0) * 0.006));
+    }
+    else if (d.t === 'shoot') fire(game.renderer ? aimPoint() : undefined);   // mot hårkorset, även uppåt/nedåt
     else if (d.t === 'weapon') setWeapon(me.gun + 1);
     else if (d.t === 'jump') jumpReq = true;
   });

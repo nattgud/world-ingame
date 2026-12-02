@@ -70,6 +70,8 @@ if (SOLO && EMBEDDED) { settings.quality = 'medium'; settings.view = '6'; }
 // Smart-TV/TV-boxar (webbläsaren i TV:n): börja på Medel – den automatiska kvaliteten höjer om det finns marginal
 const TV_BOX = /SmartTV|SMART-TV|Tizen|Web0S|webOS|CrKey|AFT|BRAVIA|Android TV|GoogleTV|HbbTV|NetCast|Viera|Roku|PhilipsTV|VIDAA/i.test(navigator.userAgent);
 if (TV_BOX && !SOLO) settings.quality = 'medium';
+// Mobiler, plattor och TV-boxar: gatubelysning, fasader (fönster, dörrar) och skyltar sparas in först
+const LOWDEV = TV_BOX || EMBEDDED || /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
 try { Object.assign(settings, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch (e) { /* ignorera */ }
 document.body.dataset.veh = settings.vehicle;      // rätt HUD för fordonet redan från start (hud.js håller den aktuell)
 // Tidigare standardstartpunkter byts mot den nya – egna val behålls
@@ -86,8 +88,10 @@ const autoOn = () => settings.autoq !== '0';
 // finns marginal en längre stund höjs den igen (aldrig över den valda kvalitetsnivån). Stegen är
 // ordnade så att det som kostar mest och syns minst sparas först:
 //   1  ljusen långt bort glesare och kortare, kortare övertoningar mellan kartrutor
-//   2  träd på kortare avstånd                3  extremsikten högt upp halverad, enklare texturfiltrering
-//   4  byggnader på kortare avstånd           5  upplösning 85 %
+//      (mobil/TV-box: även gatubelysning, fasadernas fönster och dörrar samt skyltar – de börjar här)
+//   2  träd på kortare avstånd, släta fasader, inga skyltar
+//   3  extremsikten högt upp halverad, enklare texturfiltrering
+//   4  byggnader på kortare avstånd           5  upplösning 85 %, ingen gatubelysning
 //   6  siktavstånd 70 %                       7  inga ljus långt bort, inga träd, inga övertoningar
 //   8  grövre terräng, byggnader på halva avståndet
 //   9  upplösning 70 %                        10 upplösning 55 %, siktavstånd 50 %
@@ -100,7 +104,10 @@ const autoOn = () => settings.autoq !== '0';
 const AUTO_MAX = 13;
 const auto = { level: 0, buf: [], lastEval: 0, settleUntil: 0, upWait: 10000, goodSince: 0, raisedAt: 0, playSince: 0, base: 1000 / 60, minMed: 1e9 };
 function autoMods(L) {
-  const m = { far: 1, keep: 1, fade: 1, tree: 1, ext: 1, aniso: 16, bld: 1, res: 1, view: 1, lods: false, treeOff: false, water: true, fine: true, lead: 1, bdetail: true };
+  const m = { far: 1, keep: 1, fade: 1, tree: 1, ext: 1, aniso: 16, bld: 1, res: 1, view: 1, lods: false, treeOff: false, water: true, fine: true, lead: 1, bdetail: true, lamps: true, facade: true, signs: true };
+  // Dyrt men syns lite: på svaga enheter borta redan i steg 1, annars fasader/skyltar i steg 2 och lyktor i steg 5
+  if (L >= (LOWDEV ? 1 : 2)) { m.facade = false; m.signs = false; }
+  if (L >= (LOWDEV ? 1 : 5)) m.lamps = false;
   if (L >= 1) { m.far = 0.6; m.keep = 0.6; m.fade = 0.4; }
   if (L >= 2) { m.tree = 0.6; m.fine = false; }
   if (L >= 3) { m.ext = 0.5; m.aniso = 4; }
@@ -144,6 +151,9 @@ function setAutoLevel(L, now) {
   }
   farLights.setQuality(autoM.far, autoM.keep);
   buildings.setDetail(autoM.bdetail);
+  buildings.wallMat.userData.uFacade.value = autoM.facade ? 1 : 0;
+  buildings.signMat.visible = signs.group.visible = autoM.signs;
+  lights.group.visible = autoM.lamps;
   cloudQuality();
   terrain.matWater.visible = autoM.water;
 }
@@ -354,8 +364,8 @@ function updateDayNight(now, p) {
       blob.material.opacity = 0.35 * (1 - daynight.night * 0.6);
     }
   }
-  lights.update(p, daynight.night, now);
-  signs.update(p, now);
+  if (autoM.lamps) lights.update(p, daynight.night, now);
+  if (autoM.signs) signs.update(p, now);
   // Billyktor: lyser upp marken framför bilen (i markens shader, headlight.js)
   const hl = vehicle === car && daynight.night > 0.4 && state === 'play';
   headlightUniforms.uHead.value = hl ? Math.min(1, (daynight.night - 0.4) / 0.3) : 0;
@@ -1782,6 +1792,7 @@ try {
   const sa = JSON.parse(localStorage.getItem(SETTINGS_KEY + 'Auto') || 'null');
   if (sa && sa.q === settings.quality && sa.a === settings.autoq && sa.L > 0) { auto.level = Math.max(0, Math.min(AUTO_MAX, sa.L - 1)); autoM = autoMods(auto.level); }
 } catch (e) { /* ignorera */ }
+if (LOWDEV && autoOn()) auto.level = Math.max(auto.level, 1);   // mobil/TV-box: börja utan lyktor, fasader och skyltar
 applyQuality();
 setAutoLevel(auto.level, performance.now());
 setOrigin();

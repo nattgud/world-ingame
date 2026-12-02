@@ -150,17 +150,19 @@ function makeAtlas(aniso) {
 export function facadeMaterial(aniso) {
   const mat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, map: makeAtlas(aniso) });
   mat.userData.uNight = { value: 0 };
+  mat.userData.uFacade = { value: 1 };            // 0 = släta väggar (inga fönster/dörrar): billigare på svaga enheter
   mat.onBeforeCompile = (sh) => {
     sh.uniforms.uNight = mat.userData.uNight;
+    sh.uniforms.uFacade = mat.userData.uFacade;
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\nattribute vec2 wt;\nvarying vec2 vWt;\nvarying vec3 vWp;')
       .replace('#include <fog_vertex>', '#include <fog_vertex>\nvWt = wt;\nvWp = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform float uNight;\nvarying vec2 vWt;\nvarying vec3 vWp;')
+      .replace('#include <common>', '#include <common>\nuniform float uNight;\nuniform float uFacade;\nvarying vec2 vWt;\nvarying vec3 vWp;')
       .replace('#include <map_fragment>', `
         float wType = floor(vWt.x + 0.5);
         vec4 wTex = vec4(1.0);
-        if (wType > 0.5) {
+        if (wType > 0.5 && uFacade > 0.5) {
           float ci = wType - 1.0;
           vec2 cellO = vec2(mod(ci, 8.0), floor(ci / 8.0));
           vec2 f = wType < ${FIRST_DOOR - 0.5} ? fract(vMapUv) : clamp(vMapUv, 0.0, 1.0);

@@ -318,7 +318,8 @@ export class Terrain {
       this.buildChunk(d, job.res, job.lvl, job.conf);
       n++;
     }
-    for (let a = 0; this.texReady.length && (a < 1 || (a < 4 && work.ok())); a++) this.activateTexture(...this.texReady.shift());
+    // En ny textur per bildruta: uppladdningen sker när den ritas och räknas inte av work.ok()
+    if (this.texReady.length) this.activateTexture(...this.texReady.shift());
     if (n || this.visDirty) this.updateVisibility();
     // Frigör texturer som laddats klart men inte längre används
     if (now - (this.lastTexGc || 0) > 3000) {
@@ -1986,15 +1987,28 @@ export class Terrain {
       if (--left > 0 || this.textures.get(key) !== t) return;
       finish();
     };
-    const finish = () => {
-      const tex = new THREE.CanvasTexture(cv);
+    // Klar bild: görs om till en ImageBitmap i bakgrunden (redan vänd), så att uppladdningen till grafikkortet
+    // blir en snabb kopiering i stället för att läsa tillbaka en stor canvas mitt i en bildruta. Bitmappen
+    // släpps när den laddats upp, och canvasen direkt – mindre minne i mobilen.
+    const make = (src, flip) => {
+      const tex = new THREE.Texture(src);
+      tex.flipY = flip;
       tex.anisotropy = this.cfg.aniso;
       tex.generateMipmaps = true;
       tex.minFilter = THREE.LinearMipmapLinearFilter;
       tex.magFilter = THREE.LinearFilter;
       tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+      if (src.close) tex.onUpdate = () => { src.close(); tex.onUpdate = null; };
       tex.needsUpdate = true;
       this.finishTexture(key, t, tex);
+    };
+    const finish = () => {
+      if (typeof createImageBitmap !== 'function') { make(cv, true); return; }
+      createImageBitmap(cv, { imageOrientation: 'flipY' }).then((bm) => {
+        cv.width = cv.height = 0;
+        if (this.textures.get(key) !== t) { bm.close(); return; }
+        make(bm, false);
+      }, () => make(cv, true));
     };
     t.queued = true;
     const s = geo.tileSize(iz), p = this.lastPos;
