@@ -605,7 +605,8 @@ export function bridgeGroups(list) {
     for (let i = 0; i < b.x.length; i++) { x0 = Math.min(x0, b.x[i]); x1 = Math.max(x1, b.x[i]); z0 = Math.min(z0, b.z[i]); z1 = Math.max(z1, b.z[i]); }
     return [x0 - b.hw, x1 + b.hw, z0 - b.hw, z1 + b.hw];
   });
-  // Vilka däck rör vid varandra i samma höjd (prov längs kanterna och mitten var 2:a m)
+  // Vilka däck rör vid eller ligger intill varandra (glipa upp till GROUP_CLOSE, t.ex. två körbanor) i samma
+  // höjd (prov längs kanterna och mitten var 2:a m)
   const par = list.map((_, i) => i), root = (i) => (par[i] === i ? i : (par[i] = root(par[i])));
   const tmp = {};
   for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
@@ -618,7 +619,7 @@ export function bridgeGroups(list) {
       const ex = A.x[k + 1] - A.x[k], ez = A.z[k + 1] - A.z[k], el = Math.hypot(ex, ez) || 1;
       const f = Math.min(1, (s - A.s[k]) / ((A.s[k + 1] - A.s[k]) || 1));
       const cx = A.x[k] + ex * f, cz = A.z[k] + ez * f, nx = -ez / el, nz = ex / el;
-      for (const o of [0, A.hw, -A.hw]) {
+      for (const o of [0, A.hw, -A.hw, A.hw + GROUP_CLOSE, -A.hw - GROUP_CLOSE]) {
         const px = cx + nx * o, pz = cz + nz * o;
         if (px < c[0] - 0.5 || px > c[1] + 0.5 || pz < c[2] - 0.5 || pz > c[3] + 0.5) continue;
         deckField(C, px, pz, tmp);

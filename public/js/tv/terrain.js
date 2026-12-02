@@ -2198,7 +2198,9 @@ export class Terrain {
     // ändarna (bridgeExt, en bit in i marken) – på samma yta som bilen kör på (meshHeight, efter utjämningen).
     // I sidled aldrig ut till brons ändar: där ligger däcket på marken, som inte får sänkas.
     // Alla däck räknas innan något sänks (de får inte påverka varandra); varje ruta får det djupaste kravet
-    for (const J of jobs) { J.gA = this.meshHeight(J.E[0], J.E[1]); J.gB = this.meshHeight(J.E[2], J.E[3]); }
+    for (const J of jobs) { J.gA = this.origHeight(J.E[0], J.E[1]); J.gB = this.origHeight(J.E[2], J.E[3]); }
+    const rawEnds = [];
+    for (const l of new Set(br.map((q) => q[5]))) rawEnds.push([o14.x + l[1] * sc, o14.z + l[2] * sc], [o14.x + l[l.length - 2] * sc, o14.z + l[l.length - 1] * sc]);
     const hl = jobs.length ? d.h.slice() : null;
     for (const { cx, cz, ux, uz, Lh, W, T, h1, h2, c, E, gA, gB } of jobs) {
       if (gA == null || gB == null) { d.needDeck = true; continue; }
@@ -2206,10 +2208,11 @@ export class Terrain {
       const dd = (h1 + h2) / 2 + UNDER_CLEAR[c] + 0.6 - (gA + (gB - gA) * et);
       if (dd <= 0) continue;
       const Wr = Math.PI * dd / (2 * UNDER_SLOPE);
-      // Smalare än alla broändar som ligger längs sänkningen
+      // Smalare än alla broars ändar (OSM-ändarna, innanför de förlängda: oberoende av vad som hunnit laddas)
+      // som ligger längs sänkningen – marken där bilen kör upp på bron sänks aldrig
       let Wt = W;
-      for (const K of jobs) for (let q = 0; q < 4; q += 2) {
-        const px = K.E[q] - cx, pz = K.E[q + 1] - cz;
+      for (const P of rawEnds) {
+        const px = P[0] - cx, pz = P[1] - cz;
         if (Math.abs(px * ux + pz * uz) < Lh + Wr + T) Wt = Math.min(Wt, Math.abs(px * uz - pz * ux) - T - 2);
       }
       if (Wt <= 0) continue;
