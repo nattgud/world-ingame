@@ -27,7 +27,7 @@ const underSlope = (code) => ((code & 15) === 7 ? 0.5 : UNDER_SLOPE);
 const BRIDGE_EXT = 25;
 // Sluttar marken brant ned mot brons ände (höjddatan har bron/dalen bredare än OSM-linjen, eller OSM-linjen
 // slutar för tidigt) flyttas änden ut till där sluttningen börjar: brantare än BRIDGE_DIP, högst BRIDGE_CLIMB m
-const BRIDGE_DIP = 0.06, BRIDGE_CLIMB = 60, BRIDGE_IN = 3;
+const BRIDGE_DIP = 0.03, BRIDGE_CLIMB = 60, BRIDGE_IN = 3;
 const FLAT_DIP = 1.2;         // m: så djup svacka under en bro krävs (vatten, en väg i skärning) om inget annat kräver bron
 
 // Delar av vägen l (kod, x0, y0, … i z14-enheter, sc m per enhet) som går genom eller längs skog.
@@ -1486,13 +1486,13 @@ export class Terrain {
     const foot = (l[0] & 15) === 7, slope = underSlope(l[0]);
     const end = (i, j) => {
       const dx = X(i) - X(j), dz = Z(i) - Z(j), L = Math.hypot(dx, dz) || 1, ux = dx / L, uz = dz / L;
-      let s = 0, h = this.fineHeight(X(i), Z(i));
+      let s = 0, h = this.origHeight(X(i), Z(i));
       if (h == null) return null;
       while (s < BRIDGE_CLIMB) {
         // Lutningen över 4 m (mindre brus än 2 m)
-        const h4 = this.fineHeight(X(i) + ux * (s + 4), Z(i) + uz * (s + 4));
+        const h4 = this.origHeight(X(i) + ux * (s + 4), Z(i) + uz * (s + 4));
         if (h4 == null || h4 - h < 4 * BRIDGE_DIP) break;
-        const h2 = this.fineHeight(X(i) + ux * (s + 2), Z(i) + uz * (s + 2));
+        const h2 = this.origHeight(X(i) + ux * (s + 2), Z(i) + uz * (s + 2));
         s += 2; h = Math.max(h, h2 == null ? h : h2);
       }
       return { e: (s + BRIDGE_IN) / sc, ux, uz, h };   // änden en bit in i marken: ingen glipa
@@ -1827,6 +1827,17 @@ export class Terrain {
     this._deckCoarse = true;
     if (this._deckMiss) this._deckMiss.add('h' + MAX_Z + '/' + t.tx + '/' + t.ty);
     return this.heightAt(x, z);
+  }
+
+  // Den ursprungliga marken (före sänkningen under broar, levelUnder) – som fineHeight. Brons ändar räknas
+  // på den så att de inte flyttas när vägen under sänks (och sänkningen hålls borta från ändarna)
+  origHeight(x, z) {
+    const t = geo.worldToTile(MAX_Z, x, z), d = this.data.get(MAX_Z + '/' + t.tx + '/' + t.ty);
+    if (d && d.state === 'ok' && !d.synthetic) {
+      const v = d.h0 ? Object.assign(Object.create(d), { h: d.h0 }) : d;
+      return sampleTri(v, Math.min(d.G - 1, this.nearRes()), t.u, t.v);
+    }
+    return this.fineHeight(x, z);
   }
 
   // Marken som bilen kör på (som fineHeight, men utan sidoeffekter), eller null om finaste höjdrutan saknas
