@@ -1522,7 +1522,8 @@ export class Terrain {
     // vid landfästet, inte under bron)
     const X0 = ox + l[1] * sc, Z0 = oz + l[2] * sc, X1 = ox + l[m - 2] * sc, Z1 = oz + l[m - 1] * sc;
     let U = this.underRoads(l2, ox, oz, sc, X0, Z0, X1, Z1);
-    for (let round = 0; round < 2 && U.list.length; round++) {
+    // Ingen förlängning längre: däcket är rakt och vägen under sänks i stället (levelUnder)
+    for (let round = 0; round < 0 && U.list.length; round++) {
       let needA = 0, needB = 0;
       for (const u of U.list) {
         const a = u.h - (hA + (hB - hA) * u.s / (U.len || 1));
@@ -1827,6 +1828,12 @@ export class Terrain {
     return this.heightAt(x, z);
   }
 
+  // Marken som bilen kör på (som fineHeight, men utan sidoeffekter), eller null om finaste höjdrutan saknas
+  meshHeight(x, z) {
+    const t = geo.worldToTile(MAX_Z, x, z), d = this.data.get(MAX_Z + '/' + t.tx + '/' + t.ty);
+    return d && d.state === 'ok' && !d.synthetic ? sampleTri(d, Math.min(d.G - 1, this.nearRes()), t.u, t.v) : null;
+  }
+
   // Marken eller bron under fordonet
   surfaceAt(x, z, y) {
     let g = this.heightAt(x, z);
@@ -2114,13 +2121,20 @@ export class Terrain {
     if (d.z !== MAX_Z || !d.h) return false;
     const rk = (d.tx >> 1) + '/' + (d.ty >> 1), r = this.roadData.get(rk);
     if (!r) return false;
-    d.leveled = true;
+    // Från originalhöjderna varje gång (görs om när bron under/över blivit känd)
+    if (!d.leveled || !d.h0) { d.h0 = d.h.slice(); d.deckTry = 0; } else d.h.set(d.h0);
+    d.leveled = true; d.needDeck = false;
     const N = d.G, o = geo.tileOrigin(MAX_Z, d.tx, d.ty), S = geo.tileSize(MAX_Z), cell = S / (N - 1);
     const o14 = geo.tileOrigin(14, d.tx >> 1, d.ty >> 1), sc = geo.tileSize(14) / 4096;
-    const orig = d.h.slice();
+    const orig = d.h0;
     const sample = (x, z) => {
       const u = (x - o.x) / S, v = (z - o.z) / S;
-      if (u < 0 || u > 1 || v < 0 || v > 1) return this.heightAt(x, z);
+      if (u < 0 || u > 1 || v < 0 || v > 1) {
+        const t = geo.worldToTile(MAX_Z, x, z), n = this.data.get(MAX_Z + '/' + t.tx + '/' + t.ty);
+        if (!n || n.state !== 'ok' || n.synthetic || !n.h) return null;
+        const H = n.h0 || n.h, G = n.G, gx = t.u * (G - 1), gy = t.v * (G - 1), ii = Math.min(G - 2, Math.floor(gx)), jj = Math.min(G - 2, Math.floor(gy)), aa = gx - ii, bb = gy - jj, kk = jj * G + ii;
+        return (H[kk] * (1 - aa) + H[kk + 1] * aa) * (1 - bb) + (H[kk + G] * (1 - aa) + H[kk + G + 1] * aa) * bb;
+      }
       const fx = u * (N - 1), fy = v * (N - 1), i = Math.min(N - 2, Math.floor(fx)), j = Math.min(N - 2, Math.floor(fy)), a = fx - i, b = fy - j, k = j * N + i;
       return (orig[k] * (1 - a) + orig[k + 1] * a) * (1 - b) + (orig[k + N] * (1 - a) + orig[k + N + 1] * a) * b;
     };
@@ -2128,16 +2142,17 @@ export class Terrain {
       const out = [];
       for (const l of r) {
         if (!pred(l[0])) continue;
-        for (let k = 1; k + 3 < l.length; k += 2) out.push([o14.x + l[k] * sc, o14.z + l[k + 1] * sc, o14.x + l[k + 2] * sc, o14.z + l[k + 3] * sc, l[0]]);
+        for (let k = 1; k + 3 < l.length; k += 2) out.push([o14.x + l[k] * sc, o14.z + l[k + 1] * sc, o14.x + l[k + 2] * sc, o14.z + l[k + 3] * sc, l[0], l]);
       }
       return out;
     };
-    const M = 60;   // marginal runt höjdrutan
+    const M = 220;  // marginal runt höjdrutan (sänkningens ramper är långa)
     const inTile = (ax, az, bx, bz) => Math.max(ax, bx) > o.x - M && Math.min(ax, bx) < o.x + S + M && Math.max(az, bz) > o.z - M && Math.min(az, bz) < o.z + S + M;
     const br = segs((c) => (c & 0x200) !== 0).filter((q) => inTile(q[0], q[1], q[2], q[3]));
     if (!br.length) return false;
     const un = segs((c) => !(c & 0x200) && UNDER_CLEAR[c & 15] != null).filter((q) => inTile(q[0], q[1], q[2], q[3]));
     let changed = false;
+    const jobs = [];
     for (const B of br) for (const U of un) {
       const ex = B[2] - B[0], ez = B[3] - B[1], fx = U[2] - U[0], fz = U[3] - U[1], den = ex * fz - ez * fx;
       if (!den) continue;
@@ -2149,7 +2164,9 @@ export class Terrain {
       // Längs vägen: brons bredd (snett) + 8 m på var sida. I sidled: vägens bredd + 1,5 rutor, sedan toning.
       const Lh = bridgeHalfWidth(B[4]) / sin + 8, W = roadWidth(U[4]) / 2 + 1.5 * cell, T = 1.5 * cell;
       const h1 = sample(cx - ux * Lh, cz - uz * Lh), h2 = sample(cx + ux * Lh, cz + uz * Lh);
-      if (h1 == null || h2 == null) continue;
+      if (h1 == null || h2 == null) { d.needDeck = true; continue; }   // grannrutan har inte kommit: görs om
+      const X = this.bridgeExt(B[5], o14.x, o14.z, sc), L2 = X && X.l ? X.l : B[5], m2 = L2.length;
+      jobs.push({ cx, cz, ux, uz, Lh, W, T, h1, h2, c: U[4] & 15, E: [o14.x + L2[1] * sc, o14.z + L2[2] * sc, o14.x + L2[m2 - 2] * sc, o14.z + L2[m2 - 1] * sc] });
       const R = Lh + W + T;
       const i0 = Math.max(0, Math.floor((cx - R - o.x) / cell)), i1 = Math.min(N - 1, Math.ceil((cx + R - o.x) / cell));
       const j0 = Math.max(0, Math.floor((cz - R - o.z) / cell)), j1 = Math.min(N - 1, Math.ceil((cz + R - o.z) / cell));
@@ -2163,6 +2180,42 @@ export class Terrain {
         d.h[k] += (want - d.h[k]) * wt * wt * (3 - 2 * wt);
         changed = true;
       }
+    }
+    // Vägen under sänks så att den får fri höjd under brons raka däck: platt under bron, sedan cosinusramper
+    // med högst UNDER_SLOPE lutning. Däcket räknas som fysiken och ritningen gör: rakt mellan marken vid
+    // ändarna (bridgeExt, en bit in i marken) – på samma yta som bilen kör på (meshHeight, efter utjämningen).
+    // I sidled aldrig ut till brons ändar: där ligger däcket på marken, som inte får sänkas.
+    // Alla däck räknas innan något sänks (de får inte påverka varandra); varje ruta får det djupaste kravet
+    for (const J of jobs) { J.gA = this.meshHeight(J.E[0], J.E[1]); J.gB = this.meshHeight(J.E[2], J.E[3]); }
+    const hl = jobs.length ? d.h.slice() : null;
+    for (const { cx, cz, ux, uz, Lh, W, T, h1, h2, c, E, gA, gB } of jobs) {
+      if (gA == null || gB == null) { d.needDeck = true; continue; }
+      const EL = Math.hypot(E[2] - E[0], E[3] - E[1]) || 1, et = Math.max(0, Math.min(1, ((cx - E[0]) * (E[2] - E[0]) + (cz - E[1]) * (E[3] - E[1])) / (EL * EL)));
+      const dd = (h1 + h2) / 2 + UNDER_CLEAR[c] + 0.6 - (gA + (gB - gA) * et);
+      if (dd <= 0) continue;
+      const Wr = Math.PI * dd / (2 * UNDER_SLOPE);
+      // Smalare än alla broändar som ligger längs sänkningen
+      let Wt = W;
+      for (const K of jobs) for (let q = 0; q < 4; q += 2) {
+        const px = K.E[q] - cx, pz = K.E[q + 1] - cz;
+        if (Math.abs(px * ux + pz * uz) < Lh + Wr + T) Wt = Math.min(Wt, Math.abs(px * uz - pz * ux) - T - 2);
+      }
+      if (Wt <= 0) continue;
+      const R = Lh + Wr + Wt + T;
+      const i0 = Math.max(0, Math.floor((cx - R - o.x) / cell)), i1 = Math.min(N - 1, Math.ceil((cx + R - o.x) / cell));
+      const j0 = Math.max(0, Math.floor((cz - R - o.z) / cell)), j1 = Math.min(N - 1, Math.ceil((cz + R - o.z) / cell));
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+        const px = o.x + i * cell - cx, pz = o.z + j * cell - cz;
+        const e = Math.abs(px * ux + pz * uz) - Lh, lat = Math.abs(px * uz - pz * ux);
+        const f = e <= 0 ? 1 : e < Wr ? 0.5 + 0.5 * Math.cos(Math.PI * e / Wr) : 0, wd = lat <= Wt ? 1 : 1 - (lat - Wt) / T;
+        if (f > 0 && wd > 0) { const k = j * N + i; d.h[k] = Math.min(d.h[k], hl[k] - dd * f * wd * wd * (3 - 2 * wd)); changed = true; }
+      }
+    }
+    // Däcket okänt (broarnas vägrutor laddas): gör om om en stund (högst 10 gånger)
+    if (d.needDeck && (d.deckTry = (d.deckTry || 0) + 1) <= 10) {
+      setTimeout(() => {
+        if (d.leveled && d.state === 'ok' && this.levelUnder(d)) { this.stitch(d); const ch = this.chunks.get(d.key); if (ch) ch.dirty = true; }
+      }, 2000);
     }
     if (changed) {
       let mn = 1e9, mx = -1e9;

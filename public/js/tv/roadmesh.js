@@ -319,18 +319,11 @@ export function straightDeck(hA, hB, R, len, s, bumps) {
 
 export function bridgeHalfWidth(code) { return deckWidth(code) / 2; }
 
-// Broar som korsar varandra. Höjddatan saknar broar, och varje däck går rakt mellan sina landfästen –
-// där två broar korsar varandra kan däcken därför hamna i samma höjd (de går in i varandra).
-// - Samma layer (OSM) = samma nivå: en vägkorsning på bron, inget görs.
-// - Annars ska det vara CROSS_CLEAR meter mellan däcken. Den övre bron (högre layer) lyfts och den undre
-//   sänks (inte närmare marken än GROUND_CLEAR), båda mjukt: en platå vid korsningen och cosinusformade
-//   sluttningar, helst högst SLOPE lutning. Räcker det inte lyfts den övre brantare och den undre sänks
-//   brantare och närmare marken (högst SLOPE_MAX).
+// Broar som börjar på andra broar (ändarna får den brons höjd) och korsningar. Däcken lyfts eller sänks aldrig
+// (broarna är raka); vid korsningar och vägar under läggs bara markörer (a = 0) så att inga pelare hamnar där.
 // list: [{ x, z, s (punkter och båglängd, m), len, hA, hB, code }], groundAt(x, z): marken (samma koordinater).
-// Broarna får bumps: [{ s, a (m, + lyft / − sänkning), plat, w0, w1 }]
-const CROSS_CLEAR = 6.5, CROSS_END = 20, SLOPE = 0.07, SLOPE_MAX = 0.14, GROUND_CLEAR = 4.5, GROUND_MIN = 1;
+const CROSS_END = 20;
 export function crossBridges(list, groundAt) {
-  const lin = (b, s) => b.hA + (b.hB - b.hA) * s / (b.len || 1);
   const box = list.map((b) => {
     let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
     for (let i = 0; i < b.x.length; i++) { x0 = Math.min(x0, b.x[i]); x1 = Math.max(x1, b.x[i]); z0 = Math.min(z0, b.z[i]); z1 = Math.max(z1, b.z[i]); }
@@ -403,32 +396,14 @@ export function crossBridges(list, groundAt) {
       }
     }
   }
-  const at = (b, s) => lin(b, s) + deckBump(b.bumps, s);
-  const room = (b, k) => Math.max(6, Math.min(k.s - k.plat - 3, b.len - k.s - k.plat - 3));
-  const cap = (b, k, sl) => 2 * sl * room(b, k) / Math.PI;           // största höjd med lutningen sl
-  const shape = (b, k) => {
-    // Gångbro: trappor vid ändarna (brant), annars en ramp
-    const foot = (b.code & 15) === 7, mw = foot ? 3 : 6;
-    const W = Math.PI * Math.abs(k.a) / (2 * (foot ? 0.5 : SLOPE));
-    k.w0 = Math.max(mw, Math.min(W, k.s - k.plat - (foot ? 1 : 3))); k.w1 = Math.max(mw, Math.min(W, b.len - k.s - k.plat - (foot ? 1 : 3)));
-  };
-  // Vägar under bron (b.under från terrain.bridgeExt): lyft däcket så att man kan köra under
+  // Vägar under bron (b.under från terrain.bridgeExt)
   for (const B of list) {
     if (!B.under) continue;
     for (const u of B.under) {
-      const need = u.h - at(B, u.s);
-      const k = { s: u.s, a: 0, plat: u.plat, w0: 6, w1: 6 };
-      if (need > 0) { k.a = bumpParts(B.bumps, u.s)[0] + need; shape(B, k); }
-      (B.bumps || (B.bumps = [])).push(k);       // även utan lyft: ingen pelare mitt i vägen
+      // Däcket lyfts aldrig (broarna är raka): vägen under sänks i stället (terrain.levelUnder)
+      (B.bumps || (B.bumps = [])).push({ s: u.s, a: 0, plat: u.plat, w0: 6, w1: 6 });   // ingen pelare mitt i vägen
     }
   }
-  // Lägsta höjden för b vid s med hänsyn till vägarna under (en undre bro får inte sänkas ned på dem)
-  const floorAt = (b, s) => {
-    let f = -Infinity;
-    if (b.under) for (const u of b.under) if (Math.abs(u.s - s) < u.plat + 60) f = Math.max(f, u.h);
-    return f;
-  };
-  const cross = [];
   for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
     const A = list[i], B = list[j], ba = box[i], bb = box[j];
     if (ba[1] < bb[0] || bb[1] < ba[0] || ba[3] < bb[2] || bb[3] < ba[2]) continue;
@@ -454,38 +429,9 @@ export function crossBridges(list, groundAt) {
       const dn = { s: aTop ? sb : sa, a: 0, plat: Math.min(40, bridgeHalfWidth(T.code) / sin + 3), w0: 6, w1: 6 };
       (T.bumps || (T.bumps = [])).push(up);         // även utan lyft: inga pelare ned genom den undre bron
       (U.bumps || (U.bumps = [])).push(dn);
-      const g = groundAt ? groundAt(ax + ex * u, az + ez * u) : null;
-      cross.push({ T, U, up, dn, g: g == null ? -Infinity : g });
     }
   }
-  if (!cross.length) return;
-  // Flera nivåer (en bro över en bro som själv korsar en tredje): räkna om några varv, lägsta först
-  for (let pass = 0; pass < 5; pass++) {
-    let changed = false;
-    cross.sort((p, q) => at(p.U, p.dn.s) - at(q.U, q.dn.s));
-    for (const c of cross) {
-      const { T, U, up, dn } = c;
-      let need = at(U, dn.s) + CROSS_CLEAR - at(T, up.s);
-      if (need <= 0.05) continue;
-      const parts = (b, s) => { const r = bumpParts(b.bumps, s); return r; };
-      const pT = parts(T, up.s), pU = parts(U, dn.s);
-      // 1. Lyft den övre, med svag lutning
-      const add = Math.min(need, Math.max(0, cap(T, up, SLOPE) - pT[0]));
-      need -= add;
-      // 2. Sänk den undre, med svag lutning och inte för nära marken
-      const fl = floorAt(U, dn.s);
-      const sub = Math.min(need, Math.max(0, cap(U, dn, SLOPE) + pU[1]), Math.max(0, at(U, dn.s) - c.g - GROUND_CLEAR), Math.max(0, at(U, dn.s) - fl));
-      need -= sub;
-      // 3. Resten: lyft den övre brantare
-      const more = Math.min(need, Math.max(0, cap(T, up, SLOPE_MAX) - pT[0] - add));
-      need -= more;
-      // 4. Sista utvägen: sänk den undre brantare och ända ned mot marken
-      const sub2 = Math.min(need, Math.max(0, cap(U, dn, SLOPE_MAX) + pU[1] - sub), Math.max(0, at(U, dn.s) - sub - c.g - GROUND_MIN), Math.max(0, at(U, dn.s) - sub - fl));
-      if (add + more > 0.01) { up.a = pT[0] + add + more; shape(T, up); changed = true; }
-      if (sub + sub2 > 0.01) { dn.a = pU[1] - sub - sub2; shape(U, dn); changed = true; }
-    }
-    if (!changed) break;
-  }
+  // Broarna är alltid raka: ingen lyft eller sänkning vid korsningar (markörerna ovan: inga pelare)
 }
 
 // Räcken där broar möts: där en bros räcke skulle stå på en annan bros körbana (en ramp som lämnar en
