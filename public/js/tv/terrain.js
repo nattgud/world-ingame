@@ -1242,7 +1242,8 @@ export class Terrain {
   // för ritningen och fysiken. b: en bro ur bridgeList, (ox, oz): rutans hörn i världen.
   bridgeRamps(b, ox, oz) {
     const n = b.x.length;
-    const g = (i) => this.heightAt(ox + b.x[i], oz + b.z[i]);
+    // Marken som bilen kör på (finaste höjddatan); saknas den byggs chunken om när den kommit (fineHeight)
+    const g = (i) => this.fineHeight(ox + b.x[i], oz + b.z[i]);
     // En ände som sitter på en annan bro (crossBridges) får den brons höjd (hA/hB), inte markens
     return { gA: b.attA ? null : g(0), gB: b.attB ? null : g(n - 1) };
   }
