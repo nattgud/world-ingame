@@ -1,4 +1,4 @@
-# Flyg & kör
+# World Ingame
 
 Flyg och kör var du vill på jorden i 3D, direkt i webbläsaren. Terrängen, flygbilderna och byggnaderna är riktiga.
 Styr med tangentbordet, eller luta mobilen som en ratt och visa spelet på TV:n.
