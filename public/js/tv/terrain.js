@@ -49,7 +49,7 @@ const WAIT_GREEN = [0.4, 0.53, 0.28], WAIT_WATER = [0.33, 0.5, 0.66];   // mark 
 const STREET_MAX_Z = 18;                      // kartan (Lantmäteriet/OSM) finns till z18
 const ROAD_Z = 14;                             // vägarna ritas som egen geometri på chunks från z14 (~2–5 km)
 const MARK_Z = 15;                             // filmarkeringar bara närmast
-const BRIDGE_Z = 14;                           // broar (z13 skulle kräva ~4 gånger fler vägrutor i minnet)
+const BRIDGE_Z = 15;                           // broar bara på närmaste nivån (~1–2 km): i storstäder kostar broarna längre bort för mycket
 const MAX_Z = 15;                             // finaste höjddata (Terrarium) och minsta chunk
 const MIN_Z = 3;
 const BASE_Z = 9;                              // baslagret: grova rutor (~45 km) som alltid fyller hål i marken
@@ -178,6 +178,7 @@ export class Terrain {
     this.texReady.length = 0;
     this.decodeQueue.length = 0;
     this.bridgeJobs.length = 0;
+    this.brPrep = null;
     this.data.clear();
     this.loadQueue.length = 0;
     this.buildQueue.length = 0;
@@ -249,7 +250,7 @@ export class Terrain {
       try {
         if (m) { d.h = m.h; d.water = m.water; d.min = m.min; d.max = m.max; d.G = Math.round(Math.sqrt(m.h.length)); }
         else this.decode(d, img);
-        d.state = 'ok'; d.synthetic = false; d.ver = (d.ver || 0) + 1; d.leveled = false; this.levelUnder(d); this.stitch(d);
+        d.state = 'ok'; d.synthetic = false; d.ver = (d.ver || 0) + 1; d.leveled = false; if (d.z === MAX_Z) this.queueLevel(d); this.stitch(d);
         if (d.z === MAX_Z) this.fineGen = (this.fineGen || 0) + 1;   // grovt uträknade broar räknas om
         const ch = this.chunks.get(d.key);
         if (ch) ch.dirty = true;
@@ -275,6 +276,16 @@ export class Terrain {
       if (!this.runBridgeJob(j)) this.bridgeJobs.unshift(j);    // inte klar: fortsätt nästa bildruta
       heavy++;
     }
+    if (this.levelQ && this.levelQ.size && !heavy && (work.ok() || turn === 2)) {
+      const d = this.levelQ.values().next().value, rx = d.tx >> 1, ry = d.ty >> 1;
+      this.levelQ.delete(d);
+      // Broarnas förlängningar räknas först i kön (prepBridges) – annars görs de här i ett svep
+      if (this.roadData.has(rx + '/' + ry) && !(this.bridgeListCache && this.bridgeListCache.has(rx + '/' + ry))) { this.listQuick(rx, ry); this.levelQ.add(d); }
+      else if (this.data.get(d.key) === d && d.state === 'ok' && !d.synthetic && this.levelUnder(d)) { this.stitch(d); const ch = this.chunks.get(d.key); if (ch) ch.dirty = true; }
+      heavy++;
+    }
+    // Broarnas uträkning för nya vägrutor (förlängning, korsningar, ramper): i små bitar, högst ~3 ms per bildruta
+    if (this.brPrep && this.brPrep.list.length && work.ok()) this.stepBrPrep(performance.now() + 3);
     if (n || this.visDirty) this.updateVisibility();
     // Frigör texturer som laddats klart men inte längre används
     if (now - (this.lastTexGc || 0) > 3000) {
@@ -1224,17 +1235,135 @@ export class Terrain {
 
   // Vägarna (inte broarna) för en chunk byggs i vägtråden; meshen läggs till när svaret kommer (om chunken
   // finns kvar). Utan tråd byggs de direkt.
-  roadJob(mesh, d, res, size, step, marks, lines) {
-    if (this.roadWorker === undefined) {
-      this.roadWorker = null; this.roadJobs = new Map(); this.roadId = 0;
-      try {
-        const w = new Worker(new URL('./roadworker.js' + new URL(import.meta.url).search, import.meta.url), { type: 'module' });
-        w.onmessage = (ev) => this.onRoadGeom(ev.data);
-        w.onerror = () => { this.roadWorker = null; };
-        this.roadWorker = w;
-      } catch (e) { this.roadWorker = null; }
+  startRoadWorker() {
+    if (this.roadWorker !== undefined) return this.roadWorker;
+    this.roadWorker = null; this.roadJobs = new Map(); this.roadId = 0;
+    try {
+      const w = new Worker(new URL('./roadworker.js' + new URL(import.meta.url).search, import.meta.url), { type: 'module' });
+      w.onmessage = (ev) => (ev.data.groups ? this.onGroups(ev.data) : this.onRoadGeom(ev.data));
+      w.onerror = () => { this.roadWorker = null; };
+      this.roadWorker = w;
+    } catch (e) { this.roadWorker = null; }
+    return this.roadWorker;
+  }
+
+  // Brogrupper (sammanhängande däck) räknas i vägtråden – i storstäder tog det upp till 60 ms per vägruta.
+  // Tills svaret kommit ritas broarna var för sig; sedan byggs vägrutans chunkar om med grupperna.
+  // Sätter b.group/b.hw på listan direkt om svaret redan finns.
+  // Vägrutans broar utan tung uträkning: det som finns sparat (även om det är inaktuellt – då räknas det om
+  // i kön och chunkarna byggs om), annars null (köas)
+  listQuick(rx, ry) {
+    const hit = this.bridgeListCache && this.bridgeListCache.get(rx + '/' + ry);
+    if (!hit) { this.prepBridges(rx, ry); return null; }
+    if (!this.listFresh(rx, ry, hit)) this.prepBridges(rx, ry);
+    else if (hit.coarse) this.markCoarse(hit.miss || []);
+    return hit.list;
+  }
+
+  rawFresh(rx, ry) {
+    const r = this.roadData.get(rx + '/' + ry);
+    if (!r) return null;
+    const hit = this.bridgeRawCache && this.bridgeRawCache.get(r);
+    if (!hit || (hit.coarse && !this.stillCoarse(hit))) return null;
+    const NB = [[0, 0], [-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]];
+    for (let i = 0; i < 9; i++) if (this.roadData.get((rx + NB[i][0]) + '/' + (ry + NB[i][1])) !== hit.deps[i]) return null;
+    return hit.list;
+  }
+
+  listFresh(rx, ry, hit) {
+    if (hit.coarse && performance.now() - hit.t >= 1500) return false;
+    if (!hit.raw.length) return this.roadData.get(rx + '/' + ry) === hit.rd && (!hit.rd || this.rawFresh(rx, ry) === hit.raw);
+    if (this.rawFresh(rx, ry) !== hit.raw) return false;
+    return hit.owners.every(([x, y, ref]) => this.rawFresh(x, y) === ref);
+  }
+
+  prepBridges(rx, ry) {
+    if (!this.brPrep) this.brPrep = { list: [], keys: new Set(), cur: null };
+    const k = rx + '/' + ry;
+    if (this.brPrep.keys.has(k)) return;
+    this.brPrep.keys.add(k);
+    this.brPrep.list.push([rx, ry]);
+  }
+
+  *brPrepGen(rx, ry) {
+    const sc = geo.tileSize(14) / 4096;
+    // Förlängningarna (bridgeExt) för alla broar i 5 × 5 rutor (ägarrutorna räknar med sina grannar)
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+      const r = this.roadData.get((rx + dx) + '/' + (ry + dy));
+      if (!r) continue;
+      const on = geo.tileOrigin(14, rx + dx, ry + dy);
+      for (const l of r) if (l[0] & 0x200) { this.bridgeExt(l, on.x, on.z, sc); yield; }
     }
-    if (this.roadWorker) {
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { this.bridgeRaw(rx + dx, ry + dy); yield; }
+    // Brosystemen (bridgeRamps → bridgeSystem, sparas)
+    const o = geo.tileOrigin(14, rx, ry);
+    for (const b of this.bridgeRaw(rx, ry)) { this.bridgeRamps(b, o.x, o.z); yield; }
+    const L = yield* this.bridgeListGen(rx, ry);
+    const k = rx + '/' + ry, h = this.bridgeListCache.get(k);
+    const sig = L.map((b) => b.code + ',' + b.hA.toFixed(1) + ',' + b.hB.toFixed(1) + ',' + b.len.toFixed(0) + ',' + (b.ramp ? b.ramp.gA + ',' + b.ramp.gB : '') + (b.group ? 'g' : '')).join('|');
+    if (h) h.sig = sig;
+    if (this.brPrep.old === sig) return;
+    for (const ch of this.chunks.values()) {
+      if (ch.z < BRIDGE_Z) continue;
+      const sh = ch.z - 14;
+      if ((ch.tx >> sh) + '/' + (ch.ty >> sh) === k) ch.dirty = true;
+    }
+  }
+
+  stepBrPrep(deadline) {
+    const P = this.brPrep, pm = this._deckMiss, pc = this._deckCoarse;
+    this._deckMiss = P.miss || (P.miss = new Set()); this._deckCoarse = false;
+    try {
+      while (performance.now() < deadline) {
+        if (!P.cur) {
+          if (!P.list.length) break;
+          const [rx, ry] = P.list.shift();
+          P.keys.delete(rx + '/' + ry);
+          const h0 = this.bridgeListCache && this.bridgeListCache.get(rx + '/' + ry);
+          if (h0 && this.listFresh(rx, ry, h0)) continue;
+          P.old = h0 ? h0.sig : null;
+          P.cur = this.brPrepGen(rx, ry); P.miss = this._deckMiss = new Set();
+        }
+        if (P.cur.next().done) P.cur = null;
+      }
+    } finally { this._deckMiss = pm; this._deckCoarse = pc; }
+  }
+
+  groupsFor(k, list) {
+    for (const b of list) { b.group = null; b.hw = bridgeHalfWidth(b.code); }
+    if (list.length < 2) return true;
+    const sig = list.map((b) => b.code + ',' + b.x[0].toFixed(1) + ',' + b.z[0].toFixed(1) + ',' + b.len.toFixed(1) + ',' + b.hA.toFixed(2) + ',' + b.hB.toFixed(2) + ',' +
+      (b.bumps ? b.bumps.map((q) => q.s.toFixed(1) + ':' + q.a.toFixed(2)).join(';') : '')).join('|');
+    if (!this.grpRes) { this.grpRes = new Map(); this.grpWait = new Map(); }
+    const hit = this.grpRes.get(sig);
+    if (hit) { for (let i = 0; i < list.length; i++) if (hit.gi[i] >= 0) list[i].group = hit.groups[hit.gi[i]]; return true; }
+    const w = this.startRoadWorker();
+    if (!w) { bridgeGroups(list); return true; }
+    if (!this.grpWait.has(sig)) {
+      this.grpWait.set(sig, k);
+      w.postMessage({ groups: true, sig, list: list.map((b) => ({ code: b.code, x: b.x, z: b.z, s: b.s, len: b.len, hA: b.hA, hB: b.hB, ramp: b.ramp, bumps: b.bumps })) });
+    }
+    return false;
+  }
+
+  onGroups(m) {
+    const k = this.grpWait.get(m.sig);
+    this.grpWait.delete(m.sig);
+    if (m.error) return;
+    this.grpRes.set(m.sig, { gi: m.gi, groups: m.res });
+    if (this.grpRes.size > 300) this.grpRes.delete(this.grpRes.keys().next().value);
+    if (k == null) return;
+    // Vägrutans broar räknas om (nu med grupperna) och chunkarna där byggs om
+    if (this.bridgeListCache) this.bridgeListCache.delete(k);
+    for (const ch of this.chunks.values()) {
+      if (ch.z < BRIDGE_Z) continue;
+      const sh = ch.z - 14;
+      if ((ch.tx >> sh) + '/' + (ch.ty >> sh) === k) ch.dirty = true;
+    }
+  }
+
+  roadJob(mesh, d, res, size, step, marks, lines) {
+    if (this.startRoadWorker()) {
       const id = ++this.roadId;
       this.roadJobs.set(id, { mesh, key: d.key });
       this.roadWorker.postMessage({ id, h: d.h.slice(), G: d.G, res, size, step, marks, lines });
@@ -1301,7 +1430,8 @@ export class Terrain {
           }
         }
       }
-      const bl = nbWait ? [] : this.bridgeList(rx, ry);
+      // Broarna ritas först när deras uträkning gjorts i kön (prepBridges) – annars 50–200 ms i ett svep i en storstad
+      const bl = nbWait ? [] : this.listQuick(rx, ry) || [];
       const groups = new Set();
       for (const b of bl) {
         const ends = [b.hA, b.hB];
@@ -1325,7 +1455,15 @@ export class Terrain {
     if (lines.length) {
       // Samma broar som förra bygget av rutan (t.ex. bara ny flygbild): flytta över dem direkt. Annars
       // byggs de i kön (runBridgeJob) – marken syns direkt och broarna en stund senare.
-      const sig = res + ':' + (d.ver || 0) + ':' + (this.fineGen || 0) + ':' + this.roadData.size + ':' + lines.length + ':' + (ph ? ph.s + ',' + ph.ou + ',' + ph.ov : '-');
+      // Signatur av innehållet (broarna, deras ändhöjder och grupper) – inte globala räknare som ändras hela tiden
+      if (!this._gid) { this._gid = new WeakMap(); this._gn = 0; }
+      const gid = (G) => { let v = this._gid.get(G); if (!v) this._gid.set(G, v = ++this._gn); return v; };
+      let sig = res + ':' + (d.ver || 0) + ':' + (ph ? ph.s + ',' + ph.ou + ',' + ph.ov : '-');
+      for (const L of lines) {
+        if (L.group) { sig += ';G' + gid(L.group) + ',' + L.ox.toFixed(1); continue; }
+        const e = L.ends, r = e.ramp || {};
+        sig += ';' + L.l[0] + ',' + L.l[1] + ',' + L.l[2] + ',' + L.l.length + ',' + e[0] + ',' + e[1] + ',' + r.gA + ',' + r.gB + ',' + (e.grouped ? 1 : 0) + ',' + L.ox.toFixed(1);
+      }
       const old = this.chunks.get(d.key), om = old && old.mesh.userData;
       if (om && om.brSig === sig && om.brMeshes) {
         for (const m of om.brMeshes) { old.mesh.remove(m); if (m.userData.deck) m.material = ph.mat; mesh.add(m); }
@@ -1402,14 +1540,44 @@ export class Terrain {
     if (!this.sysCache) this.sysCache = new Map();
     const ck = Math.round(xA) + ',' + Math.round(zA) + ',' + Math.round(xB) + ',' + Math.round(zB), gen = this.roadData.size + ':' + (this.fineGen || 0);
     const hit = this.sysCache.get(ck);
-    if (hit && hit.gen === gen) return hit.v;
-    const v = this.bridgeSystemCalc(xA, zA, xB, zB);
-    this.sysCache.set(ck, { gen, v });
-    if (this.sysCache.size > 500) this.sysCache.delete(this.sysCache.keys().next().value);
+    // (ny data – vägrutor, höjdrutor – kommer hela tiden under laddningen: räkna om högst varannan sekund)
+    if (hit && (hit.gen === gen || performance.now() - hit.t < 2000)) return hit.v;
+    const mem = [];
+    const v = this.bridgeSystemCalc(xA, zA, xB, zB, mem);
+    // Samma svar för alla broar i systemet (annars räknar varje bro om hela systemet – i en storstad tusentals gånger)
+    const t = performance.now();
+    this.sysCache.set(ck, { gen, v, t });
+    for (const Q of mem) {
+      const a = Q[0], b = Q[Q.length - 1];
+      this.sysCache.set(Math.round(a[0]) + ',' + Math.round(a[1]) + ',' + Math.round(b[0]) + ',' + Math.round(b[1]), { gen, v, t });
+    }
+    while (this.sysCache.size > 3000) this.sysCache.delete(this.sysCache.keys().next().value);
     return v;
   }
 
-  bridgeSystemCalc(xA, zA, xB, zB) {
+  // Vägrutans broar som punktlistor (rutans egna koordinater) med omslutande ruta – räknas en gång per vägruta
+  bridgePts(r) {
+    let c = this._brPts && this._brPts.get(r);
+    if (c) return c;
+    if (!this._brPts) this._brPts = new WeakMap();
+    const sc = geo.tileSize(14) / 4096;
+    c = [];
+    for (const l of r) {
+      if (!(l[0] & 0x200) || l.length < 5) continue;
+      const Q = [];
+      let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+      for (let k = 1; k + 1 < l.length; k += 2) {
+        const x = l[k] * sc, z = l[k + 1] * sc;
+        Q.push([x, z]);
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (z < z0) z0 = z; if (z > z1) z1 = z;
+      }
+      c.push({ l, Q, x0, z0, x1, z1 });
+    }
+    this._brPts.set(r, c);
+    return c;
+  }
+
+  bridgeSystemCalc(xA, zA, xB, zB, mem) {
     const sc = geo.tileSize(14) / 4096, lines = [], seen = new Set();
     const tilesOf = (x0, z0, x1, z1) => {
       const a = geo.worldToTile(14, Math.min(x0, x1), Math.min(z0, z1)), b = geo.worldToTile(14, Math.max(x0, x1), Math.max(z0, z1)), out = [];
@@ -1424,7 +1592,6 @@ export class Terrain {
       }
       return false;
     };
-    const ptsOf = (l, o) => { const P = []; for (let k = 1; k + 1 < l.length; k += 2) P.push([o.x + l[k] * sc, o.z + l[k + 1] * sc]); return P; };
     const touches = (P, Q) => near(P, Q[0][0], Q[0][1]) || near(P, Q[Q.length - 1][0], Q[Q.length - 1][1]) ||
       near(Q, P[0][0], P[0][1]) || near(Q, P[P.length - 1][0], P[P.length - 1][1]);
     const queue = [[[xA, zA], [xB, zB]]];
@@ -1436,14 +1603,17 @@ export class Terrain {
         const r = this.roadData.get(tx + '/' + ty);
         if (!r) continue;
         const o = geo.tileOrigin(14, tx, ty);
-        for (const l of r) {
-          if (!(l[0] & 0x200) || seen.has(l)) continue;
-          const Q = ptsOf(l, o);
-          if (Q.length < 2 || !touches(P, Q)) continue;
-          seen.add(l); lines.push(Q); queue.push(Q);
+        for (const e of this.bridgePts(r)) {
+          if (seen.has(e.l)) continue;
+          // Snabb koll först: ligger brons omslutande ruta alls inom 5 m från den här?
+          if (o.x + e.x0 > x1 + 5 || o.x + e.x1 < x0 - 5 || o.z + e.z0 > z1 + 5 || o.z + e.z1 < z0 - 5) continue;
+          const Q = e.Q.map((p) => [o.x + p[0], o.z + p[1]]);
+          if (!touches(P, Q)) continue;
+          seen.add(e.l); lines.push(Q); queue.push(Q);
         }
       }
     }
+    if (mem) mem.push(...lines);
     if (lines.length < 2) return null;
     const E = [];
     for (const Q of lines) E.push(Q[0], Q[Q.length - 1]);
@@ -1473,8 +1643,10 @@ export class Terrain {
           if ((dx || dy) && !this.roadData.has(nk)) { const p = this.roadCache.get(nk); if (p && !p.done) return null; }
         }
       }
+      const BL = this.listQuick(t.tx, t.ty);
+      if (!BL) return null;                 // räknas i kön (ritas inte heller än)
       const o = geo.tileOrigin(14, t.tx, t.ty), sc = geo.tileSize(14) / 4096, list = [];
-      for (const br of this.bridgeList(t.tx, t.ty)) {
+      for (const br of BL) {
         const l = br.l, hA = br.hA, hB = br.hB, n = br.x.length, bs = br.s, len = br.len;
         const bx = new Float32Array(n), bz = new Float32Array(n);
         let minx = 1e9, maxx = -1e9, minz = 1e9, maxz = -1e9;
@@ -1487,7 +1659,7 @@ export class Terrain {
           gA: R.gA, gB: R.gB, bumps: br.bumps });
       }
       const groups = new Set();
-      for (const br of this.bridgeList(t.tx, t.ty)) if (br.group) groups.add(br.group);
+      for (const br of BL) if (br.group) groups.add(br.group);
       c = { t: now, list, groups: [...groups], ox: o.x, oz: o.z };
       this.bridgeCache.set(k, c);
       if (this.bridgeCache.size > 64) this.bridgeCache.delete(this.bridgeCache.keys().next().value);
@@ -1541,7 +1713,7 @@ export class Terrain {
     const NB = [[0, 0], [-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]];
     const hit = this.bridgeRawCache.get(r);
     if (hit && (!hit.coarse || this.stillCoarse(hit)) && NB.every(([dx, dy], i) => this.roadData.get((rx + dx) + '/' + (ry + dy)) === hit.deps[i])) {
-      if (hit.coarse) this.markCoarse(hit.miss);
+      if (hit.coarse) this.markCoarse(hit.miss || []);
       return hit.list;
     }
     const pm = this._deckMiss;
@@ -1593,12 +1765,24 @@ export class Terrain {
   // den rutans grannar) och kopieras därifrån, så att den har samma höjder i alla rutor den når in i
   // (fysiken frågar rutan under bilen, ritningen rutan under chunken).
   bridgeList(rx, ry) {
+    const g = this.bridgeListGen(rx, ry);
+    let r;
+    while (!(r = g.next()).done);
+    return r.value;
+  }
+
+  // Samma som bridgeList men i bitar (yield mellan broarna) – för kön (stepBrPrep)
+  *bridgeListGen(rx, ry) {
     const raw = this.bridgeRaw(rx, ry);
-    if (!raw.length) return raw;
     const k = rx + '/' + ry;
     if (!this.bridgeListCache) this.bridgeListCache = new Map();
+    if (!raw.length) { this.bridgeListCache.set(k, { raw, owners: [], list: raw, coarse: false, t: 0, rd: this.roadData.get(k) }); return raw; }
     const hit = this.bridgeListCache.get(k);
-    if (hit && hit.raw === raw && hit.owners.every(([x, y, ref]) => this.bridgeRaw(x, y) === ref)) return hit.list;
+    // (grova ändhöjder – finaste höjddatan saknas – sparas också, men räknas om efter 1,5 s)
+    if (hit && hit.raw === raw && (!hit.coarse || performance.now() - hit.t < 1500) && hit.owners.every(([x, y, ref]) => this.bridgeRaw(x, y) === ref)) {
+      if (hit.coarse) this.markCoarse(hit.miss || []);
+      return hit.list;
+    }
     const o = geo.tileOrigin(14, rx, ry), owners = [], list = [];
     for (const b0 of raw) {
       const b = Object.assign({}, b0);
@@ -1616,6 +1800,7 @@ export class Terrain {
         Math.hypot(c.x[c.x.length - 1] + offx - b.x[n - 1], c.z[c.z.length - 1] + offz - b.z[n - 1]) < 3);
       if (!src) continue;
       b.hA = src.hA; b.hB = src.hB; b.bumps = src.bumps; b.cut = src.cut; b.attA = src.attA; b.attB = src.attB;
+      yield;
     }
     // En bro vars båda ändar ligger på en längre bro (samma bro i flera OSM-bitar, t.ex. Ölandsbron) tas
     // bort: annars ligger flera raka däck med olika lutning omlott (sicksack)
@@ -1627,19 +1812,33 @@ export class Terrain {
       }
       return false;
     };
+    // (omslutande rutor först: ändarna måste ligga inom 3 m från c; ursprungsordningen i stället för indexOf)
+    const bx = list.map((c, i) => {
+      let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+      for (let k = 0; k < c.x.length; k++) { x0 = Math.min(x0, c.x[k]); x1 = Math.max(x1, c.x[k]); z0 = Math.min(z0, c.z[k]); z1 = Math.max(z1, c.z[k]); }
+      c._oi = i;
+      return [x0 - 3, x1 + 3, z0 - 3, z1 + 3];
+    });
+    const inB = (c, x, z) => { const q = bx[c._oi]; return x >= q[0] && x <= q[1] && z >= q[2] && z <= q[3]; };
     for (let i = list.length - 1; i >= 0; i--) {
       const b = list[i], n = b.x.length;
-      if (list.some((c) => c !== b && (c.len > b.len || (c.len === b.len && list.indexOf(c) < i)) &&
+      if (list.some((c) => c !== b && (c.len > b.len || (c.len === b.len && c._oi < b._oi)) &&
+          inB(c, b.x[0], b.z[0]) && inB(c, b.x[n - 1], b.z[n - 1]) &&
           onLine(c, b.x[0], b.z[0]) && onLine(c, b.x[n - 1], b.z[n - 1]))) list.splice(i, 1);
     }
+    yield;
     const pc = this._deckCoarse;
-    this._deckCoarse = false;
-    for (const b of list) b.ramp = this.bridgeRamps(b, o.x, o.z);   // för grupperade däck (deckH)
-    const coarse = this._deckCoarse;
+    let coarse = false;
+    for (const b of list) {
+      this._deckCoarse = false;
+      b.ramp = this.bridgeRamps(b, o.x, o.z);   // för grupperade däck (deckH)
+      if (this._deckCoarse) coarse = true;
+      yield;
+    }
     this._deckCoarse = pc || coarse;
-    bridgeGroups(list);
-    if (!coarse) this.bridgeListCache.set(k, { raw, owners, list });   // grova ändhöjder: räknas om nästa gång
-    if (this.bridgeListCache.size > 200) this.bridgeListCache.delete(this.bridgeListCache.keys().next().value);
+    this.groupsFor(k, list);
+    this.bridgeListCache.set(k, { raw, owners, list, coarse, t: performance.now(), miss: coarse && this._deckMiss ? [...this._deckMiss] : null });
+    if (this.bridgeListCache.size > 600) this.bridgeListCache.delete(this.bridgeListCache.keys().next().value);
     return list;
   }
 
@@ -2363,11 +2562,7 @@ export class Terrain {
     const [rx, ry] = k.split('/').map(Number);
     if (v) for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
       const d = this.data.get(MAX_Z + '/' + (rx * 2 + i) + '/' + (ry * 2 + j));
-      if (d && d.state === 'ok' && !d.synthetic && !d.leveled && this.levelUnder(d)) {
-        this.stitch(d);
-        const ch = this.chunks.get(d.key);
-        if (ch) ch.dirty = true;
-      }
+      if (d && d.state === 'ok' && !d.synthetic && !d.leveled) this.queueLevel(d);
     }
   }
 
@@ -2375,6 +2570,9 @@ export class Terrain {
   // bron som en puckel, eller brus, mitt i vägen. Längs vägen under bron blir marken en rak linje mellan
   // markhöjden på var sida om bron, en bit ut i sidled tonas den in mot marken runt omkring.
   // Bara finaste höjdrutan (z15, ryms i en z14-vägruta). true om något ändrades.
+  // Utjämningen (upp till ~30–80 ms i en storstad) görs i update, högst en per bildruta inom budgeten
+  queueLevel(d) { (this.levelQ || (this.levelQ = new Set())).add(d); }
+
   levelUnder(d) {
     if (d.z !== MAX_Z || !d.h) return false;
     const rk = (d.tx >> 1) + '/' + (d.ty >> 1), r = this.roadData.get(rk);
@@ -2411,7 +2609,20 @@ export class Terrain {
     const un = segs((c) => !(c & 0x200) && UNDER_CLEAR[c & 15] != null).filter((q) => inTile(q[0], q[1], q[2], q[3]));
     let changed = false;
     const jobs = [];
-    for (const B of br) for (const U of un) {
+    // Vägsegmenten i ett rutnät (50 m): varje brosegment testas bara mot vägar i samma celler
+    const CS = 50, ug = new Map(), cellsOf = (q, f) => {
+      const i0 = Math.floor(Math.min(q[0], q[2]) / CS), i1 = Math.floor(Math.max(q[0], q[2]) / CS);
+      const j0 = Math.floor(Math.min(q[1], q[3]) / CS), j1 = Math.floor(Math.max(q[1], q[3]) / CS);
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) f(i + ',' + j);
+    };
+    for (const U of un) cellsOf(U, (k) => { const c = ug.get(k); if (c) c.push(U); else ug.set(k, [U]); });
+    const pairs = [];
+    for (const B of br) {
+      const seen = new Set();
+      cellsOf(B, (k) => { const c = ug.get(k); if (c) for (const U of c) if (!seen.has(U)) { seen.add(U); pairs.push(B, U); } });
+    }
+    for (let pi = 0; pi < pairs.length; pi += 2) {
+      const B = pairs[pi], U = pairs[pi + 1];
       const ex = B[2] - B[0], ez = B[3] - B[1], fx = U[2] - U[0], fz = U[3] - U[1], den = ex * fz - ez * fx;
       if (!den) continue;
       const t = ((U[0] - B[0]) * fz - (U[1] - B[1]) * fx) / den, w = ((U[0] - B[0]) * ez - (U[1] - B[1]) * ex) / den;
@@ -2528,9 +2739,7 @@ export class Terrain {
     }
     // Däcket okänt (broarnas vägrutor laddas): gör om om en stund (högst 10 gånger)
     if (d.needDeck && (d.deckTry = (d.deckTry || 0) + 1) <= 10) {
-      setTimeout(() => {
-        if (d.leveled && d.state === 'ok' && this.levelUnder(d)) { this.stitch(d); const ch = this.chunks.get(d.key); if (ch) ch.dirty = true; }
-      }, 2000);
+      setTimeout(() => { if (d.leveled && d.state === 'ok') this.queueLevel(d); }, 2000);
     }
     if (changed) {
       let mn = 1e9, mx = -1e9;

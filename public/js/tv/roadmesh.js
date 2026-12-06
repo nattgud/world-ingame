@@ -323,6 +323,29 @@ export function bridgeHalfWidth(code) { return deckWidth(code) / 2; }
 // (broarna är raka); vid korsningar och vägar under läggs bara markörer (a = 0) så att inga pelare hamnar där.
 // list: [{ x, z, s (punkter och båglängd, m), len, hA, hB, code }], groundAt(x, z): marken (samma koordinater).
 const CROSS_END = 20;
+// Rutnät (C m) över broarnas omslutande rutor (utvidgade m. pad(i)): near(x0, x1, z0, z1, f) anropar f(j) en gång
+// per bro vars ruta ligger i samma celler – i stället för att gå igenom alla broar (tusentals i en storstad)
+function boxGrid(box, pad, C = 64) {
+  const G = new Map(), stamp = new Int32Array(box.length);
+  let st = 0;
+  for (let j = 0; j < box.length; j++) {
+    const b = box[j], m = pad(j);
+    for (let cz = Math.floor((b[2] - m) / C); cz <= Math.floor((b[3] + m) / C); cz++)
+      for (let cx = Math.floor((b[0] - m) / C); cx <= Math.floor((b[1] + m) / C); cx++) {
+        const k = cx + ',' + cz, a = G.get(k);
+        if (a) a.push(j); else G.set(k, [j]);
+      }
+  }
+  return (x0, x1, z0, z1, f) => {
+    st++;
+    for (let cz = Math.floor(z0 / C); cz <= Math.floor(z1 / C); cz++)
+      for (let cx = Math.floor(x0 / C); cx <= Math.floor(x1 / C); cx++) {
+        const a = G.get(cx + ',' + cz);
+        if (a) for (const j of a) if (stamp[j] !== st) { stamp[j] = st; f(j); }
+      }
+  };
+}
+
 export function crossBridges(list, groundAt) {
   const box = list.map((b) => {
     let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
@@ -348,6 +371,7 @@ export function crossBridges(list, groundAt) {
     }
     return best;
   };
+  const near = boxGrid(box, (j) => bridgeHalfWidth(list[j].code) + 2);
   for (let pass = 0; pass < 3; pass++) {
     for (let i = 0; i < list.length; i++) {
       const B = list[i], n = B.x.length;
@@ -356,8 +380,10 @@ export function crossBridges(list, groundAt) {
         const x = B.x[p], z = B.z[p], dl = Math.hypot(B.x[p] - B.x[q], B.z[p] - B.z[q]) || 1;
         const dx = (B.x[p] - B.x[q]) / dl, dz = (B.z[p] - B.z[q]) / dl;
         let h = null;
-        for (let j = 0; j < list.length; j++) {
-          if (j === i) continue;
+        const cand = [];
+        near(x, x, z, z, (j) => { if (j !== i) cand.push(j); });
+        cand.sort((a, b) => a - b);                 // samma ordning som förr
+        for (const j of cand) {
           const C = list[j], bc = box[j], m = bridgeHalfWidth(C.code) + 2;
           if (x < bc[0] - m || x > bc[1] + m || z < bc[2] - m || z > bc[3] + m) continue;
           const r = proj(C, x, z);
@@ -404,7 +430,11 @@ export function crossBridges(list, groundAt) {
       (B.bumps || (B.bumps = [])).push({ s: u.s, a: 0, plat: u.plat, w0: 6, w1: 6 });   // ingen pelare mitt i vägen
     }
   }
-  for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+  const pairs = [];
+  const near0 = boxGrid(box, () => 0);
+  for (let i = 0; i < list.length; i++) { const b = box[i]; near0(b[0], b[1], b[2], b[3], (j) => { if (j > i) pairs.push(i, j); }); }
+  for (let pi = 0; pi < pairs.length; pi += 2) {
+    const i = pairs[pi], j = pairs[pi + 1];
     const A = list[i], B = list[j], ba = box[i], bb = box[j];
     if (ba[1] < bb[0] || bb[1] < ba[0] || ba[3] < bb[2] || bb[3] < ba[2]) continue;
     const la = (A.code >> 10) & 7, lb = (B.code >> 10) & 7;
@@ -446,13 +476,18 @@ export function railCuts(own, all) {
     return (b._box = [x0, x1, z0, z1]);
   };
   const deck = (b, s) => b.hA + (b.hB - b.hA) * s / (b.len || 1) + deckBump(b.bumps, s);
+  const grid = boxGrid(all.map(box), () => 0);
   for (const B of own) {
-    const bb = box(B), hw = bridgeHalfWidth(B.code), mg = hw + 20;
-    const near = all.filter((C) => {
-      if (C === B) return false;
+    const bb = box(B), hw = bridgeHalfWidth(B.code), mg = hw + 20, idx = [];
+    grid(bb[0] - mg, bb[1] + mg, bb[2] - mg, bb[3] + mg, (j) => idx.push(j));
+    idx.sort((a, b) => a - b);
+    const near = [];
+    for (const j of idx) {
+      const C = all[j];
+      if (C === B) continue;
       const c = box(C);
-      return !(c[1] < bb[0] - mg || c[0] > bb[1] + mg || c[3] < bb[2] - mg || c[2] > bb[3] + mg);
-    });
+      if (!(c[1] < bb[0] - mg || c[0] > bb[1] + mg || c[3] < bb[2] - mg || c[2] > bb[3] + mg)) near.push(C);
+    }
     if (!near.length) { B.cut = null; continue; }
     const N = Math.floor(B.len / RAIL_STEP) + 1, cut = [new Uint8Array(N), new Uint8Array(N)];
     let any = false, k = 0;
@@ -612,9 +647,8 @@ export function bridgeGroups(list) {
   for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
     const A = list[i], C = list[j], a = box[i], c = box[j];
     if (a[1] < c[0] - 1 || c[1] < a[0] - 1 || a[3] < c[2] - 1 || c[3] < a[2] - 1) continue;
-    let touch = false;
+    let touch = false, k = 0;                 // (segmentet följer med framåt – s ökar)
     for (let s = 0; s <= A.len && !touch; s += 2) {
-      let k = 0;
       while (k < A.x.length - 2 && A.s[k + 1] < s) k++;
       const ex = A.x[k + 1] - A.x[k], ez = A.z[k + 1] - A.z[k], el = Math.hypot(ex, ez) || 1;
       const f = Math.min(1, (s - A.s[k]) / ((A.s[k + 1] - A.s[k]) || 1));
@@ -814,7 +848,9 @@ function addGroup(B, DT, uvAt, G, ox, oz, size, ts, hAt, onRoad, isWater, ground
     }
   }
   // Har bron vatten eller stup någonstans längs kanten? (en gång för hela gruppen, inte per chunk)
-  if (G.anyDrop == null) {
+  // (osäkert svar – höjddata saknas – görs om högst varannan sekund, inte för varje chunk)
+  if (G.anyDrop == null && !(G.dropT > performance.now() - 2000)) {
+    G.dropT = performance.now();
     let any = false, sure = true;
     for (let v = 0; v < F.length && !any; v++) {
       if (F[v] <= 0 || (v % W) === 0 || (v % W) === W - 1 || v < W || v >= F.length - W) continue;
