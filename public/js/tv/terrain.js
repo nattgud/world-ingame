@@ -14,7 +14,7 @@ import { geo, EARTH_C } from './geo.js';
 import { work } from './work.js';
 import { decodeTerrarium } from './demdecode.js';
 import { addHeadlight } from './headlight.js';
-import { buildRoadGeometry, forestRuns, sampleTri, bridgeDeckAt, bridgeHalfWidth, deckEdge, crossBridges, drawsRoad, railCuts, roadWidth, bridgeGroups, groupDeckAt, deckHeightAt } from './roadmesh.js';
+import { buildRoadGeometry, sampleTri, bridgeDeckAt, bridgeHalfWidth, deckEdge, crossBridges, drawsRoad, railCuts, roadWidth, bridgeGroups, groupDeckAt, deckHeightAt } from './roadmesh.js';
 const smooth01 = (t) => t * t * (3 - 2 * t);
 // Fri höjd (m) från marken till körbanan på en bro över en väg (per vägklass), och största lutning på
 // rampen upp dit. 0 motorväg … 6 skogsbilväg, 7 gång/cykel, 8 järnväg, 9 infart.
@@ -1098,7 +1098,7 @@ export class Terrain {
 
   // Vägarna (inte broarna) för en chunk byggs i vägtråden; meshen läggs till när svaret kommer (om chunken
   // finns kvar). Utan tråd byggs de direkt.
-  roadJob(mesh, d, res, size, step, marks, lines, woods) {
+  roadJob(mesh, d, res, size, step, marks, lines) {
     if (this.roadWorker === undefined) {
       this.roadWorker = null; this.roadJobs = new Map(); this.roadId = 0;
       try {
@@ -1111,12 +1111,10 @@ export class Terrain {
     if (this.roadWorker) {
       const id = ++this.roadId;
       this.roadJobs.set(id, { mesh, key: d.key });
-      this.roadWorker.postMessage({ id, h: d.h.slice(), G: d.G, res, size, step, marks, lines, forest: woods.map((f) => ({ rings: f.rings, ls: f.ls, ox: f.ox, oz: f.oz, sc: f.sc })) });
+      this.roadWorker.postMessage({ id, h: d.h.slice(), G: d.G, res, size, step, marks, lines });
       return;
     }
-    const all = lines.slice();
-    for (const f of woods) for (const l of f.ls) for (const part of forestRuns(l, f.rings, f.sc)) all.push({ l: part, ox: f.ox, oz: f.oz, sc: f.sc });
-    const g = buildRoadGeometry(all, size, (x, z) => sampleTri(d, res, x / size, z / size), () => null, { roads: true, marks, bridges: false, step });
+    const g = buildRoadGeometry(lines, size, (x, z) => sampleTri(d, res, x / size, z / size), () => null, { roads: true, marks, bridges: false, step });
     this.addRoadMeshes(mesh, g.road, g.mark);
   }
 
@@ -1150,9 +1148,7 @@ export class Terrain {
   addRoads(mesh, d, res, size, cell, ph) {
     if (d.z < BRIDGE_Z) return null;
     const roads = !!this.cfg.roads && d.z >= ROAD_Z && this.cfg.source !== 'street';   // kartläget har redan vägar
-    // Utan väglagret: vägar genom eller längs skog ritas ändå (i flygbilden döljs de av trädkronorna)
-    const forest = !roads && d.z >= ROAD_Z && this.cfg.source !== 'street' && this.forestSrc ? this.forestSrc : null;
-    const RZ = 14, keys = [], lines = [], wait = [], plain = [], woods = [];
+    const RZ = 14, keys = [], lines = [], wait = [], plain = [];
     if (d.z >= RZ) keys.push([d.tx >> (d.z - RZ), d.ty >> (d.z - RZ)]);
     else { const f = 1 << (RZ - d.z); for (let j = 0; j < f; j++) for (let i = 0; i < f; i++) keys.push([d.tx * f + i, d.ty * f + j]); }
     const O = geo.tileOrigin(d.z, d.tx, d.ty), sc = geo.tileSize(RZ) / 4096;
@@ -1195,19 +1191,11 @@ export class Terrain {
       }
       // Broar som hänger ihop: ett gemensamt däck med räcken längs ytterkanten (bara den här rutans del)
       for (const G of groups) lines.push({ group: G, ox: o.x - O.x, oz: o.z - O.z, ts: geo.tileSize(RZ) });
-      // Vanliga vägar och skogsvägar byggs i vägtråden (roadworker.js). Broar utan däck (platta) ritas inte.
+      // Väglagret (bara om det är valt): byggs i vägtråden (roadworker.js). Broar utan däck (platta) ritas inte.
       if (roads) for (const l of r) if (!(l[0] & 0x200)) plain.push({ l, ox: o.x - O.x, oz: o.z - O.z, sc });
-      if (forest) {
-        const rings = forest(rx, ry);
-        if (rings === undefined) wait.push('w' + k);          // skogen har inte kommit: bygg om sedan
-        else if (rings.length) {
-          const ls = r.filter((l) => !(l[0] & 0x200) && drawsRoad(l[0] & 15));
-          if (ls.length) woods.push({ rings, ls, ox: o.x - O.x, oz: o.z - O.z, sc });
-        }
-      }
     }
     const step = Math.min(cell, d.z >= MAX_Z ? 6 : 15), marks = d.z >= MARK_Z;
-    if (plain.length || woods.length) this.roadJob(mesh, d, res, size, step, marks, plain, woods);
+    if (plain.length) this.roadJob(mesh, d, res, size, step, marks, plain);
     if (lines.length) {
       const hAt = (x, z) => sampleTri(d, res, x / size, z / size);
       const deck = (line) => line.ends || null;

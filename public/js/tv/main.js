@@ -251,8 +251,6 @@ const craters = new Craters(terrain, geo);
 const buildings = new Buildings(scene, terrain);
 const trees = new Trees(scene, terrain);
 const farForest = new FarForest(scene, terrain, trees);
-// Vägar genom skog ritas som eget lager även utan väglagret (skogsytorna hämtas av träden)
-terrain.forestSrc = (rx, ry) => trees.woodNow(rx, ry);
 const minimap = new Minimap($('minimap'));
 const bigmap = new BigMap($('bigmap'));
 // Helskärmskarta (M): fordonet i mitten, spelet fortsätter bakom
