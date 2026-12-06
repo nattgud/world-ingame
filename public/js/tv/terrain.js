@@ -20,6 +20,7 @@ const smooth01 = (t) => t * t * (3 - 2 * t);
 // rampen upp dit. 0 motorväg … 6 skogsbilväg, 7 gång/cykel, 8 järnväg, 9 infart.
 const UNDER_CLEAR = [5.8, 5.8, 5.8, 5.8, 5.6, 5.4, 5, 4, 6.8, 5];
 const UNDER_SLOPE = 0.07;
+const UNDER_FREE = 5;     // m: minsta fria höjd under ett brodäck på land (U-botten, levelUnder)
 // Gångbroar går upp med trappor/hiss vid ändarna: brant, och de förlängs aldrig utanför sin egen längd
 const underSlope = (code) => ((code & 15) === 7 ? 0.5 : UNDER_SLOPE);
 // Så långt (m) en bro högst förlängs åt varje håll (bank/landfäste som höjddatan missat). Förr upp till
@@ -217,7 +218,7 @@ export class Terrain {
   nearRes() {
     const c = this.cfg;
     if (c.fineRes && c.fineGrid > GF) return c.fineGrid - 1;
-    return Math.min(GF - 1, Math.max(G - 1, c.lods[0] * 2));
+    return GF - 1;
   }
 
   // Ny täthet närmast: broarnas ändar räknas om
@@ -397,7 +398,7 @@ export class Terrain {
         res = cfg.lods[Math.min(ring, cfg.lods.length - 1)];
         // Närmaste kilometern (nära marken): alltid fullt rutnät, så att marken under bilen inte
         // ändrar form när man rör sig mellan LOD-ringarna
-        if (L.dist < FINE_DIST) res = Math.min(GF - 1, Math.max(G - 1, cfg.lods[0] * 2));   // Hög: 64, annars 32
+        if (L.dist < FINE_DIST) res = GF - 1;   // ~10 m mellan punkterna: plan botten under broar får plats
         // Allra närmast (Hög, och inte nedtrappat av den automatiska kvaliteten): hela det täta rutnätet
         if (cfg.fineRes && cfg.fineGrid > GF && L.dist < ULTRA_DIST) res = cfg.fineGrid - 1;
         // Rutor man snart kan köra/flyga in i får också skarpaste flygbilden direkt – inte först när
@@ -2261,7 +2262,7 @@ export class Terrain {
     const M = 220;  // marginal runt höjdrutan (sänkningens ramper är långa)
     const inTile = (ax, az, bx, bz) => Math.max(ax, bx) > o.x - M && Math.min(ax, bx) < o.x + S + M && Math.max(az, bz) > o.z - M && Math.min(az, bz) < o.z + S + M;
     const br = segs((c) => (c & 0x200) !== 0).filter((q) => inTile(q[0], q[1], q[2], q[3]));
-    if (!br.length) return false;
+    // (inga egna broar: grannrutornas kan ändå ge U-botten här)
     const un = segs((c) => !(c & 0x200) && UNDER_CLEAR[c & 15] != null).filter((q) => inTile(q[0], q[1], q[2], q[3]));
     let changed = false;
     const jobs = [];
@@ -2326,6 +2327,47 @@ export class Terrain {
         const e = Math.abs(px * ux + pz * uz) - Lh, lat = Math.abs(px * uz - pz * ux);
         const f = e <= 0 ? 1 : e < Wr ? 0.5 + 0.5 * Math.cos(Math.PI * e / Wr) : 0, wd = lat <= Wt ? 1 : 1 - (lat - Wt) / T;
         if (f > 0 && wd > 0) { const k = j * N + i; d.h[k] = Math.min(d.h[k], hl[k] - dd * f * wd * wd * (3 - 2 * wd)); changed = true; }
+      }
+    }
+    // U-form under broar på land: höjddatan har ofta en V-formad dal där bron togs bort. Under däcket blir
+    // marken plan (dalens lägsta punkt, men minst UNDER_FREE under däcket), med mjuka väggar upp mot
+    // landfästena. Ändarna (en marktriangel, mc · 1,5) rörs inte. Broar från grannrutorna räknas också.
+    const p0 = 1.5 * mc;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const tx = (d.tx >> 1) + dx, ty = (d.ty >> 1) + dy, rr = this.roadData.get(tx + '/' + ty);
+      if (!rr) continue;
+      const oo = geo.tileOrigin(14, tx, ty);
+      for (const l of rr) {
+        if (!(l[0] & 0x200)) continue;
+        const X = this.bridgeExt(l, oo.x, oo.z, sc);
+        if (!X || !X.l || X.flat) continue;
+        const L2 = X.l, m2 = L2.length;
+        const ax = oo.x + L2[1] * sc, az = oo.z + L2[2] * sc, bx = oo.x + L2[m2 - 2] * sc, bz = oo.z + L2[m2 - 1] * sc;
+        const L = Math.hypot(bx - ax, bz - az);
+        if (L < 2 * p0 + 4 || L > 400) continue;
+        const hw = bridgeHalfWidth(l[0]) + 3, T = 8, R = hw + T;
+        if (Math.max(ax, bx) + R < o.x || Math.min(ax, bx) - R > o.x + S || Math.max(az, bz) + R < o.z || Math.min(az, bz) - R > o.z + S) continue;
+        const ux = (bx - ax) / L, uz = (bz - az) / L;
+        let wet = false, gmin = Infinity;
+        for (let q = p0; q <= L - p0; q += 2) {
+          const x = ax + ux * q, z = az + uz * q;
+          if (this.waterAt(x, z)) { wet = true; break; }
+          const g = this.origHeight(x, z);
+          if (g != null) gmin = Math.min(gmin, g);
+        }
+        const hA = this.origHeight(ax, az), hB = this.origHeight(bx, bz);
+        if (wet || !isFinite(gmin) || hA == null || hB == null) continue;
+        const hb = Math.min(gmin, Math.min(hA, hB) - UNDER_FREE), wall = Math.max(6, (Math.max(hA, hB) - hb) / 0.6);
+        const i0 = Math.max(0, Math.floor((Math.min(ax, bx) - R - o.x) / cell)), i1 = Math.min(N - 1, Math.ceil((Math.max(ax, bx) + R - o.x) / cell));
+        const j0 = Math.max(0, Math.floor((Math.min(az, bz) - R - o.z) / cell)), j1 = Math.min(N - 1, Math.ceil((Math.max(az, bz) + R - o.z) / cell));
+        for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+          const px = o.x + i * cell - ax, pz = o.z + j * cell - az, a = px * ux + pz * uz, t = Math.abs(px * uz - pz * ux);
+          if (a <= p0 || a >= L - p0 || t >= R) continue;
+          const wa = Math.min(1, (a - p0) / wall, (L - p0 - a) / wall), wl = t <= hw ? 1 : 1 - (t - hw) / T;
+          const w0 = Math.min(wa, wl), w = w0 * w0 * (3 - 2 * w0), k = j * N + i;
+          const want = orig[k] + (hb - orig[k]) * w;
+          if (want < d.h[k]) { d.h[k] = want; changed = true; }
+        }
       }
     }
     // Runt varje broände (där bilen kör upp på bron) gäller alltid den ursprungliga marken: alla hörn i

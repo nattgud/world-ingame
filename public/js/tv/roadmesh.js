@@ -17,7 +17,7 @@ const SHOULDER = [3.0, 2.2, 1.2, 1.0, 0.7, 0.4];
 export function roadLanes(code) {
   const c = code & 15, n = (code >> 4) & 15, ow = (code >> 8) & 1;
   if (c > 4 && !n) return 0;                       // mindre vägar utan uppgift: gammal bredd, inga filer
-  return n || (ow && c >= 2 ? 1 : 2);
+  return n || (ow && c >= 3 ? 1 : 2);   // motorväg, motortrafikled, riksväg: två filer per körbana
 }
 export function roadWidth(code) {
   const c = code & 15, n = c <= 5 ? roadLanes(code) : 0;
@@ -26,7 +26,7 @@ export function roadWidth(code) {
 // Bredd på en bro (järnvägsbro och gångbro är bredare än själva spåret/stigen)
 function deckWidth(code) {
   const c = code & 15;
-  return c === 8 ? 5.5 : c === 7 ? 3.2 : roadWidth(code) + 0.6;
+  return c === 8 ? 5.5 : c === 7 ? 3.2 : roadWidth(code) + 2;   // vägbanan + kantbalk och räcke (1 m per sida)
 }
 
 const ASPHALT = [0.3, 0.3, 0.32], GRAVEL = [0.55, 0.49, 0.38], MARK = [0.92, 0.91, 0.86];
@@ -522,7 +522,7 @@ function overCrossing(bumps, s) {
  * sätts som b.group (samma objekt för alla i gruppen). Grupper där däck i olika höjd ligger ovanpå
  * varandra görs inte (de ritas var för sig som förut).
  */
-const GROUP_CLOSE = 3.5;     // m: glipor upp till ungefär dubbla detta mellan däcken fylls
+const GROUP_CLOSE = 6;       // m: glipor upp till detta mellan däcken (t.ex. två körbanor) slås ihop och fylls
 const GROUP_DH = 1.2;        // m: största höjdskillnad där däck möts / glipor fylls
 const GROUP_CELLS = 60000;
 const groupCache = new Map();   // signatur → grupp (samma broar i samma höjd: räknas inte om)
