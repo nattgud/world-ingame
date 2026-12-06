@@ -482,8 +482,13 @@ export class Terrain {
     const R = 16, n = R + 1, size = geo.tileSize(d.z), cell = size / R, DG = d.G, st = (DG - 1) / R;
     const pos = new Float32Array(n * n * 3), uv = new Float32Array(n * n * 2), col = new Float32Array(n * n * 3);
     for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
-      const k = j * n + i, g = Math.round(j * st) * DG + Math.round(i * st);
-      pos[k * 3] = i * cell; pos[k * 3 + 1] = d.h[g]; pos[k * 3 + 2] = j * cell;
+      const k = j * n + i, gi = Math.round(i * st), gj = Math.round(j * st), g = gj * DG + gi;
+      // Lägsta höjden runt punkten minus en marginal: det glesa nätet får aldrig ligga ovanför den riktiga
+      // marken (då syns det som ett tak över himlen i kuperad terräng) – det ska bara synas i hål
+      let lo = Infinity;
+      const r = Math.ceil(st);
+      for (let jj = Math.max(0, gj - r); jj <= Math.min(DG - 1, gj + r); jj++) for (let ii = Math.max(0, gi - r); ii <= Math.min(DG - 1, gi + r); ii++) lo = Math.min(lo, d.h[jj * DG + ii]);
+      pos[k * 3] = i * cell; pos[k * 3 + 1] = lo - 40; pos[k * 3 + 2] = j * cell;
       uv[k * 2] = i / R; uv[k * 2 + 1] = 1 - j / R;
       const c = d.water && d.water[g] === 1 ? WAIT_WATER : WAIT_GREEN;
       col[k * 3] = c[0]; col[k * 3 + 1] = c[1]; col[k * 3 + 2] = c[2];
@@ -2596,6 +2601,8 @@ function landColor(h, slope, water, gx, gz) {
 
 // Avkoda bilden i bakgrunden (utanför huvudtråden) innan den ritas, så att drawImage/uppladdning inte
 // behöver avkoda synkront mitt i en bildruta. Fel ignoreras – då avkodas den som vanligt.
+// Avkodningen kan dröja (t.ex. i en bakgrundsflik) – vänta högst 1 s så att en nedladdningsplats aldrig låses
 function decoded(img) {
-  return img.decode ? img.decode().catch(() => {}) : Promise.resolve();
+  if (!img.decode) return Promise.resolve();
+  return Promise.race([img.decode().catch(() => {}), new Promise((r) => setTimeout(r, 1000))]);
 }
