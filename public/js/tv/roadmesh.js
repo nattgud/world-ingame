@@ -781,13 +781,21 @@ function addGroup(B, DT, uvAt, G, ox, oz, size, ts, hAt, onRoad, isWater, ground
     if (dx * dx + dz * dz < 1e-8) return;
     if (dx * (ins[1] - p[1]) - dz * (ins[0] - p[0]) < 0) edges.push([q, p]); else edges.push([p, q]);
   };
-  for (let j = 0; j + 1 < H; j++) for (let i = 0; i + 1 < W; i++) {
+  // Bara cellerna som ligger i både vägrutan och chunken (gruppen kan vara mycket större än chunken)
+  const xl = Math.max(0, -ox), xh = Math.min(ts, size - ox), zl = Math.max(0, -oz), zh = Math.min(ts, size - oz);
+  const i0 = Math.max(0, Math.floor((xl - x0) / cs - 0.5)), i1 = Math.min(W - 1, Math.ceil((xh - x0) / cs + 0.5));
+  const j0 = Math.max(0, Math.floor((zl - z0) / cs - 0.5)), j1 = Math.min(H - 1, Math.ceil((zh - z0) / cs + 0.5));
+  for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) {
     const v = j * W + i;
     const cx = x0 + (i + 0.5) * cs, cz = z0 + (j + 0.5) * cs;
     if (cx < 0 || cx >= ts || cz < 0 || cz >= ts) continue;              // i vägrutan
     if (!inside(ox + cx, oz + cz, size)) continue;                     // i chunken
-    const c = [v, v + 1, v + W + 1, v + W];
-    if (F[c[0]] <= 0 && F[c[1]] <= 0 && F[c[2]] <= 0 && F[c[3]] <= 0) continue;
+    const c0 = v, c1 = v + 1, c2 = v + W + 1, c3 = v + W;
+    const f0 = F[c0] > 0, f1 = F[c1] > 0, f2 = F[c2] > 0, f3 = F[c3] > 0;
+    if (!f0 && !f1 && !f2 && !f3) continue;
+    // Hela cellen på däcket (de flesta): en fyrhörning direkt, utan klippning
+    if (f0 && f1 && f2 && f3) { tri([P(c0), P(c1), P(c2), P(c3)]); continue; }
+    const c = [c0, c1, c2, c3];
     for (const t of [[c[0], c[1], c[2]], [c[0], c[2], c[3]]]) {
       const inn = t.filter((q) => F[q] > 0);
       if (inn.length === 3) { tri(t.map(P)); continue; }

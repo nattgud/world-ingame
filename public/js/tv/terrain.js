@@ -67,6 +67,7 @@ export class Terrain {
     this.imgLoading = 0;
     this.motion = { x: 0, z: 0, v: 0 };   // fordonets färdriktning (enhetsvektor) och fart
     this.buildQueue = [];
+    this.bridgeJobs = [];       // broarnas geometri: byggs en per bildruta, aldrig samtidigt med annat tungt
     this.texReady = [];         // färdiga texturer som väntar på att tas i bruk (inom tidsbudgeten, work.js)
     this.decodeQueue = [];      // nedladdade höjdbilder som väntar på avkodning (inom tidsbudgeten)
     this.ghosts = [];           // gamla rutor som ligger kvar under en ny ruta medan den tonas in
@@ -176,6 +177,7 @@ export class Terrain {
     for (const r of this.texReady) r[2].dispose();
     this.texReady.length = 0;
     this.decodeQueue.length = 0;
+    this.bridgeJobs.length = 0;
     this.data.clear();
     this.loadQueue.length = 0;
     this.buildQueue.length = 0;
@@ -201,6 +203,7 @@ export class Terrain {
   // Flytande origo: flytta alla meshar
   shift(dx, dz) {
     this.bridgeCache.clear();   // broarnas koordinater gäller det gamla origot
+    for (const j of this.bridgeJobs) j.O = { x: j.O.x - dx, z: j.O.z - dz };
     for (const ch of [...this.chunks.values(), ...this.ghosts, ...(this.base ? this.base.values() : [])]) {
       if (!ch.mesh) continue;
       ch.mesh.position.x -= dx; ch.mesh.position.z -= dz;
@@ -265,6 +268,13 @@ export class Terrain {
     // En ny textur per bildruta: uppladdningen sker när den ritas och räknas inte av work.ok()
     // (alltid en per bildruta: annars hinner rutor byggas med grön mark i väntan på bilden)
     if (this.texReady.length) this.activateTexture(...this.texReady.shift());
+    // Broar (storstäder har hundratals): högst en per bildruta, bara när inget annat tungt gjorts
+    while (this.bridgeJobs.length && !heavy && (work.ok() || turn === 2)) {
+      const j = this.bridgeJobs.shift(), ch = this.chunks.get(j.d.key);
+      if (!ch || ch.mesh !== j.mesh) continue;
+      if (!this.runBridgeJob(j)) this.bridgeJobs.unshift(j);    // inte klar: fortsätt nästa bildruta
+      heavy++;
+    }
     if (n || this.visDirty) this.updateVisibility();
     // Frigör texturer som laddats klart men inte längre används
     if (now - (this.lastTexGc || 0) > 3000) {
@@ -1313,21 +1323,51 @@ export class Terrain {
     const step = Math.min(cell, d.z >= MAX_Z ? 6 : 15), marks = d.z >= MARK_Z;
     if (plain.length) this.roadJob(mesh, d, res, size, step, marks, plain);
     if (lines.length) {
-      const hAt = (x, z) => sampleTri(d, res, x / size, z / size);
-      const deck = (line) => line.ends || null;
-      const onRoad = (x, z, r) => this.roadNear(O.x + x, O.z + z, r);
-      const isWater = (x, z) => this.inWaterPoly(O.x + x, O.z + z);
-      const groundAt = (x, z) => this.heightAt(O.x + x, O.z + z);
-      const deckBelow = (x, z, h) => this.deckBelow(O.x + x, O.z + z, h);
-      // Brodäckens ovansida får chunkens flygbild (samma koordinater som marken)
-      const uv = ph ? (x, z) => [(ph.ou + x / size) / ph.s, 1 - (ph.ov + z / size) / ph.s] : null;
-      const g = buildRoadGeometry(lines, size, hAt, deck, { roads: false, marks: false, bridges: true, step, onRoad, isWater, groundAt, deckBelow, uv });
-      if (g.road) { const m = new THREE.Mesh(g.road, this.matRoad); m.renderOrder = 1; mesh.add(m); }
-      if (g.mark) { const m = new THREE.Mesh(g.mark, this.matMark); m.renderOrder = 2; mesh.add(m); }
-      if (g.bridge) mesh.add(new THREE.Mesh(g.bridge, this.matBridge));
-      if (g.deck) mesh.add(new THREE.Mesh(g.deck, ph.mat));
+      // Samma broar som förra bygget av rutan (t.ex. bara ny flygbild): flytta över dem direkt. Annars
+      // byggs de i kön (runBridgeJob) – marken syns direkt och broarna en stund senare.
+      const sig = res + ':' + (d.ver || 0) + ':' + (this.fineGen || 0) + ':' + this.roadData.size + ':' + lines.length + ':' + (ph ? ph.s + ',' + ph.ou + ',' + ph.ov : '-');
+      const old = this.chunks.get(d.key), om = old && old.mesh.userData;
+      if (om && om.brSig === sig && om.brMeshes) {
+        for (const m of om.brMeshes) { old.mesh.remove(m); if (m.userData.deck) m.material = ph.mat; mesh.add(m); }
+        mesh.userData.brSig = sig; mesh.userData.brMeshes = om.brMeshes; om.brMeshes = null;
+      } else this.bridgeJobs.push({ mesh, d, res, size, ph, lines, O, step, sig });
     }
     return wait.length ? wait : null;
+  }
+
+  runBridgeJob(j) {
+    const { mesh, d, res, size, ph, lines, O, step } = j;
+    const miss = this._deckMiss; this._deckMiss = null;
+    const hAt = (x, z) => sampleTri(d, res, x / size, z / size);
+    const deck = (line) => line.ends || null;
+    const onRoad = (x, z, r) => this.roadNear(O.x + x, O.z + z, r);
+    const isWater = (x, z) => this.inWaterPoly(O.x + x, O.z + z);
+    const groundAt = (x, z) => this.heightAt(O.x + x, O.z + z);
+    const deckBelow = (x, z, h) => this.deckBelow(O.x + x, O.z + z, h);
+    // Brodäckens ovansida får chunkens flygbild (samma koordinater som marken)
+    const uv = ph ? (x, z) => [(ph.ou + x / size) / ph.s, 1 - (ph.ov + z / size) / ph.s] : null;
+    // Några broar i taget (högst ~3 ms per bildruta), varje bit blir egna meshar
+    // (uppskattad kostnad: ett sammanhängande däck ~1 ms per 4000 celler, en vanlig bro ~0,2 ms)
+    const i0 = j.i || 0;
+    let i1 = i0, est = 0;
+    while (i1 < lines.length && (i1 === i0 || est < 3)) {
+      const G = lines[i1].group;
+      est += G ? G.W * G.H / 4000 : 0.2;
+      if (G && i1 > i0 && est >= 3) break;      // ett tungt däck får en egen bit
+      i1++;
+    }
+    j.i = i1;
+    const g = buildRoadGeometry(lines.slice(i0, i1), size, hAt, deck, { roads: false, marks: false, bridges: true, step, onRoad, isWater, groundAt, deckBelow, uv });
+    this._deckMiss = miss;
+    const list = j.list || (j.list = []), n0 = list.length;
+    if (g.road) { const m = new THREE.Mesh(g.road, this.matRoad); m.renderOrder = 1; list.push(m); }
+    if (g.mark) { const m = new THREE.Mesh(g.mark, this.matMark); m.renderOrder = 2; list.push(m); }
+    if (g.bridge) list.push(new THREE.Mesh(g.bridge, this.matBridge));
+    if (g.deck) { const m = new THREE.Mesh(g.deck, ph.mat); m.userData.deck = true; list.push(m); }
+    for (let k = n0; k < list.length; k++) mesh.add(list[k]);
+    if (i1 < lines.length) return false;
+    mesh.userData.brSig = j.sig; mesh.userData.brMeshes = list;
+    return true;
   }
 
   // Brons ändar: markens höjd där (ändarna ligger en bit in i marken). Däcket går rakt mellan dem – samma
