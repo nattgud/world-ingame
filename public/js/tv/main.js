@@ -1,7 +1,7 @@
 /*
  * main.js – TV-sidan: spelloop, kamera, nätverk, tangentbord och inställningar.
  *
- * Prestanda (Chromecast 2/3): låg upplösning (≤720p), pixelRatio 1, inget antialias,
+ * Prestanda (Chromecast/TV-boxar): full upplösning (högst 1080p), pixelRatio 1, inget antialias,
  * inga skuggor/ljus (belysning bakad i vertexfärger), enkel linjär dimma,
  * MeshBasicMaterial överallt, få draw calls (terräng-chunks + 1 byggnadsmesh + fordon).
  */
@@ -45,8 +45,8 @@ const BASE = location.pathname.replace(/[^/]*$/, '');
 // flygbildsnivå nära resp. längre bort (nivå L = 2^L × 2^L bildtiles per chunk, alltså 256·2^L pixel),
 // aniso = anisotropisk filtrering (håller marken skarp när man ser den snett, t.ex. från bilen).
 const QUALITY = {
-  low:    { w: 854,  h: 480,  lods: [16, 8, 4],   farRes: 4,  split: 1.5, tex: null,      farTex: 0, aniso: 1,  bBudget: 500,   bRadius: 350,  tBudget: 0,     tRadius: 0 },
-  medium: { w: 1280, h: 720,  lods: [16, 8, 8],   farRes: 8,  split: 2,   tex: [2, 1, 0], farTex: 0, aniso: 4,  bBudget: 1500,  bRadius: 700,  tBudget: 25000, tRadius: 450 },
+  low:    { w: 1920, h: 1080,  lods: [16, 8, 4],   farRes: 4,  split: 1.5, tex: null,      farTex: 0, aniso: 1,  bBudget: 500,   bRadius: 350,  tBudget: 0,     tRadius: 0 },
+  medium: { w: 1920, h: 1080, lods: [16, 8, 8],   farRes: 8,  split: 2,   tex: [2, 1, 0], farTex: 0, aniso: 4,  bBudget: 1500,  bRadius: 700,  tBudget: 25000, tRadius: 450 },
   // För TV-boxar/datorer med marginal: tätare terräng, skarpare flygbilder, fler byggnader
   high:   { w: 1920, h: 1080, lods: [32, 16, 16], farRes: 16, split: 2.5, tex: [4, 2, 1], farTex: 1, aniso: 16, bBudget: 20000, bRadius: 1800, tBudget: 160000, tRadius: 1100, fineGrid: 129 },
 };
@@ -91,12 +91,13 @@ const autoOn = () => settings.autoq !== '0';
 //      (mobil/TV-box: även gatubelysning, fasadernas fönster och dörrar samt skyltar – de börjar här)
 //   2  träd på kortare avstånd, släta fasader, inga skyltar
 //   3  extremsikten högt upp halverad, enklare texturfiltrering
-//   4  byggnader på kortare avstånd           5  upplösning 85 %, ingen gatubelysning
+//   4  byggnader på kortare avstånd           5  ingen gatubelysning
 //   6  siktavstånd 70 %                       7  inga ljus långt bort, inga träd, inga övertoningar
 //   8  grövre terräng, byggnader på halva avståndet
-//   9  upplösning 70 %                        10 upplösning 55 %, siktavstånd 50 %
-//  11  terräng som Låg, upplösning 45 %, siktavstånd 40 %, byggnader 35 %
-//  12  upplösning 38 %                        13 upplösning 30 %, siktavstånd 30 %  (svaga TV-apparater)
+//   9  siktavstånd 60 %, byggnader 40 %       10 siktavstånd 50 %, ingen anisotropisk filtrering
+//  11  terräng som Låg, siktavstånd 40 %, byggnader 30 %
+//  12  siktavstånd 35 %, byggnader 20 %       13 siktavstånd 30 %, byggnader 15 %  (svaga TV-apparater)
+// Upplösningen är alltid full (högst 1920×1080) – den sänks aldrig.
 // Dessutom: steg 2 tar bort den extra täta terrängen närmast (Hög), steg 4 laddar skarpa flygbilder
 // på kortare försprång framför fordonet, steg 7 ritar kyrkor (m.fl. typer) som vanliga hus.
 // Tidsbudgeten för bakgrundsjobb (work.js) följer också med: mindre när det är trångt, mer när det finns tid.
@@ -112,15 +113,15 @@ function autoMods(L) {
   if (L >= 2) { m.tree = 0.6; m.fine = false; }
   if (L >= 3) { m.ext = 0.5; m.aniso = 4; }
   if (L >= 4) { m.bld = 0.7; m.lead = 0.5; }
-  if (L >= 5) m.res = 0.85;
   if (L >= 6) m.view = 0.7;
   if (L >= 7) { m.far = 0; m.treeOff = true; m.fade = 0; m.water = false; m.bdetail = false; }   // vattenytan: flygbilden visar ändå sjön
   if (L >= 8) { m.lods = true; m.bld = 0.5; }
-  if (L >= 9) m.res = 0.7;
-  if (L >= 10) { m.res = 0.55; m.view = 0.5; }
-  if (L >= 11) { m.lods = 2; m.res = 0.45; m.view = 0.4; m.bld = 0.35; }
-  if (L >= 12) m.res = 0.38;
-  if (L >= 13) { m.res = 0.3; m.view = 0.3; }
+  // Upplösningen sänks aldrig (full upplösning även på TV-boxar): i stället kortare sikt och färre byggnader
+  if (L >= 9) { m.view = 0.6; m.bld = 0.4; }
+  if (L >= 10) { m.view = 0.5; m.aniso = 1; }
+  if (L >= 11) { m.lods = 2; m.view = 0.4; m.bld = 0.3; }
+  if (L >= 12) { m.view = 0.35; m.bld = 0.2; }
+  if (L >= 13) { m.view = 0.3; m.bld = 0.15; }
   return m;
 }
 let autoM = autoMods(0);
@@ -129,7 +130,7 @@ function autoTerrain() {
   const q = QUALITY[settings.quality];
   return {
     view: +settings.view * 1000 * autoM.view, extMul: autoM.ext, fadeMul: autoM.fade,
-    aniso: Math.min(q.aniso, autoM.aniso, renderer.capabilities.getMaxAnisotropy()),
+    aniso: Math.min(q.aniso, autoM.aniso, LOWDEV ? 2 : 16, renderer.capabilities.getMaxAnisotropy()),   // TV-boxar: dyr per pixel i full upplösning
     fineRes: autoM.fine, leadMul: autoM.lead,
   };
 }

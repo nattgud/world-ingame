@@ -294,12 +294,16 @@ export class Terrain {
     this.pumpLoads();
     this.pumpImages();
     this.stepFades(performance.now());
-    // Tyngre jobb inom bildrutans tidsbudget (work.js), men minst ett av varje per bildruta
-    let nd = 0;
-    while (this.decodeQueue.length && (nd < 1 || work.ok())) {
+    // Tyngre jobb inom bildrutans tidsbudget (work.js). Högst ETT jobb per bildruta får gå över budgeten
+    // (turas om mellan avkodning, bygge och textur), så att svaga enheter (TV-boxar) aldrig får flera
+    // tunga jobb i samma bildruta – det var de som gav hack.
+    const turn = this._turn = ((this._turn || 0) + 1) % 3;
+    let heavy = 0;
+    const may = (q) => work.ok() || (!heavy && (q === turn || !this.queueFor(turn)));
+    while (this.decodeQueue.length && may(0)) {
       const [d, img, m] = this.decodeQueue.shift();
-      nd++;
       if (this.data.get(d.key) !== d) continue;
+      heavy++;
       try {
         if (m) { d.h = m.h; d.water = m.water; d.min = m.min; d.max = m.max; d.G = Math.round(Math.sqrt(m.h.length)); }
         else this.decode(d, img);
@@ -310,17 +314,17 @@ export class Terrain {
       } catch (e) { console.warn('Avkodning misslyckades', d.key, e); this.failed(d); }
     }
     let n = 0;
-    while (this.buildQueue.length && (n < 1 || (n < 8 && work.ok()))) {
+    while (this.buildQueue.length && n < 8 && may(1)) {
       const job = this.buildQueue.shift();
       const d = this.data.get(job.key);
       if (!d || d.state !== 'ok') continue;
       const ch = this.chunks.get(job.key);
       if (ch && ch.res === job.res && ch.lvl === job.lvl && !ch.dirty && ch.sig === job.conf.sig) continue;
       this.buildChunk(d, job.res, job.lvl, job.conf);
-      n++;
+      n++; heavy++;
     }
     // En ny textur per bildruta: uppladdningen sker när den ritas och räknas inte av work.ok()
-    if (this.texReady.length) this.activateTexture(...this.texReady.shift());
+    if (this.texReady.length && (turn === 2 || !heavy)) this.activateTexture(...this.texReady.shift());
     if (n || this.visDirty) this.updateVisibility();
     // Frigör texturer som laddats klart men inte längre används
     if (now - (this.lastTexGc || 0) > 3000) {
@@ -951,6 +955,8 @@ export class Terrain {
   // ---------------------------------------------------------------------------
   // Bygga en chunk-mesh
   // ---------------------------------------------------------------------------
+  queueFor(i) { return i === 0 ? this.decodeQueue.length : i === 1 ? this.buildQueue.length : this.texReady.length; }
+
   buildChunk(d, res, wantLvl, conf) {
     const key = d.key;
     const old = this.chunks.get(key);
