@@ -52,6 +52,7 @@ const MARK_Z = 15;                             // filmarkeringar bara närmast
 const BRIDGE_Z = 14;                           // broar (z13 skulle kräva ~4 gånger fler vägrutor i minnet)
 const MAX_Z = 15;                             // finaste höjddata (Terrarium) och minsta chunk
 const MIN_Z = 3;
+const BASE_Z = 9;                              // baslagret: grova rutor (~45 km) som alltid fyller hål i marken
 
 export class Terrain {
   constructor(scene) {
@@ -166,6 +167,7 @@ export class Terrain {
 
   // Rensa allt (t.ex. ny startplats)
   clear() {
+    if (this.base) { for (const b of this.base.values()) this.disposeBase(b); this.base.clear(); }
     for (const key of Array.from(this.chunks.keys())) this.disposeChunk(key);
     for (const g of this.ghosts) this.disposeObj(g);
     this.ghosts.length = 0; this.fades.length = 0;
@@ -199,7 +201,8 @@ export class Terrain {
   // Flytande origo: flytta alla meshar
   shift(dx, dz) {
     this.bridgeCache.clear();   // broarnas koordinater gäller det gamla origot
-    for (const ch of [...this.chunks.values(), ...this.ghosts]) {
+    for (const ch of [...this.chunks.values(), ...this.ghosts, ...(this.base ? this.base.values() : [])]) {
+      if (!ch.mesh) continue;
       ch.mesh.position.x -= dx; ch.mesh.position.z -= dz;
       ch.mesh.updateMatrix();      // matrixAutoUpdate är av – utan detta ritas marken kvar på gamla stället
     }
@@ -212,6 +215,7 @@ export class Terrain {
     this.matWater.color.copy(this.waterColor).multiply(c);
     this.matRoad.color.copy(c); this.matMark.color.copy(c); this.matBridge.color.copy(c);
     for (const t of this.textures.values()) if (t.mat) t.mat.color.copy(c);
+    if (this.base) for (const b of this.base.values()) if (b.mesh) b.mesh.material.color.copy(c);
   }
 
   // Synligt avstånd (används för dimma och kamerans far-plan). Högt upp ser man längre.
@@ -227,6 +231,7 @@ export class Terrain {
     }
     this.pumpLoads();
     this.pumpImages();
+    this.stepBase();
     this.stepFades(performance.now());
     // Tyngre jobb inom bildrutans tidsbudget (work.js). Högst ETT jobb per bildruta får gå över budgeten
     // (turas om mellan avkodning, bygge och textur), så att svaga enheter (TV-boxar) aldrig får flera
@@ -392,6 +397,7 @@ export class Terrain {
     this.buildQueue = jobs;
     this.leaves = leaves;
     this.want = want;
+    this.planBase(pos, now);
     this.updateVisibility();
 
     // Släng nedladdningar som inte längre behövs och sortera kön (närmast först)
@@ -410,7 +416,7 @@ export class Terrain {
     this.imgQueue = this.imgQueue.filter((q) => this.textures.get(q.key) === q.t);
     for (const q of this.imgQueue) {
       const o = geo.tileOrigin(q.z, q.x, q.y), hs = geo.tileSize(q.z) / 2;
-      q.prio = this.prioAt(pos.x, pos.z, o.x + hs, o.z + hs, agl) * (1 + 0.75 * q.lvl);
+      q.prio = q.t.base ? 0 : this.prioAt(pos.x, pos.z, o.x + hs, o.z + hs, agl) * (1 + 0.75 * q.lvl);
     }
     this.imgQueue.sort((a, b) => a.prio - b.prio);
     // Begränsa minnet för höjddata (LRU). Ett höjdrutnät är bara ~5 kB.
@@ -419,6 +425,93 @@ export class Terrain {
       arr.sort((a, b) => a.used - b.used);
       for (let i = 0; i < arr.length && this.data.size > 1000; i++) this.data.delete(arr[i].key);
     }
+  }
+
+  // Baslager: grova rutor (BASE_Z, en enda flygbild och ett glest höjdrutnät var) runt och framför fordonet.
+  // De hämtas först av allt och ritas före och under all annan mark utan djup, så att de bara syns där
+  // de vanliga rutorna inte hunnit laddas – även i extrem fart och höjd ser man direkt hur marken ser ut.
+  planBase(pos, now) {
+    if (!this.base) this.base = new Map();
+    const keys = new Set(), n = 1 << BASE_Z, m = this.motion;
+    const add = (x, z, r) => {
+      const t = geo.worldToTile(BASE_Z, x, z);
+      for (let j = -r; j <= r; j++) for (let i = -r; i <= r; i++) {
+        const tx = t.tx + i, ty = t.ty + j;
+        if (tx >= 0 && ty >= 0 && tx < n && ty < n) keys.add(BASE_Z + '/' + tx + '/' + ty);
+      }
+    };
+    add(pos.x, pos.z, 1);
+    if (m.v > 50) for (const sec of [3, 6, 10]) add(pos.x + m.x * m.v * sec, pos.z + m.z * m.v * sec, 0);
+    const P = this.cfg.source === 'street' ? 'm' : 'h', photo = this.cfg.photo && (this.cfg.source === 'hires' || this.cfg.source === 'street');
+    for (const key of keys) {
+      const [, tx, ty] = key.split('/').map(Number);
+      let d = this.data.get(key);
+      if (!d) d = this.requestData(BASE_Z, tx, ty);
+      d.used = now; d.prio = 0;
+      this.want.add(key);
+      let b = this.base.get(key);
+      if (!b) this.base.set(key, b = { mesh: null, tex: null, wantTex: photo ? P + '0/' + key : null });
+      if (b.wantTex) this.getTexture(b.wantTex).base = true;
+    }
+    for (const [key, b] of Array.from(this.base)) if (!keys.has(key)) { this.disposeBase(b); this.base.delete(key); }
+  }
+
+  // En basruta per bildruta: byggs när höjddatan finns, och igen när flygbilden kommit
+  stepBase() {
+    if (!this.base) return;
+    for (const [key, b] of this.base) {
+      if (b.mesh && (b.tex || !b.wantTex || !this.textures.has(b.wantTex) || this.textures.get(b.wantTex).state !== 'ok')) continue;
+      const d = this.data.get(key);
+      if (!d || d.state !== 'ok' || !d.h) continue;
+      this.buildBase(b, d);
+      return;
+    }
+  }
+
+  buildBase(b, d) {
+    this.disposeBase(b);
+    const t = b.wantTex ? this.textures.get(b.wantTex) : null, photo = !!(t && t.state === 'ok');
+    const R = 16, n = R + 1, size = geo.tileSize(d.z), cell = size / R, DG = d.G, st = (DG - 1) / R;
+    const pos = new Float32Array(n * n * 3), uv = new Float32Array(n * n * 2), col = new Float32Array(n * n * 3);
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const k = j * n + i, g = Math.round(j * st) * DG + Math.round(i * st);
+      pos[k * 3] = i * cell; pos[k * 3 + 1] = d.h[g]; pos[k * 3 + 2] = j * cell;
+      uv[k * 2] = i / R; uv[k * 2 + 1] = 1 - j / R;
+      const c = d.water && d.water[g] === 1 ? WAIT_WATER : WAIT_GREEN;
+      col[k * 3] = c[0]; col[k * 3 + 1] = c[1]; col[k * 3 + 2] = c[2];
+    }
+    const idx = new Uint16Array(R * R * 6);
+    let p = 0;
+    for (let j = 0; j < R; j++) for (let i = 0; i < R; i++) {
+      const a = j * n + i, bb = a + 1, c = a + n, dd = c + 1;
+      idx[p++] = a; idx[p++] = c; idx[p++] = bb; idx[p++] = bb; idx[p++] = c; idx[p++] = dd;
+    }
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    if (photo) geom.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    else geom.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    geom.setIndex(new THREE.BufferAttribute(idx, 1));
+    geom.computeBoundingSphere();
+    const mat = new THREE.MeshBasicMaterial(photo ? { map: t.tex } : { vertexColors: true });
+    mat.depthWrite = false;                 // all annan mark ritas ovanpå
+    mat.color.copy(this.tint);
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.renderOrder = -10;
+    const o = geo.tileOrigin(d.z, d.tx, d.ty);
+    mesh.position.set(o.x, 0, o.z);
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    if (photo) t.refs++;
+    b.mesh = mesh; b.tex = photo ? b.wantTex : null;
+    this.group.add(mesh);
+  }
+
+  disposeBase(b) {
+    if (!b.mesh) return;
+    this.group.remove(b.mesh);
+    b.mesh.geometry.dispose(); b.mesh.material.dispose();
+    if (b.tex) { const t = this.textures.get(b.tex); if (t) t.refs--; }
+    b.mesh = null; b.tex = null;
   }
 
   // Kanter mot grövre grannar (lägre zoomnivå eller glesare rutnät): kantpunkterna läggs exakt på
