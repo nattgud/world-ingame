@@ -513,6 +513,7 @@ export class Buildings {
     let tris = 0, missing = false;
     const z = this.terrain.shownZ;
     this.signs.begin();
+    const coarse = new Map();          // hus vars grundhöjd kom från grövre mark: z15-ruta -> datanyckeln som användes
     for (const c of cand) {
       if (++step % 16 === 0 && !work.ok()) yield;
       const b = c.b, n = b.pts.length >> 1;
@@ -526,8 +527,11 @@ export class Buildings {
       const church = this.detail ? b.church : null;
       const cost = church ? 40 : n * 2 + (b.gable ? 6 : b.roof.length);
       if (tris + cost > budget) break;
-      // Grundhöjd = lägsta markhöjden under hörnen (cachas per zoomnivå)
-      if (b.baseZ !== z) {
+      // Grundhöjd = lägsta markhöjden under hörnen. Cachas per marken som syns under huset (ruta, rutnät,
+      // version) – syns först en grov ruta räknas den om när den finare kommer, annars hamnar hus under marken
+      const fd = this.terrain.findData(c.o.x + b.cx, c.o.z + b.cz);
+      const bk = fd ? fd.data.key + ':' + fd.res + ':' + (fd.data.ver || 0) + ':' + z : null;
+      if (b.baseZ !== bk) {
         let mn = 1e9;
         for (let i = 0; i < n; i++) {
           const hh = this.terrain.heightAt(c.o.x + b.pts[i * 2], c.o.z + b.pts[i * 2 + 1]);
@@ -535,7 +539,11 @@ export class Buildings {
           if (hh < mn) mn = hh;
         }
         if (mn == null) { missing = true; continue; }
-        b.base = mn - 0.5; b.baseZ = z;
+        b.base = mn - 0.5; b.baseZ = bk;
+      }
+      if (fd && fd.data.z < 15) {
+        const t15 = geo.worldToTile(15, c.o.x + b.cx, c.o.z + b.cz);
+        coarse.set('15/' + t15.tx + '/' + t15.ty, fd.data.key);
       }
       tris += cost;
       const x0 = c.o.x - ox, z0 = c.o.z - oz, y0 = b.base, y1 = b.base + b.h + 0.5;
@@ -656,6 +664,7 @@ export class Buildings {
 
     this.removeMesh();
     this.roofChunks = roofChunks;
+    this.coarse = coarse;
     if (missing) this.dirty = true;     // marken under några hus var inte laddad – försök igen snart
     const all = [wall, sg, ...buckets.values()].filter((h) => h.P.length);
     if (!all.length) return;
@@ -829,6 +838,11 @@ export class Buildings {
 
   // Har terrängen under taken bytts (skarpare flygbild laddad, eller rutan byggts om)? Då byggs taken om.
   roofsStale() {
+    // Finare mark syns nu under hus som fick grundhöjden från grövre mark: bygg om (annars hamnar de under marken)
+    if (this.coarse) for (const key of this.coarse.keys()) {
+      const ch = this.terrain.chunks.get(key);
+      if (ch && ch.mesh.visible) return true;
+    }
     if (!this.roofChunks) return false;
     for (const [key, ch] of this.roofChunks) {
       const now = this.terrain.chunks.get(key);
