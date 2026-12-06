@@ -115,6 +115,8 @@ function autoMods(L) {
   if (L >= 3) { m.ext = 0.5; m.aniso = 4; }
   if (L >= 4) { m.bld = 0.7; m.lead = 0.5; }
   if (L >= 6) m.view = 0.7;
+  // Lyktstolpar, tåg, flyg, fartyg och andra spelares fordon: kortare räckvidd vid lagg
+  m.near = L >= 9 ? 0.35 : L >= 6 ? 0.5 : L >= 3 ? 0.7 : 1;
   if (L >= 7) { m.far = 0; m.treeOff = true; m.fade = 0; m.water = false; m.bdetail = false; }   // vattenytan: flygbilden visar ändå sjön
   if (L >= 8) { m.lods = true; m.bld = 0.5; }
   // Upplösningen sänks sist (först kortare sikt, färre byggnader, inga träd)
@@ -364,6 +366,7 @@ function updateDayNight(now, p) {
       blob.material.opacity = 0.35 * (1 - daynight.night * 0.6);
     }
   }
+  lights.setRange(autoM.near); live.rangeMul = mp.rangeMul = autoM.near;
   if (autoM.lamps) lights.update(p, daynight.night, now);
   if (autoM.signs) signs.update(p, now);
   // Billyktor: lyser upp marken framför bilen (i markens shader, headlight.js)

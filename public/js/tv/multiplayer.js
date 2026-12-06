@@ -45,6 +45,7 @@ function labelTexture(text, rgb) {
 export class Multiplayer {
   constructor(scene) {
     this.scene = scene;
+    this.rangeMul = 1;          // den automatiska kvaliteten: fordonen ritas på kortare avstånd vid lagg
     this.id = 0;
     this.online = 0;
     this.others = new Map();     // id -> spelare
@@ -208,7 +209,7 @@ export class Multiplayer {
       if (p.fresh || p.disp.distanceToSquared(_v) > 60 * 60) { p.disp.copy(_v); p.dq.copy(p.q); p.fresh = false; }
       else { p.disp.lerp(_v, k); p.dq.slerp(p.q, kq); }
       const vis = !p.hidden;
-      const near = camera.position.distanceTo(p.disp) < MESH_RANGE;
+      const near = camera.position.distanceTo(p.disp) < MESH_RANGE * this.rangeMul;
       p.mesh.visible = vis && near;
       if (vis && !near && nd < this.maxDots) this.addDot(nd++, camera, p.disp.x, p.disp.y, p.disp.z, PALETTE[p.id % PALETTE.length]);
       p.mesh.position.copy(p.disp);

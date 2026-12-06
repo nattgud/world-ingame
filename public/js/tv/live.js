@@ -77,6 +77,7 @@ export class LiveTraffic {
   constructor(scene, terrain) {
     this.scene = scene;
     this.terrain = terrain;
+    this.rangeMul = 1;          // den automatiska kvaliteten: kortare räckvidd vid lagg
     this.group = new THREE.Group();
     scene.add(this.group);
     this.air = new Map();       // hex -> plan
@@ -194,7 +195,7 @@ export class LiveTraffic {
       o.label = 'Tåg ' + (num || key.split('/')[0]) + (kind ? ' · ' + kind : '');
       // Var tåget är nu enligt rapporten: från rapportens läge framåt längs spåret
       const M = geo.M, px = (lonToX(lon) - geo.X0) * M, pz = (latToY(lat) - geo.Y0) * M;
-      const near = !cam || Math.hypot(px - cam.x, pz - cam.z) < TRAIN_RANGE + 3000;
+      const near = !cam || Math.hypot(px - cam.x, pz - cam.z) < TRAIN_RANGE * this.rangeMul + 3000;
       const E = this.walkRail(px, pz, bx, bz, this.trainDist(o, now), near);
       const hx = (o.X - geo.X0) * M, hz = (o.Y - geo.Y0) * M;
       const turned = v > 0.5 && o.dir.x * bx + o.dir.z * bz < 0;         // vänt (ändstation)
@@ -318,7 +319,7 @@ export class LiveTraffic {
       o.X = hx / M + geo.X0; o.Y = hz / M + geo.Y0;
       const hd = Math.hypot(hx - cam.x, hz - cam.z);
       // Inget spår i närheten: tåget går i tunnel (tunnlar finns inte i spårdatan) eller spåren har inte laddats
-      if (hd > TRAIN_RANGE || !s2) { if (o.group) o.group.visible = false; o.shown = false; continue; }
+      if (hd > TRAIN_RANGE * this.rangeMul || !s2) { if (o.group) o.group.visible = false; o.shown = false; continue; }
       if (!o.group) {
         o.group = new THREE.Group();
         const lk = o.look = trainLook(o.kind);
@@ -502,7 +503,7 @@ export class LiveTraffic {
       o.disp.copy(o.pred).add(o.err);
       const dx = o.disp.x - cam.x, dz = o.disp.z - cam.z;
       const hd = Math.hypot(dx, dz);
-      if (hd > AIR_RANGE) { if (o.mesh) o.mesh.visible = false; o.shown = false; if (hd > AIR_RANGE + 2000) { o.farUntil = t + 1000; o.err.set(0, 0, 0); } continue; }
+      if (hd > AIR_RANGE * this.rangeMul) { if (o.mesh) o.mesh.visible = false; o.shown = false; if (hd > AIR_RANGE + 2000) { o.farUntil = t + 1000; o.err.set(0, 0, 0); } continue; }
       if (!o.mesh) {
         o.mesh = this.cloneProto(o.kind);
         o.mesh.rotation.order = 'YXZ';
@@ -549,7 +550,7 @@ export class LiveTraffic {
       o.disp.copy(o.pred).add(o.err);
       const dx = o.disp.x - cam.x, dz = o.disp.z - cam.z;
       const hd = Math.hypot(dx, dz);
-      if (hd > SHIP_RANGE) { if (o.mesh) o.mesh.visible = false; o.shown = false; if (hd > SHIP_RANGE + 1000) { o.farUntil = t + 1000; o.err.set(0, 0, 0); } continue; }
+      if (hd > SHIP_RANGE * this.rangeMul) { if (o.mesh) o.mesh.visible = false; o.shown = false; if (hd > SHIP_RANGE + 1000) { o.farUntil = t + 1000; o.err.set(0, 0, 0); } continue; }
       const g = this.terrain.heightAt(o.disp.x, o.disp.z);
       if (g == null) { if (o.mesh) o.mesh.visible = false; continue; }
       if (!o.mesh) {

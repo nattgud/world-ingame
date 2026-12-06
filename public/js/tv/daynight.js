@@ -186,6 +186,15 @@ export class StreetLights {
     this.last = { x: 1e9, z: 1e9, t: 0 };
     this.busy = false;
     this.count = 0;
+    this.items = null;           // [x, z, nx, nz] per lykta (samma ordning som instanserna)
+    this.rangeMul = 1;           // den automatiska kvaliteten: kortare räckvidd och färre lyktor vid lagg
+    this.gen = -1; this.snapI = 0;
+  }
+
+  setRange(mul) {
+    if (Math.abs(mul - this.rangeMul) < 0.01) return;
+    this.rangeMul = mul;
+    this.last.t = -1e9;          // bygg om direkt
   }
 
   shift(dx, dz) {
@@ -199,7 +208,7 @@ export class StreetLights {
     if (this.heads) { this.group.remove(this.heads); this.heads.geometry.dispose(); this.heads = null; }
     if (this.pools) { this.group.remove(this.pools); this.pools.dispose(); this.pools = null; }
     if (this.poles) { this.group.remove(this.poles); this.poles.dispose(); this.poles = null; }
-    this.count = 0;
+    this.count = 0; this.items = null;
   }
 
   // Stolparna står kvar dygnet runt; skenet och ljuskäglorna tänds på natten
@@ -210,8 +219,9 @@ export class StreetLights {
     this.poolMat.opacity = k * 0.5;
     if (this.heads) this.heads.visible = on;
     if (this.pools) this.pools.visible = on;
+    this.snap();
     const moved = Math.hypot(pos.x - this.last.x, pos.z - this.last.z);
-    if (this.busy || (moved < 300 && now - this.last.t < 20000) || now - this.last.t < 1500) return;
+    if (this.busy || (moved < 300 * this.rangeMul && now - this.last.t < 20000) || now - this.last.t < 1500) return;
     this.last.x = pos.x; this.last.z = pos.z; this.last.t = now;
     this.rebuild(pos.x, pos.z);
   }
@@ -219,8 +229,8 @@ export class StreetLights {
   async rebuild(px, pz) {
     this.busy = true;
     try {
-      const RZ = 14, s = geo.tileSize(RZ);
-      const a = geo.worldToTile(RZ, px - LAMP_RADIUS, pz - LAMP_RADIUS), b = geo.worldToTile(RZ, px + LAMP_RADIUS, pz + LAMP_RADIUS);
+      const RZ = 14, s = geo.tileSize(RZ), RAD = LAMP_RADIUS * this.rangeMul, MAX = Math.round(MAX_LAMPS * this.rangeMul * this.rangeMul);
+      const a = geo.worldToTile(RZ, px - RAD, pz - RAD), b = geo.worldToTile(RZ, px + RAD, pz + RAD);
       const tiles = [];
       for (let ty = a.ty; ty <= b.ty; ty++) for (let tx = a.tx; tx <= b.tx; tx++) tiles.push([tx, ty, this.terrain.roadTile(tx, ty)]);
       const res = await Promise.all(tiles.map((t) => t[2]));
@@ -264,7 +274,7 @@ export class StreetLights {
               if (X < 0 || Y < 0 || X >= 4096 || Y >= 4096) continue;    // bufferten: finns i granntilen
               if (lit === 0 && !urban(X, Y)) continue;
               const wx = o.x + X * m, wz = o.z + Y * m;
-              if (Math.abs(wx - px) > LAMP_RADIUS || Math.abs(wz - pz) > LAMP_RADIUS) continue;
+              if (Math.abs(wx - px) > RAD || Math.abs(wz - pz) > RAD) continue;
               // Stolpen vid vägkanten, armen ut över körbanan
               const nx = -(y1 - y0) * m / len, nz = (x1 - x0) * m / len;
               const sx = wx + nx * off, sz = wz + nz * off;
@@ -275,7 +285,7 @@ export class StreetLights {
         }
       }
       // Närmaste först om de är fler än taket
-      if (lamps.length > MAX_LAMPS) { lamps.sort((p, q) => p[4] - q[4]); lamps.length = MAX_LAMPS; }
+      if (lamps.length > MAX) { lamps.sort((p, q) => p[4] - q[4]); lamps.length = MAX; }
       this.build(lamps);
     } finally { this.busy = false; }
   }
@@ -288,22 +298,16 @@ export class StreetLights {
     const hp = new Float32Array(n * 3);
     const pools = new THREE.InstancedMesh(this.poolGeom, this.poolMat, n);
     const poles = new THREE.InstancedMesh(this.poleGeom, this.poleMat, n);
-    const mtx = new THREE.Matrix4(), rot = new THREE.Matrix4();
+    const items = [];
     let k = 0;
     for (let i = 0; i < n; i++) {
       const [x, z, nx, nz] = lamps[i];
       if (this.terrain.roadNear(x, z, 0.3)) continue;              // stolpen skulle stå på en annan väg
-      const hx = x - nx * ARM, hz = z - nz * ARM;
-      const g = this.terrain.heightAt(x, z), g2 = this.terrain.heightAt(hx, hz);
-      if (g == null || g2 == null) continue;
-      rot.makeRotationY(Math.atan2(nz, -nx));                         // lokalt +x → mot vägen
-      mtx.makeTranslation(x, g - 0.2, z).multiply(rot);
-      poles.setMatrixAt(k, mtx);
-      hp[k * 3] = hx; hp[k * 3 + 1] = g + LAMP_H - 0.45; hp[k * 3 + 2] = hz;
-      mtx.makeTranslation(hx - nx * 1.5, g2 + 0.35, hz - nz * 1.5);
-      pools.setMatrixAt(k, mtx);
+      if (!this.place(poles, pools, hp, k, x, z, nx, nz)) continue;
+      items.push([x, z, nx, nz]);
       k++;
     }
+    this.items = items; this.gen = this.terrain.drawGen || 0; this.snapI = items.length;
     for (const im of [pools, poles]) { im.count = k; im.instanceMatrix.needsUpdate = true; im.frustumCulled = false; }
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.BufferAttribute(hp, 3));
@@ -314,7 +318,39 @@ export class StreetLights {
     this.group.add(poles, pools, this.heads);
     this.count = k;
   }
+
+  // Lykta k på den ritade marken (terrain.drawnHeight). false om marken inte finns där än.
+  place(poles, pools, hp, k, x, z, nx, nz) {
+    const hx = x - nx * ARM, hz = z - nz * ARM;
+    const g = this.terrain.drawnHeight(x, z), g2 = this.terrain.drawnHeight(hx, hz);
+    if (g == null || g2 == null) return false;
+    _rot.makeRotationY(Math.atan2(nz, -nx));                          // lokalt +x → mot vägen
+    _mtx.makeTranslation(x, g - 0.2, z).multiply(_rot);
+    poles.setMatrixAt(k, _mtx);
+    hp[k * 3] = hx; hp[k * 3 + 1] = g + LAMP_H - 0.45; hp[k * 3 + 2] = hz;
+    _mtx.makeTranslation(hx - nx * 1.5, g2 + 0.35, hz - nz * 1.5);
+    pools.setMatrixAt(k, _mtx);
+    return true;
+  }
+
+  // Marken under lyktorna har bytts (finare/grövre ruta, ny höjddata): flytta dem till den nya höjden,
+  // högst 150 per bildruta
+  snap() {
+    if (!this.items) return;
+    const gen = this.terrain.drawGen || 0;
+    if (gen !== this.gen) { this.gen = gen; this.snapI = 0; }
+    if (this.snapI >= this.items.length) return;
+    const hp = this.heads.geometry.attributes.position.array, end = Math.min(this.items.length, this.snapI + 300);
+    for (let k = this.snapI; k < end; k++) {
+      const [x, z, nx, nz] = this.items[k];
+      this.place(this.poles, this.pools, hp, k, x, z, nx, nz);
+    }
+    this.snapI = end;
+    this.poles.instanceMatrix.needsUpdate = true; this.pools.instanceMatrix.needsUpdate = true;
+    this.heads.geometry.attributes.position.needsUpdate = true;
+  }
 }
+const _mtx = new THREE.Matrix4(), _rot = new THREE.Matrix4();
 
 // ---------------------------------------------------------------------------
 // Ljus på långt håll: en lysande prick per punkt i bebyggelsen (från servern, z10-tiles ~22 km),

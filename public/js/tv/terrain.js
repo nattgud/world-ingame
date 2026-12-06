@@ -238,7 +238,7 @@ export class Terrain {
     // tunga jobb i samma bildruta – det var de som gav hack.
     const turn = this._turn = ((this._turn || 0) + 1) % 3;
     let heavy = 0;
-    const may = (q) => work.ok() || (!heavy && (q === turn || !this.queueFor(turn)));
+    const may = (q) => work.ok() || (!heavy && (q === turn || !this.queueFor(turn)));   // turn 2: ingen avkodning/bygge över budgeten
     while (this.decodeQueue.length && may(0)) {
       const [d, img, m] = this.decodeQueue.shift();
       if (this.data.get(d.key) !== d) continue;
@@ -263,7 +263,8 @@ export class Terrain {
       n++; heavy++;
     }
     // En ny textur per bildruta: uppladdningen sker när den ritas och räknas inte av work.ok()
-    if (this.texReady.length && (turn === 2 || !heavy)) this.activateTexture(...this.texReady.shift());
+    // (alltid en per bildruta: annars hinner rutor byggas med grön mark i väntan på bilden)
+    if (this.texReady.length) this.activateTexture(...this.texReady.shift());
     if (n || this.visDirty) this.updateVisibility();
     // Frigör texturer som laddats klart men inte längre används
     if (now - (this.lastTexGc || 0) > 3000) {
@@ -456,6 +457,13 @@ export class Terrain {
     for (const [key, b] of Array.from(this.base)) if (!keys.has(key)) { this.disposeBase(b); this.base.delete(key); }
   }
 
+  // Täcker en basruta med flygbild rutan (z, tx, ty)?
+  baseHasTex(z, tx, ty) {
+    if (!this.base || z < BASE_Z) return false;
+    const sh = z - BASE_Z, b = this.base.get(BASE_Z + '/' + (tx >> sh) + '/' + (ty >> sh));
+    return !!(b && b.mesh && b.tex);
+  }
+
   // En basruta per bildruta: byggs när höjddatan finns, och igen när flygbilden kommit
   stepBase() {
     if (!this.base) return;
@@ -566,6 +574,15 @@ export class Terrain {
             }
           }
           if (area >= 0.999) { for (const k of kids) show.add(k); continue; }
+          // Annars en förälder med bild (grövre men riktig mark) – grön mark bara när ingen bild alls finns
+          let up = null;
+          for (let z = L.z - 1, x = L.tx >> 1, y = L.ty >> 1; z >= MIN_Z && !up; z--, x >>= 1, y >>= 1) {
+            const pc = this.chunks.get(z + '/' + x + '/' + y);
+            if (pc && pc.texKey) up = pc.key;
+          }
+          if (up) { show.add(up); continue; }
+          // Ingen alls: visa inte den gröna rutan om baslagret har bild där (det syns då i stället)
+          if (this.baseHasTex(L.z, L.tx, L.ty)) continue;
         }
         show.add(L.key); continue;
       }
@@ -617,6 +634,7 @@ export class Terrain {
       if (!vis && !(this.want && this.want.has(key))) { this.disposeChunk(key); continue; }
       if (!vis && ch.hideAt > now) { this.visDirty = true; ch.mesh.visible = true; continue; }
       ch.hideAt = 0;
+      if (ch.mesh.visible !== vis) this.drawGen = (this.drawGen || 0) + 1;
       ch.mesh.visible = vis;
       if (vis) { count++; tris += ch.tris; }
     }
@@ -2010,6 +2028,20 @@ export class Terrain {
   }
 
   // Marken som bilen kör på (som fineHeight, men utan sidoeffekter), eller null om finaste höjdrutan saknas
+  // Höjden på marken som faktiskt ritas (den synliga rutans trianglar, även en grov ruta långt bort).
+  // Saker som står på marken (lyktstolpar) följer den – annars svävar eller sjunker de där den ritade
+  // marken skiljer sig från höjddatan. drawGen ökar när någon ruta byts, så att de kan justeras.
+  drawnHeight(x, z) {
+    for (let zz = MAX_Z; zz >= MIN_Z; zz--) {
+      const t = geo.worldToTile(zz, x, z), ch = this.chunks.get(zz + '/' + t.tx + '/' + t.ty);
+      if (!ch || !ch.mesh.visible) continue;
+      const d = this.data.get(ch.key);
+      if (!d || !d.h) break;
+      return sampleTri(d, Math.min(ch.res, d.G - 1), t.u, t.v);
+    }
+    return this.heightAt(x, z);
+  }
+
   meshHeight(x, z) {
     const t = geo.worldToTile(MAX_Z, x, z), d = this.data.get(MAX_Z + '/' + t.tx + '/' + t.ty);
     return d && d.state === 'ok' && !d.synthetic ? sampleTri(d, Math.min(d.G - 1, this.nearRes()), t.u, t.v) : null;
