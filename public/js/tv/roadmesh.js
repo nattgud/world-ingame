@@ -924,3 +924,80 @@ function simplify(pts, tol) {
   }
   return pts.filter((_, i) => keep[i]);
 }
+
+// Markhöjd på en chunks trianglar (d: { h, G }, res: chunkens rutnät, u/v 0..1). Samma diagonal som terrain.js
+export function sampleTri(d, res, u, v) {
+  const N = d.G, step = (N - 1) / res;
+  const fx = Math.min(Math.max(u, 0), 0.999999) * res, fy = Math.min(Math.max(v, 0), 0.999999) * res;
+  const i = Math.floor(fx), j = Math.floor(fy), a = fx - i, b = fy - j;
+  const H = (ii, jj) => d.h[(jj * step) * N + ii * step];
+  const h00 = H(i, j), h10 = H(i + 1, j), h01 = H(i, j + 1), h11 = H(i + 1, j + 1);
+  if (a + b <= 1) return h00 + (h10 - h00) * a + (h01 - h00) * b;
+  return h11 + (h01 - h11) * (1 - a) + (h10 - h11) * (1 - b);
+}
+
+// Delar av vägen l (kod, x0, y0, … i z14-enheter, sc m per enhet) som går genom eller längs skog.
+// rings = skogsytor i samma enheter. Punkter var ~8 m testas en bit ut på båda sidor om vägen
+// (skogsytorna slutar ofta vid vägkanten); korta glapp fylls i och varje del förlängs lite.
+const FOREST_STEP = 8, FOREST_SIDE = 7, FOREST_GAP = 40, FOREST_PAD = 12;
+export function forestRuns(l, rings, sc) {
+  const out = [];
+  if (l.length < 5) return out;
+  // Ringarnas omskrivna rektanglar (snabb sållning)
+  const boxes = rings.map((r) => {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i < r.length; i += 2) { const x = r[i], y = r[i + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    return [x0, y0, x1, y1];
+  });
+  const inside = (px, py) => {
+    let c = false;
+    for (let k = 0; k < rings.length; k++) {
+      const b = boxes[k];
+      if (px < b[0] || px > b[2] || py < b[1] || py > b[3]) continue;
+      const r = rings[k], n = r.length >> 1;
+      for (let i = 0, j = n - 1; i < n; j = i++) {
+        const yi = r[i * 2 + 1], yj = r[j * 2 + 1];
+        if ((yi > py) !== (yj > py) && px < r[j * 2] + (py - yj) / (yi - yj) * (r[i * 2] - r[j * 2])) c = !c;
+      }
+    }
+    return c;
+  };
+  // Tät punktlista längs vägen med avstånd s (m) och skog/inte skog
+  const side = (roadWidth(l[0]) / 2 + FOREST_SIDE) / sc, P = [];
+  let s = 0;
+  for (let i = 1; i + 3 < l.length; i += 2) {
+    const ax = l[i], ay = l[i + 1], bx = l[i + 2], by = l[i + 3];
+    const len = Math.hypot(bx - ax, by - ay) * sc;
+    if (len <= 0) continue;
+    const nx = -(by - ay) / (len / sc), ny = (bx - ax) / (len / sc);
+    const steps = Math.max(1, Math.ceil(len / FOREST_STEP));
+    for (let k = i === 1 ? 0 : 1; k <= steps; k++) {
+      const f = k / steps, x = ax + (bx - ax) * f, y = ay + (by - ay) * f;
+      const f2 = inside(x + nx * side, y + ny * side) || inside(x - nx * side, y - ny * side) || inside(x, y);
+      P.push(x, y, s + len * f, f2 ? 1 : 0);
+    }
+    s += len;
+  }
+  // Glapp kortare än FOREST_GAP räknas som skog; förläng varje del FOREST_PAD m åt båda hållen
+  const n = P.length / 4, on = new Uint8Array(n);
+  for (let i = 0; i < n; i++) on[i] = P[i * 4 + 3];
+  for (let i = 0, last = -1; i < n; i++) {
+    if (!on[i]) continue;
+    if (last >= 0 && i - last > 1 && P[i * 4 + 2] - P[last * 4 + 2] < FOREST_GAP) for (let j = last + 1; j < i; j++) on[j] = 2;
+    last = i;
+  }
+  const grow = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (!on[i]) continue;
+    grow[i] = 1;
+    for (let j = i - 1; j >= 0 && P[i * 4 + 2] - P[j * 4 + 2] <= FOREST_PAD; j--) grow[j] = 1;
+    for (let j = i + 1; j < n && P[j * 4 + 2] - P[i * 4 + 2] <= FOREST_PAD; j++) grow[j] = 1;
+  }
+  let cur = null;
+  for (let i = 0; i < n; i++) {
+    if (grow[i]) { if (!cur) cur = [l[0]]; cur.push(P[i * 4], P[i * 4 + 1]); }
+    else if (cur) { if (cur.length >= 5) out.push(cur); cur = null; }
+  }
+  if (cur && cur.length >= 5) out.push(cur);
+  return out;
+}

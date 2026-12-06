@@ -14,7 +14,7 @@ import { geo, EARTH_C } from './geo.js';
 import { work } from './work.js';
 import { decodeTerrarium } from './demdecode.js';
 import { addHeadlight } from './headlight.js';
-import { buildRoadGeometry, bridgeDeckAt, bridgeHalfWidth, deckEdge, crossBridges, drawsRoad, railCuts, roadWidth, bridgeGroups, groupDeckAt, deckHeightAt } from './roadmesh.js';
+import { buildRoadGeometry, forestRuns, sampleTri, bridgeDeckAt, bridgeHalfWidth, deckEdge, crossBridges, drawsRoad, railCuts, roadWidth, bridgeGroups, groupDeckAt, deckHeightAt } from './roadmesh.js';
 const smooth01 = (t) => t * t * (3 - 2 * t);
 // Fri höjd (m) från marken till körbanan på en bro över en väg (per vägklass), och största lutning på
 // rampen upp dit. 0 motorväg … 6 skogsbilväg, 7 gång/cykel, 8 järnväg, 9 infart.
@@ -30,72 +30,6 @@ const BRIDGE_EXT = 25;
 // slutar för tidigt) flyttas änden ut till där sluttningen börjar: brantare än BRIDGE_DIP, högst BRIDGE_CLIMB m
 const BRIDGE_DIP = 0.03, BRIDGE_CLIMB = 60, BRIDGE_IN = 3;
 const FLAT_DIP = 1.2;         // m: så djup svacka under en bro krävs (vatten, en väg i skärning) om inget annat kräver bron
-
-// Delar av vägen l (kod, x0, y0, … i z14-enheter, sc m per enhet) som går genom eller längs skog.
-// rings = skogsytor i samma enheter. Punkter var ~8 m testas en bit ut på båda sidor om vägen
-// (skogsytorna slutar ofta vid vägkanten); korta glapp fylls i och varje del förlängs lite.
-const FOREST_STEP = 8, FOREST_SIDE = 7, FOREST_GAP = 40, FOREST_PAD = 12;
-function forestRuns(l, rings, sc) {
-  const out = [];
-  if (l.length < 5) return out;
-  // Ringarnas omskrivna rektanglar (snabb sållning)
-  const boxes = rings.map((r) => {
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (let i = 0; i < r.length; i += 2) { const x = r[i], y = r[i + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
-    return [x0, y0, x1, y1];
-  });
-  const inside = (px, py) => {
-    let c = false;
-    for (let k = 0; k < rings.length; k++) {
-      const b = boxes[k];
-      if (px < b[0] || px > b[2] || py < b[1] || py > b[3]) continue;
-      const r = rings[k], n = r.length >> 1;
-      for (let i = 0, j = n - 1; i < n; j = i++) {
-        const yi = r[i * 2 + 1], yj = r[j * 2 + 1];
-        if ((yi > py) !== (yj > py) && px < r[j * 2] + (py - yj) / (yi - yj) * (r[i * 2] - r[j * 2])) c = !c;
-      }
-    }
-    return c;
-  };
-  // Tät punktlista längs vägen med avstånd s (m) och skog/inte skog
-  const side = (roadWidth(l[0]) / 2 + FOREST_SIDE) / sc, P = [];
-  let s = 0;
-  for (let i = 1; i + 3 < l.length; i += 2) {
-    const ax = l[i], ay = l[i + 1], bx = l[i + 2], by = l[i + 3];
-    const len = Math.hypot(bx - ax, by - ay) * sc;
-    if (len <= 0) continue;
-    const nx = -(by - ay) / (len / sc), ny = (bx - ax) / (len / sc);
-    const steps = Math.max(1, Math.ceil(len / FOREST_STEP));
-    for (let k = i === 1 ? 0 : 1; k <= steps; k++) {
-      const f = k / steps, x = ax + (bx - ax) * f, y = ay + (by - ay) * f;
-      const f2 = inside(x + nx * side, y + ny * side) || inside(x - nx * side, y - ny * side) || inside(x, y);
-      P.push(x, y, s + len * f, f2 ? 1 : 0);
-    }
-    s += len;
-  }
-  // Glapp kortare än FOREST_GAP räknas som skog; förläng varje del FOREST_PAD m åt båda hållen
-  const n = P.length / 4, on = new Uint8Array(n);
-  for (let i = 0; i < n; i++) on[i] = P[i * 4 + 3];
-  for (let i = 0, last = -1; i < n; i++) {
-    if (!on[i]) continue;
-    if (last >= 0 && i - last > 1 && P[i * 4 + 2] - P[last * 4 + 2] < FOREST_GAP) for (let j = last + 1; j < i; j++) on[j] = 2;
-    last = i;
-  }
-  const grow = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    if (!on[i]) continue;
-    grow[i] = 1;
-    for (let j = i - 1; j >= 0 && P[i * 4 + 2] - P[j * 4 + 2] <= FOREST_PAD; j--) grow[j] = 1;
-    for (let j = i + 1; j < n && P[j * 4 + 2] - P[i * 4 + 2] <= FOREST_PAD; j++) grow[j] = 1;
-  }
-  let cur = null;
-  for (let i = 0; i < n; i++) {
-    if (grow[i]) { if (!cur) cur = [l[0]]; cur.push(P[i * 4], P[i * 4 + 1]); }
-    else if (cur) { if (cur.length >= 5) out.push(cur); cur = null; }
-  }
-  if (cur && cur.length >= 5) out.push(cur);
-  return out;
-}
 
 const G = 33;                                 // höjdpunkter per sida i det avkodade rutnätet (grövre nivåer)
 const GF = 65;                                // … på finaste nivån (z15: ~10 m mellan punkterna, nära fordonet)
@@ -1162,6 +1096,53 @@ export class Terrain {
     this.group.add(mesh);
   }
 
+  // Vägarna (inte broarna) för en chunk byggs i vägtråden; meshen läggs till när svaret kommer (om chunken
+  // finns kvar). Utan tråd byggs de direkt.
+  roadJob(mesh, d, res, size, step, marks, lines, woods) {
+    if (this.roadWorker === undefined) {
+      this.roadWorker = null; this.roadJobs = new Map(); this.roadId = 0;
+      try {
+        const w = new Worker(new URL('./roadworker.js' + new URL(import.meta.url).search, import.meta.url), { type: 'module' });
+        w.onmessage = (ev) => this.onRoadGeom(ev.data);
+        w.onerror = () => { this.roadWorker = null; };
+        this.roadWorker = w;
+      } catch (e) { this.roadWorker = null; }
+    }
+    if (this.roadWorker) {
+      const id = ++this.roadId;
+      this.roadJobs.set(id, { mesh, key: d.key });
+      this.roadWorker.postMessage({ id, h: d.h.slice(), G: d.G, res, size, step, marks, lines, forest: woods.map((f) => ({ rings: f.rings, ls: f.ls, ox: f.ox, oz: f.oz, sc: f.sc })) });
+      return;
+    }
+    const all = lines.slice();
+    for (const f of woods) for (const l of f.ls) for (const part of forestRuns(l, f.rings, f.sc)) all.push({ l: part, ox: f.ox, oz: f.oz, sc: f.sc });
+    const g = buildRoadGeometry(all, size, (x, z) => sampleTri(d, res, x / size, z / size), () => null, { roads: true, marks, bridges: false, step });
+    this.addRoadMeshes(mesh, g.road, g.mark);
+  }
+
+  onRoadGeom(m) {
+    const j = this.roadJobs.get(m.id);
+    this.roadJobs.delete(m.id);
+    const ch = j && this.chunks.get(j.key);
+    if (!ch || ch.mesh !== j.mesh || m.error) return;   // chunken är redan ersatt eller borttagen
+    const mesh = j.mesh;
+    const geom = (o) => {
+      if (!o) return null;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(o.p, 3));
+      g.setAttribute('color', new THREE.BufferAttribute(o.c, 3));
+      g.setIndex(new THREE.BufferAttribute(o.i, 1));
+      g.computeBoundingSphere();
+      return g;
+    };
+    this.addRoadMeshes(mesh, geom(m.road), geom(m.mark));
+  }
+
+  addRoadMeshes(mesh, road, mark) {
+    if (road) { const m = new THREE.Mesh(road, this.matRoad); m.renderOrder = 1; mesh.add(m); }
+    if (mark) { const m = new THREE.Mesh(mark, this.matMark); m.renderOrder = 2; mesh.add(m); }
+  }
+
   // Vattenytan för en chunk: en fyrkant per ruta där något hörn är vatten, på vattnets nivå
   // (hav: 0 m). Ingen vattenyta = null. Barn till chunkens mesh: syns, flyttas och tas bort med den.
   // Vägar (om valt) och broar som egna barn-meshar till chunken: de följer chunkens trianglar och byggs
@@ -1171,8 +1152,7 @@ export class Terrain {
     const roads = !!this.cfg.roads && d.z >= ROAD_Z && this.cfg.source !== 'street';   // kartläget har redan vägar
     // Utan väglagret: vägar genom eller längs skog ritas ändå (i flygbilden döljs de av trädkronorna)
     const forest = !roads && d.z >= ROAD_Z && this.cfg.source !== 'street' && this.forestSrc ? this.forestSrc : null;
-    let forestLines = 0;
-    const RZ = 14, keys = [], lines = [], wait = [];
+    const RZ = 14, keys = [], lines = [], wait = [], plain = [], woods = [];
     if (d.z >= RZ) keys.push([d.tx >> (d.z - RZ), d.ty >> (d.z - RZ)]);
     else { const f = 1 << (RZ - d.z); for (let j = 0; j < f; j++) for (let i = 0; i < f; i++) keys.push([d.tx * f + i, d.ty * f + j]); }
     const O = geo.tileOrigin(d.z, d.tx, d.ty), sc = geo.tileSize(RZ) / 4096;
@@ -1215,18 +1195,19 @@ export class Terrain {
       }
       // Broar som hänger ihop: ett gemensamt däck med räcken längs ytterkanten (bara den här rutans del)
       for (const G of groups) lines.push({ group: G, ox: o.x - O.x, oz: o.z - O.z, ts: geo.tileSize(RZ) });
-      if (roads) for (const l of r) if (!(l[0] & 0x200) || this.flatBridge(l)) lines.push({ l, ox: o.x - O.x, oz: o.z - O.z, sc });
+      // Vanliga vägar och skogsvägar byggs i vägtråden (roadworker.js). Broar utan däck (platta) ritas inte.
+      if (roads) for (const l of r) if (!(l[0] & 0x200)) plain.push({ l, ox: o.x - O.x, oz: o.z - O.z, sc });
       if (forest) {
         const rings = forest(rx, ry);
         if (rings === undefined) wait.push('w' + k);          // skogen har inte kommit: bygg om sedan
         else if (rings.length) {
-          for (const l of r) {
-            if ((l[0] & 0x200 && !this.flatBridge(l)) || !drawsRoad(l[0] & 15)) continue;
-            for (const part of forestRuns(l, rings, sc)) { lines.push({ l: part, ox: o.x - O.x, oz: o.z - O.z, sc }); forestLines++; }
-          }
+          const ls = r.filter((l) => !(l[0] & 0x200) && drawsRoad(l[0] & 15));
+          if (ls.length) woods.push({ rings, ls, ox: o.x - O.x, oz: o.z - O.z, sc });
         }
       }
     }
+    const step = Math.min(cell, d.z >= MAX_Z ? 6 : 15), marks = d.z >= MARK_Z;
+    if (plain.length || woods.length) this.roadJob(mesh, d, res, size, step, marks, plain, woods);
     if (lines.length) {
       const hAt = (x, z) => sampleTri(d, res, x / size, z / size);
       const deck = (line) => line.ends || null;
@@ -1236,7 +1217,7 @@ export class Terrain {
       const deckBelow = (x, z, h) => this.deckBelow(O.x + x, O.z + z, h);
       // Brodäckens ovansida får chunkens flygbild (samma koordinater som marken)
       const uv = ph ? (x, z) => [(ph.ou + x / size) / ph.s, 1 - (ph.ov + z / size) / ph.s] : null;
-      const g = buildRoadGeometry(lines, size, hAt, deck, { roads: roads || forestLines > 0, marks: (roads || forestLines > 0) && d.z >= MARK_Z, bridges: true, step: Math.min(cell, d.z >= MAX_Z ? 6 : 15), onRoad, isWater, groundAt, deckBelow, uv });
+      const g = buildRoadGeometry(lines, size, hAt, deck, { roads: false, marks: false, bridges: true, step, onRoad, isWater, groundAt, deckBelow, uv });
       if (g.road) { const m = new THREE.Mesh(g.road, this.matRoad); m.renderOrder = 1; mesh.add(m); }
       if (g.mark) { const m = new THREE.Mesh(g.mark, this.matMark); m.renderOrder = 2; mesh.add(m); }
       if (g.bridge) mesh.add(new THREE.Mesh(g.bridge, this.matBridge));
@@ -2462,15 +2443,6 @@ export class Terrain {
 }
 
 // Triangelinterpolation i rutnätet med upplösning res (samma triangulering som meshen)
-function sampleTri(d, res, u, v) {
-  const N = d.G, step = (N - 1) / res;
-  const fx = clamp(u, 0, 0.999999) * res, fy = clamp(v, 0, 0.999999) * res;
-  const i = Math.floor(fx), j = Math.floor(fy), a = fx - i, b = fy - j;
-  const H = (ii, jj) => d.h[(jj * step) * N + ii * step];
-  const h00 = H(i, j), h10 = H(i + 1, j), h01 = H(i, j + 1), h11 = H(i + 1, j + 1);
-  if (a + b <= 1) return h00 + (h10 - h00) * a + (h01 - h00) * b;
-  return h11 + (h01 - h11) * (1 - a) + (h10 - h11) * (1 - b);
-}
 
 // Tilen (z, x, y) som en textur täcker: "h2/15/x/y" (högupplöst) eller "13/x/y" (satellit)
 function texTile(key) {

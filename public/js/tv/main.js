@@ -94,10 +94,11 @@ const autoOn = () => settings.autoq !== '0';
 //   4  byggnader på kortare avstånd           5  ingen gatubelysning
 //   6  siktavstånd 70 %                       7  inga ljus långt bort, inga träd, inga övertoningar
 //   8  grövre terräng, byggnader på halva avståndet
-//   9  siktavstånd 60 %, byggnader 40 %       10 siktavstånd 50 %, ingen anisotropisk filtrering
-//  11  terräng som Låg, siktavstånd 40 %, byggnader 30 %
-//  12  siktavstånd 35 %, byggnader 20 %       13 siktavstånd 30 %, byggnader 15 %  (svaga TV-apparater)
-// Upplösningen är alltid full (högst 1920×1080) – den sänks aldrig.
+//   9  siktavstånd 60 %, byggnader 40 %       10 siktavstånd 50 %, ingen anisotropisk filtrering, upplösning 85 %
+//  11  terräng som Låg, siktavstånd 40 %, byggnader 30 %, upplösning 70 %
+//  12  siktavstånd 35 %, byggnader 20 %, upplösning 55 %
+//  13  siktavstånd 30 %, byggnader 15 %, upplösning 40 %  (svaga TV-apparater)
+// Upplösningen (högst 1920×1080) sänks alltså sist, när allt annat redan sparats in.
 // Dessutom: steg 2 tar bort den extra täta terrängen närmast (Hög), steg 4 laddar skarpa flygbilder
 // på kortare försprång framför fordonet, steg 7 ritar kyrkor (m.fl. typer) som vanliga hus.
 // Tidsbudgeten för bakgrundsjobb (work.js) följer också med: mindre när det är trångt, mer när det finns tid.
@@ -116,12 +117,12 @@ function autoMods(L) {
   if (L >= 6) m.view = 0.7;
   if (L >= 7) { m.far = 0; m.treeOff = true; m.fade = 0; m.water = false; m.bdetail = false; }   // vattenytan: flygbilden visar ändå sjön
   if (L >= 8) { m.lods = true; m.bld = 0.5; }
-  // Upplösningen sänks aldrig (full upplösning även på TV-boxar): i stället kortare sikt och färre byggnader
+  // Upplösningen sänks sist (först kortare sikt, färre byggnader, inga träd)
   if (L >= 9) { m.view = 0.6; m.bld = 0.4; }
-  if (L >= 10) { m.view = 0.5; m.aniso = 1; }
-  if (L >= 11) { m.lods = 2; m.view = 0.4; m.bld = 0.3; }
-  if (L >= 12) { m.view = 0.35; m.bld = 0.2; }
-  if (L >= 13) { m.view = 0.3; m.bld = 0.15; }
+  if (L >= 10) { m.view = 0.5; m.aniso = 1; m.res = 0.85; }
+  if (L >= 11) { m.lods = 2; m.view = 0.4; m.bld = 0.3; m.res = 0.7; }
+  if (L >= 12) { m.view = 0.35; m.bld = 0.2; m.res = 0.55; }
+  if (L >= 13) { m.view = 0.3; m.bld = 0.15; m.res = 0.4; }
   return m;
 }
 let autoM = autoMods(0);
