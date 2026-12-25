@@ -10,6 +10,7 @@
  */
 import * as THREE from '../../lib/three/three.module.js';
 import { geo } from './geo.js';
+import { work } from './work.js';
 import { roadWidth } from './roadmesh.js';
 
 const RADIUS = 1200;          // m runt fordonet
@@ -176,15 +177,20 @@ export class SpeedSigns {
         });
       }
       if (signs.length > MAX_SIGNS) { signs.sort((p, q) => p[4] - q[4]); signs.length = MAX_SIGNS; }
-      this.build(signs);
+      await this.build(signs);
     } finally { this.busy = false; }
   }
 
-  build(signs) {
-    this.dispose();
-    this.group.position.set(0, 0, 0);
-    const by = new Map();
+  // I bitar om ~2 ms (de gamla skyltarna står kvar tills de nya är klara)
+  async build(signs) {
+    const by = new Map(), X = this.last.x, Z = this.last.z;
+    let t0 = performance.now();
     for (const sg of signs) {
+      if (performance.now() - t0 > 2) {
+        await new Promise((r) => setTimeout(r, 8));
+        if (this.last.x !== X || this.last.z !== Z) { this.last.x = 1e9; return; }      // origo flyttades: börja om
+        t0 = performance.now();
+      }
       if (this.terrain.roadNear(sg[0], sg[1], 1.0)) continue;          // minst 1 m från alla vägar (även den egna)
       const g = this.terrain.heightAt(sg[0], sg[1]);
       if (g == null) continue;
@@ -193,6 +199,8 @@ export class SpeedSigns {
       if (!a) by.set(sg[3], (a = []));
       a.push(sg);
     }
+    this.dispose();
+    this.group.position.set(0, 0, 0);
     const mtx = new THREE.Matrix4(), rot = new THREE.Matrix4();
     for (const [kmh, list] of by) {
       const im = new THREE.InstancedMesh(this.geom, this.mat(kmh), list.length);

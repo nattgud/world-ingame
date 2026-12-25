@@ -329,10 +329,12 @@ export class StreetLights {
   }
 
   // Lykta k på den ritade marken (terrain.drawnHeight). false om marken inte finns där än.
-  place(poles, pools, hp, k, x, z, nx, nz) {
+  // old: hoppa över (false) om höjden är densamma som förut
+  place(poles, pools, hp, k, x, z, nx, nz, old) {
     const hx = x - nx * ARM, hz = z - nz * ARM;
     const g = this.terrain.drawnHeight(x, z), g2 = this.terrain.drawnHeight(hx, hz);
     if (g == null || g2 == null) return false;
+    if (old && Math.abs(poles.instanceMatrix.array[k * 16 + 13] - g + 0.2) < 0.02 && Math.abs(pools.instanceMatrix.array[k * 16 + 13] - g2 - 0.35) < 0.02) return false;
     _rot.makeRotationY(Math.atan2(nz, -nx));                          // lokalt +x → mot vägen
     _mtx.makeTranslation(x, g - 0.2, z).multiply(_rot);
     poles.setMatrixAt(k, _mtx);
@@ -352,13 +354,19 @@ export class StreetLights {
       this.gen = gen; this.snapI = 0;
     }
     const hp = this.heads.geometry.attributes.position.array, end = Math.min(this.items.length, this.snapI + 100);
+    let lo = -1, hi = 0;
     for (let k = this.snapI; k < end; k++) {
       const [x, z, nx, nz] = this.items[k];
-      this.place(this.poles, this.pools, hp, k, x, z, nx, nz);
+      if (this.place(this.poles, this.pools, hp, k, x, z, nx, nz, true)) { if (lo < 0) lo = k; hi = k + 1; }
     }
     this.snapI = end;
-    this.poles.instanceMatrix.needsUpdate = true; this.pools.instanceMatrix.needsUpdate = true;
-    this.heads.geometry.attributes.position.needsUpdate = true;
+    if (lo < 0) return;
+    // Bara de flyttade lyktorna laddas upp till grafikkortet
+    for (const [a, n] of [[this.poles.instanceMatrix, 16], [this.pools.instanceMatrix, 16], [this.heads.geometry.attributes.position, 3]]) {
+      const r = a.updateRanges[0], s = r ? Math.min(r.start, lo * n) : lo * n, e = r ? Math.max(r.start + r.count, hi * n) : hi * n;
+      a.clearUpdateRanges(); a.addUpdateRange(s, e - s);
+      a.needsUpdate = true;
+    }
   }
 }
 const _mtx = new THREE.Matrix4(), _rot = new THREE.Matrix4();

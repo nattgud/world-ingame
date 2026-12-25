@@ -576,7 +576,7 @@ const OVERPASS_URLS = (process.env.OVERPASS_URLS || [
 async function handleBuildings(res, x, y) {
   const n = 1 << BUILDING_Z;
   if (x < 0 || y < 0 || x >= n || y >= n) return notFound(res);
-  const file = path.join(CACHE_DIR, 'buildings8', String(BUILDING_Z), String(x), y + '.json');
+  const file = path.join(CACHE_DIR, 'buildings9', String(BUILDING_Z), String(x), y + '.json');
   try {
     const data = await fs.promises.readFile(file);
     touch(file);
@@ -796,7 +796,7 @@ function ofmTile(x, y) {
 async function fetchBuildingsOFM(x, y, file) {
   const buf = await ofmTile(x, y);
   const layer = decodeMvt(buf, 'building');
-  const out = [];
+  const out = [], real = new Set(), info = new Map();     // real = verklig höjd (inte gissad), info = färger/takform
   if (layer) {
     const sc = 4096 / layer.extent;
     for (const f of layer.features) {
@@ -814,6 +814,9 @@ async function fetchBuildingsOFM(x, y, file) {
         const h = Math.min(rh === 5 ? guessHeight(ringArea(pp, y), Math.round(cx) * 7 + Math.round(cy)) : rh, 300);
         const pts = [Math.round(h * 10) / 10];
         for (let i = 0; i < ring.pts.length; i++) pts.push(Math.round(ring.pts[i] * sc));
+        if (rh !== 5) real.add(pts);
+        const col = cssHex(f.props.colour);
+        if (col) info.set(pts, ['', col]);
         out.push(pts);
       }
     }
@@ -825,8 +828,12 @@ async function fetchBuildingsOFM(x, y, file) {
   try { ov = await overtureTile(x, y); } catch (e) { console.warn('Overture misslyckades', x, y, e.message); }
   const types = [];
   if (ov) {
-    for (const [i, cls] of matchTypes(out, ov.typed)) types.push([i, cls]);
-    for (const b of mergeML(out, ov.ml, y)) out.push(b);
+    for (const [i, e] of matchOverture(out, ov.typed)) {
+      if (e.cls) types.push([i, e.cls]);
+      if (e.h > 0 && !real.has(out[i])) { out[i][0] = Math.round(Math.min(e.h, 300) * 10) / 10; real.add(out[i]); }
+      if (e.x) { const o = info.get(out[i]); info.set(out[i], o ? [e.x[0], e.x[1] || o[1], e.x[2], e.x[3]] : e.x); }
+    }
+    for (const b of mergeML(out, ov.ml, y, real)) out.push(b);
   }
   // Små byggnader mitt på vägar finns inte i verkligheten (felritade, eller bilar/skuggor som Overtures
   // maskin tog för hus): ta bort dem. Typindexen räknas om.
@@ -842,7 +849,12 @@ async function fetchBuildingsOFM(x, y, file) {
   }
   // Verksamheter i husen (OSM-punkter: skola, sjukhus, kyrka, mack …): p = [[index, klass], …]
   const pois = poiInBuildings(out, decodeMvt(buf, 'poi'));
-  const body = Buffer.from(JSON.stringify(Object.assign({ b: out }, types.length ? { t: types } : {}, pois.length ? { p: pois } : {})));
+  // u = ett tecken per hus: markanvändningen där det står (versal, eller _ i stället för -, = husets höjd är verklig, inte gissad).
+  // x = [[index, takform, fasadfärg, takfärg, fasadmaterial], …] för de hus som har sådana uppgifter.
+  const u = landuseOf(out, decodeMvt(buf, 'landuse')).map((c, i) => (real.has(out[i]) ? (c === '-' ? '_' : c.toUpperCase()) : c)).join('');
+  const xs = [];
+  out.forEach((b, i) => { const e = info.get(b); if (e) xs.push([i, ...e]); });
+  const body = Buffer.from(JSON.stringify(Object.assign({ b: out, u }, types.length ? { t: types } : {}, pois.length ? { p: pois } : {}, xs.length ? { x: xs } : {})));
   return ov ? saveBuffer(file, body) : body;
 }
 
@@ -937,16 +949,19 @@ async function overtureTile(x, y) {
     if (f.type !== 3) continue;
     const src = String(f.props['@geometry_source'] || '') + String(f.props.sources || f.props['@sources'] || '');
     const osm = !src || /"planet"|openstreetmap/i.test(src);
-    const cls = typeof f.props.class === 'string' ? f.props.class : null;
-    if (osm && !cls) continue;                      // OSM-hus utan typ: har vi redan
+    const P = f.props, cls = typeof P.class === 'string' ? P.class : SUBTYPE[P.subtype] || null;
+    const fl = +P.num_floors || 0, h = +P.height || (fl > 0 ? fl * 3 + 0.8 : 0);
+    const x = [SHAPE[P.roof_shape] || '', cssHex(P.facade_color), cssHex(P.roof_color), /^(brick|wood|metal|glass|concrete|plaster|stone)$/.test(P.facade_material) ? P.facade_material : ''];
+    const inf = x.some(Boolean) ? x : null;
+    if (osm && !cls && !h && !inf) continue;        // OSM-hus utan uppgifter: har vi redan
     for (const ring of f.rings) {
       if (ring.area <= 0 || ring.pts.length < 6) continue;
       let cx = 0, cy = 0; const n = ring.pts.length / 2;
       for (let i = 0; i < n; i++) { cx += ring.pts[i * 2]; cy += ring.pts[i * 2 + 1]; }
       cx = cx / n * sc; cy = cy / n * sc;
       if (cx < 0 || cy < 0 || cx >= 4096 || cy >= 4096) continue;
-      const e = { pts: ring.pts.map((v) => Math.round(v * sc)), cx, cy, h: +f.props.height || 0, cls };
-      if (cls) res.typed.push(e);
+      const e = { pts: ring.pts.map((v) => Math.round(v * sc)), cx, cy, h, cls, x: inf };
+      res.typed.push(e);
       if (!osm) res.ml.push(e);
     }
   }
@@ -984,21 +999,57 @@ function poiInBuildings(bs, layer) {
   }
   return [...best].map(([i, v]) => v[1] ? [i, v[0], v[1]] : [i, v[0]]);
 }
-// Typ till våra OSM-hus: Overture-huset vars yta innehåller vårt hus mitt (eller tvärtom)
-function matchTypes(osm, typed) {
-  const out = [];
-  if (!typed.length) return out;
+// Uppgifter till våra OSM-hus: det närmaste Overture-huset vars yta innehåller vårt hus mitt (eller tvärtom)
+const SUBTYPE = { residential: 'residential', commercial: 'commercial', industrial: 'industrial', outbuilding: 'outbuilding', education: 'school',
+  medical: 'hospital', religious: 'religious', civic: 'civic', agricultural: 'agricultural', service: 'service', transportation: 'transportation', entertainment: 'public' };
+const SHAPE = { gabled: 'g', saltbox: 'g', gambrel: 'g', mansard: 'h', hipped: 'h', half_hipped: 'h', pyramidal: 'h', flat: 'f', skillion: 'f' };
+const CSS = { red: '#a8392c', white: '#efeee9', black: '#26272a', grey: '#8d8f91', gray: '#8d8f91', brown: '#6d4c37', yellow: '#dcc37a', green: '#6f8468', blue: '#6d8299', beige: '#d9cdb0', orange: '#c57a45', pink: '#d9a9a0', silver: '#b9bcbf', maroon: '#6b2b26', lightgrey: '#c4c5c6', lightgray: '#c4c5c6', darkgrey: '#5c5e60', darkgray: '#5c5e60', cream: '#eee5cc' };
+function cssHex(v) {
+  v = String(v || '').trim().toLowerCase();
+  return /^#[0-9a-f]{6}$/.test(v) ? v : /^#[0-9a-f]{3}$/.test(v) ? '#' + v[1] + v[1] + v[2] + v[2] + v[3] + v[3] : CSS[v] || '';
+}
+function matchOverture(osm, typed) {
+  const out = [], CELL = 200, grid = new Map(), key = (x, y) => Math.floor(x / CELL) * 100 + Math.floor(y / CELL);
+  for (const t of typed) { const k = key(t.cx, t.cy); if (!grid.has(k)) grid.set(k, []); grid.get(k).push(t); }
   for (let i = 0; i < osm.length; i++) {
     const b = osm[i], n = (b.length - 1) / 2;
     let cx = 0, cy = 0;
     for (let k = 1; k < b.length; k += 2) { cx += b[k]; cy += b[k + 1]; }
     cx /= n; cy /= n;
-    for (const t of typed) {
-      if (Math.abs(t.cx - cx) > 200 || Math.abs(t.cy - cy) > 200) continue;
-      if (inRing(t.pts, cx, cy) || inRing(b, t.cx, t.cy, 1)) { out.push([i, t.cls]); break; }
+    let best = null, bd = 200 * 200;
+    for (let gx = -1; gx <= 1; gx++) for (let gy = -1; gy <= 1; gy++) for (const t of grid.get(key(cx + gx * CELL, cy + gy * CELL)) || []) {
+      const d = (t.cx - cx) ** 2 + (t.cy - cy) ** 2;
+      if (d < bd && (inRing(t.pts, cx, cy) || inRing(b, t.cx, t.cy, 1))) { bd = d; best = t; }
     }
+    if (best) out.push([i, best]);
   }
   return out;
+}
+// Markanvändningen under varje hus: s skola, h sjukhus, i industri, t handel, c kontor/kommersiellt, r bostäder, m militär, - okänt
+const LANDUSE = [['s', /^(school|kindergarten|college|university)$/], ['h', /^hospital$/], ['i', /^(industrial|railway|quarry|garages)$/], ['t', /^retail$/], ['c', /^commercial$/], ['m', /^military$/], ['r', /^(residential|suburb|neighbourhood)$/]];
+function landuseOf(bs, layer) {
+  const sc = layer ? 4096 / layer.extent : 1, P = [];
+  for (const f of layer ? layer.features : []) {
+    const k = LANDUSE.findIndex((l) => l[1].test(f.props.class || ''));
+    if (f.type !== 3 || k < 0) continue;
+    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (const g of f.rings) for (let i = 0; i < g.pts.length; i += 2) { x0 = Math.min(x0, g.pts[i]); x1 = Math.max(x1, g.pts[i]); y0 = Math.min(y0, g.pts[i + 1]); y1 = Math.max(y1, g.pts[i + 1]); }
+    P.push({ k, f, x0, y0, x1, y1 });
+  }
+  P.sort((a, b) => a.k - b.k);
+  return bs.map((b) => {
+    const n = (b.length - 1) / 2;
+    let x = 0, y = 0;
+    for (let i = 1; i < b.length; i += 2) { x += b[i]; y += b[i + 1]; }
+    x /= n * sc; y /= n * sc;
+    for (const p of P) {
+      if (x < p.x0 || x > p.x1 || y < p.y0 || y > p.y1) continue;
+      let c = false;
+      for (const g of p.f.rings) if (inRing(g.pts, x, y)) c = !c;
+      if (c) return LANDUSE[p.k][0];
+    }
+    return '-';
+  });
 }
 function inRing(pts, px, py, o = 0) {
   let c = false;
@@ -1010,7 +1061,7 @@ function inRing(pts, px, py, o = 0) {
 }
 // Maskinritade hus som inte krockar med något OSM-hus (OSM-data från OpenFreeMap kan vara nyare än
 // Overtures, så ett hus kan finnas i båda). Format som OSM-husen: [höjd, x0, y0, …].
-function mergeML(osm, ml, ty) {
+function mergeML(osm, ml, ty, real) {
   const CELL = 128, grid = new Map(), key = (i, j) => i * 65536 + j;
   for (const b of osm) {
     let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
@@ -1039,7 +1090,9 @@ function mergeML(osm, ml, ty) {
     }
     if (hit) continue;
     const h = m.h > 0 ? Math.min(m.h, 300) : guessHeight(ringArea(m.pts, ty), Math.round(m.cx) * 7 + Math.round(m.cy));
-    out.push([Math.round(h * 10) / 10, ...m.pts]);
+    const b = [Math.round(h * 10) / 10, ...m.pts];
+    if (m.h > 0) real.add(b);
+    out.push(b);
   }
   return out;
 }
@@ -2289,7 +2342,7 @@ async function ensureLights(x, y) {
   try { await p; return true; } catch (e) { failed.set(file, Date.now()); return false; }
 }
 async function ensureBuildings(x, y) {
-  const file = path.join(CACHE_DIR, 'buildings8', String(BUILDING_Z), String(x), y + '.json');
+  const file = path.join(CACHE_DIR, 'buildings9', String(BUILDING_Z), String(x), y + '.json');
   try { await fs.promises.access(file); touch(file); return false; } catch (e) { /* saknas */ }
   const f = failed.get(file);
   if (f && Date.now() - f < 5 * 60 * 1000) return false;

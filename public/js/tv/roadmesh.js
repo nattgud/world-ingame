@@ -146,11 +146,12 @@ function slab(B, ax, az, bx, bz, nx, nz, w, ay0, ay1, by0, by1, color, caps) {
  * Returnerar { road, mark, bridge, deck } (BufferGeometry eller null)
  */
 export function buildRoadGeometry(lines, size, hAt, deck, opt) {
-  const R = new Buf(), M = new Buf(), BR = new Buf(), DT = opt.uv ? new Buf() : null;
+  const S = opt.buf || {};      // samma buffertar över flera anrop (geometrin görs när opt.last är satt)
+  const R = S.R || (S.R = new Buf()), M = S.M || (S.M = new Buf()), BR = S.BR || (S.BR = new Buf()), DT = opt.uv ? S.DT || (S.DT = new Buf()) : null;
   const roadH = (x, z) => hAt(x, z) + LIFT, markH = (x, z) => hAt(x, z) + MARK_LIFT;
   const mg = 30;
   for (const line of lines) {
-    if (line.group) { if (opt.bridges) addGroup(BR, DT, opt.uv, line.group, line.ox, line.oz, size, line.ts, hAt, opt.onRoad, opt.isWater, opt.groundAt || hAt); continue; }
+    if (line.group) { if (opt.bridges) addGroup(BR, DT, opt.uv, line.group, line.ox, line.oz, size, line.ts, hAt, opt.onRoad, opt.isWater, opt.groundAt || hAt, line.ja, line.jb); continue; }
     const { l, ox, oz, sc } = line, code = l[0], c = code & 15, bridge = (code & 0x200) !== 0;
     if (!bridge && (!opt.roads || !drawsRoad(c))) continue;
     if (bridge && !opt.bridges) continue;
@@ -182,6 +183,7 @@ export function buildRoadGeometry(lines, size, hAt, deck, opt) {
     if (!ends) continue;
     addBridge(BR, densify(line, 4), code, ends, hAt, size, opt.onRoad, DT, opt.uv, opt.deckBelow);
   }
+  if (opt.buf && !opt.last) return {};
   return { road: R.geom(), mark: M.geom(), bridge: BR.geom(), deck: DT ? DT.geom() : null };
 }
 
@@ -784,10 +786,9 @@ export function groupDeckAt(G, x, z) {
 
 // Ritar gruppen: däck (ovansida, undersida), kant och räcken längs konturen. ox/oz: gruppens origo i
 // chunken, ts: vägrutans storlek (bara det som ligger i rutan ritas – grannrutan ritar resten).
-function addGroup(B, DT, uvAt, G, ox, oz, size, ts, hAt, onRoad, isWater, groundAt) {
-  const { x0, z0, cs, W, H, F, M } = G, HH = G.Hh;
-  const capNear = (x, z) => {
-    const lim = cs * 0.9 + 0.3;
+// ja, jb: bara de här cellraderna (terrängens brokö bygger en remsa i taget)
+const capNearOf = (G) => (x, z) => {
+    const lim = G.cs * 0.9 + 0.3;
     for (const c of G.caps) {
       const ex = c[2] - c[0], ez = c[3] - c[1], el = ex * ex + ez * ez || 1;
       const t = Math.max(0, Math.min(1, ((x - c[0]) * ex + (z - c[1]) * ez) / el));
@@ -795,6 +796,9 @@ function addGroup(B, DT, uvAt, G, ox, oz, size, ts, hAt, onRoad, isWater, ground
     }
     return false;
   };
+
+function addGroup(B, DT, uvAt, G, ox, oz, size, ts, hAt, onRoad, isWater, groundAt, ja, jb) {
+  const { x0, z0, cs, W, H, F, M } = G, HH = G.Hh, capNear = capNearOf(G);
   const under = [CONCRETE[0] * 0.55, CONCRETE[1] * 0.55, CONCRETE[2] * 0.55];
   const tri = (P) => {      // P: [[x, z, h, m], …] (3–4 hörn i gruppens koordinater)
     const vs = [], ws = [];
@@ -822,9 +826,36 @@ function addGroup(B, DT, uvAt, G, ox, oz, size, ts, hAt, onRoad, isWater, ground
   // Bara cellerna som ligger i både vägrutan och chunken (gruppen kan vara mycket större än chunken)
   const xl = Math.max(0, -ox), xh = Math.min(ts, size - ox), zl = Math.max(0, -oz), zh = Math.min(ts, size - oz);
   const i0 = Math.max(0, Math.floor((xl - x0) / cs - 0.5)), i1 = Math.min(W - 1, Math.ceil((xh - x0) / cs + 0.5));
-  const j0 = Math.max(0, Math.floor((zl - z0) / cs - 0.5)), j1 = Math.min(H - 1, Math.ceil((zh - z0) / cs + 0.5));
+  const j0 = ja != null ? ja : Math.max(0, Math.floor((zl - z0) / cs - 0.5)), j1 = jb != null ? jb : Math.min(H - 1, Math.ceil((zh - z0) / cs + 0.5));
+  // Plana delar av däcket slås ihop till större fyrhörningar (8 × 8, 4 × 4 eller 2 × 2 celler) där höjden
+  // skiljer sig högst 2 cm – däcket är nästan helt plant, och en stor bro blev annars ~100 000 trianglar
+  const RW = i1 - i0, used = new Uint8Array(Math.max(0, RW * (j1 - j0)));
+  const flat = (i, j, n) => {
+    if (i + n > i1 || j + n > j1) return false;
+    const ax = x0 + (i + 0.5) * cs, az = z0 + (j + 0.5) * cs, bx = ax + (n - 1) * cs, bz = az + (n - 1) * cs;
+    if (ax < 0 || bx >= ts || az < 0 || bz >= ts || !inside(ox + ax, oz + az, size) || !inside(ox + bx, oz + bz, size)) return false;
+    const v = j * W + i, m = M[v], h0 = HH[v], h1 = HH[v + n], h2 = HH[v + n * W], h3 = HH[v + n * W + n];
+    for (let b = 0; b <= n; b++) for (let a = 0; a <= n; a++) {
+      const q = v + b * W + a;
+      if (!(F[q] > 0) || (!DT && M[q] !== m)) return false;
+      const s = a / n, t = b / n, e = HH[q] - ((h0 * (1 - s) + h1 * s) * (1 - t) + (h2 * (1 - s) + h3 * s) * t);
+      if (e > 0.02 || e < -0.02) return false;
+      if (a < n && b < n && used[(j - j0 + b) * RW + i - i0 + a]) return false;
+    }
+    return true;
+  };
   for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) {
+    if (used[(j - j0) * RW + i - i0]) continue;
     const v = j * W + i;
+    if (F[v] > 0) {
+      let n = 8;
+      while (n > 1 && ((i - i0) % n || (j - j0) % n || !flat(i, j, n))) n >>= 1;
+      if (n > 1) {
+        for (let b = 0; b < n; b++) used.fill(1, (j - j0 + b) * RW + i - i0, (j - j0 + b) * RW + i - i0 + n);
+        tri([P(v), P(v + n), P(v + n * W + n), P(v + n * W)]);
+        continue;
+      }
+    }
     const cx = x0 + (i + 0.5) * cs, cz = z0 + (j + 0.5) * cs;
     if (cx < 0 || cx >= ts || cz < 0 || cz >= ts) continue;              // i vägrutan
     if (!inside(ox + cx, oz + cz, size)) continue;                     // i chunken
@@ -851,24 +882,35 @@ function addGroup(B, DT, uvAt, G, ox, oz, size, ts, hAt, onRoad, isWater, ground
       if (cuts.length === 2) edge(cuts[0], cuts[1], P(inn[0]));
     }
   }
-  // Har bron vatten eller stup någonstans längs kanten? (en gång för hela gruppen, inte per chunk)
-  // (osäkert svar – höjddata saknas – görs om högst varannan sekund, inte för varje chunk)
-  if (G.anyDrop == null && !(G.dropT > performance.now() - 2000)) {
-    G.dropT = performance.now();
-    let any = false, sure = true;
-    for (let v = 0; v < F.length && !any; v++) {
-      if (F[v] <= 0 || (v % W) === 0 || (v % W) === W - 1 || v < W || v >= F.length - W) continue;
-      const gx = F[v + 1] - F[v - 1], gz = F[v + W] - F[v - W], gl = Math.hypot(gx, gz);
-      if (gl < 1e-6 || Math.min(F[v + 1], F[v - 1], F[v + W], F[v - W]) > 0) continue;   // inte vid kanten
-      const p = P(v);
-      if (capNear(p[0], p[1])) continue;
-      const r = dropOutside(ox + p[0], oz + p[1], -gx / gl, -gz / gl, p[2], groundAt, isWater);
-      if (r == null) sure = false; else if (r) any = true;
-    }
-    if (any || sure) G.anyDrop = any;
-  }
+  groupDrop(G, ox, oz, groundAt, isWater, Infinity);
   const gAt = (x, z) => { const g = groundAt(x, z); return g == null ? hAt(x, z) : g; };
   drawOutline(B, edges, ox, oz, (x, z) => capNear(x, z), gAt, onRoad, isWater, G.anyDrop !== false);
+}
+
+// Har bron vatten eller stup någonstans längs kanten (G.anyDrop)? En gång för hela gruppen, inte per chunk.
+// Osäkert svar (höjddata saknas) görs om högst varannan sekund. Delas upp: false = inte klar innan "until".
+export function groupDrop(G, ox, oz, groundAt, isWater, until) {
+  if (G.anyDrop != null || G.dropT > performance.now() - 2000) return true;
+  const { x0, z0, cs, W, H, F } = G, HH = G.Hh, capNear = capNearOf(G);
+  let v = G.dropV || W, any = false;
+  if (v === W) G.dropSure = true;
+  for (const end = W * (H - 1); v < end; v++) {
+    if (F[v] <= 0) continue;
+    const l = F[v - 1], r = F[v + 1], u = F[v - W], d = F[v + W];
+    if (l > 0 && r > 0 && u > 0 && d > 0) continue;                      // inte vid kanten
+    const x = v % W;
+    if (x === 0 || x === W - 1) continue;
+    const gx = r - l, gz = d - u, gl = Math.hypot(gx, gz);
+    if (gl < 1e-6) continue;
+    const px = x0 + x * cs, pz = z0 + (v - x) / W * cs;
+    if (capNear(px, pz)) continue;
+    const q = dropOutside(ox + px, oz + pz, -gx / gl, -gz / gl, HH[v], groundAt, isWater);
+    if (q == null) G.dropSure = false; else if (q) { any = true; break; }
+    if (performance.now() > until) { G.dropV = v + 1; return false; }
+  }
+  G.dropV = 0; G.dropT = performance.now();
+  if (any || G.dropSure) G.anyDrop = any;
+  return true;
 }
 
 // Räcke där bron har ett stup utanför: inte där en väg i ungefär samma höjd ligger precis utanför kanten
@@ -978,8 +1020,8 @@ export function sampleTri(d, res, u, v) {
   const N = d.G, step = (N - 1) / res;
   const fx = Math.min(Math.max(u, 0), 0.999999) * res, fy = Math.min(Math.max(v, 0), 0.999999) * res;
   const i = Math.floor(fx), j = Math.floor(fy), a = fx - i, b = fy - j;
-  const H = (ii, jj) => d.h[(jj * step) * N + ii * step];
-  const h00 = H(i, j), h10 = H(i + 1, j), h01 = H(i, j + 1), h11 = H(i + 1, j + 1);
-  if (a + b <= 1) return h00 + (h10 - h00) * a + (h01 - h00) * b;
+  const h = d.h, k = j * step * N + i * step, h10 = h[k + step], h01 = h[k + step * N];
+  if (a + b <= 1) { const h00 = h[k]; return h00 + (h10 - h00) * a + (h01 - h00) * b; }
+  const h11 = h[k + step * N + step];
   return h11 + (h01 - h11) * (1 - a) + (h10 - h11) * (1 - b);
 }

@@ -10,6 +10,7 @@ import * as THREE from '../../lib/three/three.module.js';
 import { geo } from './geo.js';
 import { work } from './work.js';
 import { W, D, WIN, DOOR, facadeMaterial, SignAtlas, signBox, post } from './facade.js';
+import { KINDS, BLANK, design, measure, mbr, regionOf, rnd, roofOf } from './bstyle.js';
 import { deckHeightAt, bridgeHalfWidth } from './roadmesh.js';
 
 const BZ = 14;              // zoomnivå för byggnads-tiles
@@ -17,52 +18,10 @@ const CELL = 32;            // rutstorlek (m) för kollisionsrutnätet
 const TZ = 15;              // terrängrutorna vars flygbilder läggs på taken
 const PLAIN_U = 0.04, PLAIN_V = 0.04;   // en slät (vit) punkt i fasadtexturen
 const SUN = new THREE.Vector3(0.35, 0.85, 0.4).normalize();
-const WALLS = [[0.86, 0.82, 0.74], [0.78, 0.76, 0.72], [0.85, 0.72, 0.6], [0.92, 0.9, 0.86], [0.7, 0.5, 0.4]];
-const ROOFS = [[0.45, 0.2, 0.17], [0.32, 0.32, 0.34], [0.5, 0.28, 0.2], [0.25, 0.27, 0.3]];
 // Byggnadstyper (från Overture, som har OSM:s building-tagg): kyrkor får torn, spira och brant sadeltak
 const CHURCH = new Set(['church', 'chapel', 'cathedral']);
 const CHURCH_WALL = [0.93, 0.92, 0.88], CHURCH_ROOF = [0.2, 0.21, 0.23], SPIRE = [0.16, 0.17, 0.19];
-// Övriga typer: färger, tak och fönster. gable = sadeltak tillåtet (wmax = största bredd, rise = takhöjd/bredd),
-// mbr = även för nästan rektangulära hus med fler än 4 hörn, minH = lägsta höjd (flerbostadshus).
-const FALU = [0.56, 0.17, 0.13], DARK = [0.2, 0.2, 0.22], METAL = [0.74, 0.76, 0.78], BRICK = [0.66, 0.4, 0.3];
-const STYLES = {
-  barn:    { wall: FALU, roof: DARK, windows: false, gable: true, wmax: 32, hmax: 16, rise: 0.36, mbr: true },
-  shed:    { wall: FALU, roof: DARK, windows: false, gable: true, wmax: 12, hmax: 8, rise: 0.3, mbr: true },
-  garage:  { wall: [0.85, 0.84, 0.8], roof: DARK, windows: false, gable: true, wmax: 10, hmax: 6, rise: 0.22, mbr: true },
-  house:   { gable: true, wmax: 16, hmax: 14, rise: 0.32, mbr: true },
-  flats:   { windows: true, gable: false, minH: 9 },
-  industry:{ wall: METAL, roof: [0.45, 0.47, 0.5], windows: false, gable: false },
-  shop:    { wall: [0.88, 0.87, 0.84], roof: [0.4, 0.4, 0.42], windows: true, gable: false },
-  civic:   { wall: BRICK, roof: [0.32, 0.3, 0.3], windows: true, gable: false },
-  // Brotorn, förankringar m.m.: slät sten utan fönster och dörrar
-  structure: { wall: [0.6, 0.56, 0.5], roof: [0.46, 0.44, 0.4], windows: false, gable: false },
-};
-const STYLE_OF = {};
-for (const [k, list] of Object.entries({
-  barn: 'barn,farm_auxiliary,stable,cowshed,sty,agricultural,riding_hall',
-  shed: 'outbuilding,shed,hut,boathouse,storage_tank_house',
-  garage: 'garage,garages,carport',
-  house: 'house,detached,semidetached_house,terrace,residential,bungalow,farm,cabin,villa,static_caravan',
-  flats: 'apartments,dormitory,hotel',
-  industry: 'industrial,warehouse,manufacture,factory,hangar,service,transportation',
-  shop: 'commercial,retail,office,supermarket,kiosk',
-  civic: 'school,kindergarten,university,college,public,civic,government,hospital,townhall,fire_station,sports_hall,library',
-  structure: 'bridge_structure,bridge,tower,water_tower',
-})) for (const c of list.split(',')) STYLE_OF[c] = STYLES[k];
-for (const k in STYLES) STYLES[k].kind = k === 'shop' ? 'office' : k;
-
-// Fasad per byggnadstyp: fönstertyp och dörr (W/D i facade.js). Hus utan typ: höga = flerbostadshus, låga = villor.
-const KINDS = {
-  house: { win: W.HOUSE, door: D.SINGLE },
-  flats: { win: W.FLATS, door: D.DOUBLE },
-  office: { win: W.OFFICE, door: D.GLASS },
-  civic: { win: W.CIVIC, door: D.DOUBLE },
-  industry: { win: W.INDUSTRY, door: D.ROLLER, extra: D.SINGLE },
-  garage: { win: 0, door: D.GARAGE },
-  shed: { win: 0, door: D.SINGLE },
-  barn: { win: 0, door: null },
-  structure: { win: 0, door: null },
-};
+const DARK = [0.2, 0.2, 0.22], BRICK = [0.66, 0.4, 0.3];
 // Verksamhet i huset (POI): hela huset får typens utseende (win), eller bara bottenvåningen blir
 // butik/restaurang (gf) i högre hus. sign: fristående skylt (pylon) vid entrén eller skylt på fasaden.
 const CIVIC_WIN = { win: W.CIVIC, door: D.DOUBLE, sign: 'pylon' };
@@ -87,6 +46,7 @@ const POI_DESIGN = {
 for (const c of 'grocery,shop,clothing_store,bakery,pharmacy,car,hairdresser,restaurant,fast_food,cafe,bar,beer,bank,post,cinema,theatre'.split(',')) POI_DESIGN[c] = SHOP_GF;
 const WHOLE_CLS = new Set(('school,kindergarten,university,college,public,civic,government,hospital,townhall,fire_station,sports_hall,'
   + 'library,train_station,transportation,church,chapel,cathedral,mosque,temple,synagogue,religious,office,commercial,retail,museum,stadium').split(','));
+const NEAR_R = 260;         // m: skorstenar, radhusdelar, ventilation och stolpar
 const FIX_R = 400;          // m: dörrar och skyltar ritas inom detta avstånd
 // Broar genom byggnader (brotorn, förankringar, hus under en ramp – OSM/Overture ritar dem som hela
 // hus): huset kapas under däcket och fortsätter först en bit ovanför (en öppning för vägen)
@@ -95,12 +55,49 @@ const CUT_OVER = 6;         // fri höjd över däcket
 const CUT_MIN = 3;          // tunnare överdel än så ritas inte
 const RAIL_CLEAR = 7;       // m fri höjd i tunneln där ett spår går genom ett hus
 
+// Hink med hörn och trianglar i förallokerade fält (återanvänds mellan ombyggnaderna: inget skräp, och
+// fyrhörningar delar hörn – en tredjedel färre hörn att räkna på)
+class Buf {
+  constructor() { this.mat = null; this.n = 0; this.m = 0; this.size(2048); }
+  size(c) {
+    const o = this.p, i = this.i;
+    this.cap = c;
+    this.p = new Float32Array(c * 3); this.u = new Float32Array(c * 2); this.t = new Float32Array(c * 2); this.c = new Uint8Array(c * 3); this.i = new Uint32Array(c * 2);
+    if (o) { this.p.set(o); this.u.set(this.ou); this.t.set(this.ot); this.c.set(this.oc); this.i.set(i); }
+    this.ou = this.u; this.ot = this.t; this.oc = this.c;
+  }
+  start(mat) { this.mat = mat; this.n = this.m = 0; return this; }
+  v(x, y, z, r, g, b, u, v, t, k) {
+    if (this.n >= this.cap) this.size(this.cap * 2);
+    const n = this.n++, a = n * 3, d = n * 2;
+    this.p[a] = x; this.p[a + 1] = y; this.p[a + 2] = z;
+    this.c[a] = r >= 1 ? 255 : r * 255; this.c[a + 1] = g >= 1 ? 255 : g * 255; this.c[a + 2] = b >= 1 ? 255 : b * 255;
+    this.u[d] = u; this.u[d + 1] = v; this.t[d] = t; this.t[d + 1] = k;
+    return n;
+  }
+  // Plats för en fyrhörning till i indexfältet
+  need() { if (this.m + 8 > this.i.length) this.size(this.cap * 2); }
+  // De senaste 3 eller 4 hörnen blir en triangel/fyrhörning
+  tri() { const i = this.i, n = this.n; let m = this.m; i[m++] = n - 3; i[m++] = n - 2; i[m++] = n - 1; this.m = m; }
+  quad() { const i = this.i, n = this.n; let m = this.m; i[m++] = n - 4; i[m++] = n - 3; i[m++] = n - 2; i[m++] = n - 4; i[m++] = n - 2; i[m++] = n - 1; this.m = m; }
+  geometry() {
+    const g = new THREE.BufferGeometry(), n = this.n;
+    g.setAttribute('position', new THREE.BufferAttribute(this.p.slice(0, n * 3), 3));
+    g.setAttribute('color', new THREE.BufferAttribute(this.c.slice(0, n * 3), 3, true));
+    g.setAttribute('uv', new THREE.BufferAttribute(this.u.slice(0, n * 2), 2));
+    g.setAttribute('wt', new THREE.BufferAttribute(this.t.slice(0, n * 2), 2));
+    g.setIndex(new THREE.BufferAttribute(n < 65536 ? new Uint16Array(this.i.subarray(0, this.m)) : this.i.slice(0, this.m), 1));
+    return g;
+  }
+}
+
 export class Buildings {
   constructor(scene, terrain) {
     this.scene = scene;
     this.terrain = terrain;
     this.tiles = new Map();     // "x/y" -> { state, list, grid, retryAt }
     this.mesh = null;
+    this.pool = [];             // hinkarna (Buf) mellan ombyggnaderna
     this.wallMat = facadeMaterial(4);
     this.signs = new SignAtlas();
     this.signMat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, map: this.signs.tex });
@@ -160,7 +157,7 @@ export class Buildings {
     if (this.detail === on) return;
     this.detail = on;
     // Taken räknas om (med eller utan typens form)
-    for (const t of this.tiles.values()) for (const b of t.list) { b.roof = null; b.church = undefined; }
+    for (const t of this.tiles.values()) for (const b of t.list) b.church = undefined;
     this.dirty = true;
   }
 
@@ -233,11 +230,11 @@ export class Buildings {
     t = { tx, ty, state: 'loading', list: [], grid: new Map(), retryAt: 0 };
     this.tiles.set(key, t);
     this.loading++;
-    fetch('api/byggnader/' + tx + '/' + ty + '.json?v=8')
+    fetch('api/byggnader/' + tx + '/' + ty + '.json?v=9')
       .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(async (j) => {
         if (this.tiles.get(key) !== t) return;
-        await this.parse(t, j.b || [], j.t, j.p);
+        await this.parse(t, j.b || [], j.t, j.p, j.u, j.x);
         if (this.tiles.get(key) !== t) return;
         t.state = 'ok';
         this.dirty = true;
@@ -248,10 +245,10 @@ export class Buildings {
   }
 
   // Omvandla serverns format (0..4096 inom tilen) till meter relativt tilens nordvästra hörn
-  async parse(t, arr, types, pois) {
+  async parse(t, arr, types, pois, use, extra) {
     let t0 = performance.now();
     const s = geo.tileSize(BZ) / 4096;
-    const cls = new Map(types || []), poi = new Map((pois || []).map((p) => [p[0], p]));
+    const cls = new Map(types || []), poi = new Map((pois || []).map((p) => [p[0], p])), ext = new Map((extra || []).map((e) => [e[0], e.slice(1)]));
     for (let n = 0; n < arr.length; n++) {
       if ((n & 31) === 31 && performance.now() - t0 > 3) { await new Promise((r) => setTimeout(r, 8)); t0 = performance.now(); }   // i bitar: inget hack
       const a = arr[n];
@@ -266,9 +263,9 @@ export class Buildings {
         if (z < minz) minz = z; if (z > maxz) maxz = z;
         cx += x; cz += z;
       }
-      const b = { pts, h: a[0], minx, maxx, minz, maxz, cx: cx / cnt, cz: cz / cnt, roof: null, base: null, baseZ: -1, col: n, cls: cls.get(n) || null, church: undefined, style: null, poi: null, pname: null, design: null, ent: null, front: null, ruin: this.ruins.has(t.tx + '/' + t.ty + '/' + n) };
+      const u = (use && use[n]) || '-', lu = u === '_' ? '-' : u.toLowerCase();
+      const b = { pts, h: a[0], h0: a[0], real: u !== lu, lu, x: ext.get(n) || null, type: null, gable: null, minx, maxx, minz, maxz, cx: cx / cnt, cz: cz / cnt, roof: null, base: null, baseZ: -1, col: n, cls: cls.get(n) || null, church: undefined, style: null, poi: null, pname: null, design: null, ent: null, front: null, ruin: this.ruins.has(t.tx + '/' + t.ty + '/' + n) };
       const pp = poi.get(n);
-      b.style = (b.cls && STYLE_OF[b.cls]) || null;
       if (pp) {
         b.poi = pp[1]; b.pname = pp[2] || null; b.design = POI_DESIGN[b.poi] || null;
         // Hela huset får verksamhetens utseende bara om huset självt är en sådan byggnad (eller ett lågt hus
@@ -276,18 +273,15 @@ export class Buildings {
         const whole = b.cls ? WHOLE_CLS.has(b.cls) : b.h <= 12 && b.poi !== 'library';
         if (b.design && b.design.win && !whole) b.design = { ...SHOP_GF, door: b.design.door };
       }
-      // Hela huset är verksamhetens (sjukhus, skola …): dess färger och fönster, platt tak
-      const des = b.design;
-      if (des && des.win && !(b.cls && CHURCH.has(b.cls))) b.style = { ...STYLES.civic, wall: des.wall || STYLES.civic.wall, roof: des.roof || STYLES.civic.roof };
-      if (b.style && b.style.minH && b.h < b.style.minH) b.h = b.style.minH;
       // Dubblett (samma hus två gånger: konturen och en byggnadsdel, eller OSM + Overture): bara ett ritas,
       // det högsta, med typ och verksamhet från det som har dem
       const dup = (t.grid.get(Math.floor(b.cx / CELL) + Math.floor(b.cz / CELL) * 1000) || []).find((o) =>
         Math.abs(o.cx - b.cx) < 1.5 && Math.abs(o.cz - b.cz) < 1.5 &&
         Math.abs((o.maxx - o.minx) - (maxx - minx)) < 2 && Math.abs((o.maxz - o.minz) - (maxz - minz)) < 2);
       if (dup) {
-        if (b.h > dup.h) dup.h = b.h;
-        if (!dup.cls && b.cls) { dup.cls = b.cls; dup.style = b.style; }
+        if (b.real > dup.real || b.real === dup.real && b.h0 > dup.h0) { dup.h = dup.h0 = b.h0; dup.real = b.real; }
+        if (!dup.x) dup.x = b.x;
+        if (!dup.cls && b.cls) dup.cls = b.cls;
         if (!dup.poi && b.poi) { dup.poi = b.poi; dup.pname = b.pname; dup.design = b.design; }
         continue;
       }
@@ -301,6 +295,24 @@ export class Buildings {
           c.push(b);
         }
       }
+    }
+    // Typ och utseende, när grannarna är kända
+    const reg = regionOf(tileLat(t.ty + 0.5), (t.tx + 0.5) / 2 ** BZ * 360 - 180);
+    const M = [];
+    for (let i = 0; i < t.list.length; i++) {
+      if ((i & 63) === 63 && performance.now() - t0 > 3) { await new Promise((r) => setTimeout(r, 8)); t0 = performance.now(); }
+      M.push(measure(t.list[i].pts));
+      t.list[i].home = M[i].area > 55 && M[i].area < 330;
+    }
+    for (let i = 0; i < t.list.length; i++) {
+      if ((i & 63) === 63 && performance.now() - t0 > 3) { await new Promise((r) => setTimeout(r, 8)); t0 = performance.now(); }
+      const b = t.list[i], gx = Math.floor(b.cx / CELL), gz = Math.floor(b.cz / CELL);
+      let dense = 0, homes = 0;
+      for (let q = -2; q <= 2; q++) for (let w = -2; w <= 2; w++) for (const o of t.grid.get(gx + w + (gz + q) * 1000) || []) { dense++; if (o.home) homes++; }
+      design(b, M[i], { dense, homes }, reg);
+      // Hela huset är verksamhetens (sjukhus, skola …): dess färger
+      const des = b.design;
+      if (des && des.win && !(b.x && b.x[2])) { b.style.wall = des.wall || b.style.wall; b.style.roof = des.roof || b.style.roof; b.style.gable = b.style.gable && !!b.x; }
     }
   }
 
@@ -352,6 +364,7 @@ export class Buildings {
       if (b.ruin || lx < b.minx || lx > b.maxx || lz < b.minz || lz > b.maxz) continue;
       if (pointInPoly(b.pts, lx, lz)) {
         const base = b.base != null ? b.base : (this.terrain.heightAt(x, z) || 0);
+        if (b.type === 'canopy' && y != null && y < base + b.h - 0.5) continue;      // under skärmtaket
         const cut = this.cutFor(b, t, base);
         if (cut && base + b.h + 0.5 + (b.gable ? b.gable.rise : 0) > cut[0][0]) {
           const P = Buildings.pieces(base, base + b.h + 0.5, cut);
@@ -512,7 +525,9 @@ export class Buildings {
     // Hinkar per material: väggar (+ tak utan flygbild), skyltar och tak med flygbild per z15-ruta.
     // T = (fasadtyp, ljus) per vertex (se facade.js).
     // Väggarna i åtta tårtbitar runt fordonet: de bakom kameran behöver inte ritas
-    const walls = Array.from({ length: 8 }, () => ({ mat: this.wallMat, P: [], C: [], U: [], T: [] }));
+    let used = 0;
+    const buf = (mat) => (this.pool[used] || (this.pool[used] = new Buf())) && this.pool[used++].start(mat);
+    const walls = Array.from({ length: 8 }, () => buf(this.wallMat));
     const sg = { mat: this.signMat, P: [], C: [], U: [], T: [] };
     const buckets = new Map();           // terrängmaterial -> hink
     const roofChunks = new Map();        // "15/x/y" -> chunk (eller null) som taken byggdes mot
@@ -528,11 +543,13 @@ export class Buildings {
         const contour = [];
         for (let i = 0; i < n; i++) contour.push(new THREE.Vector2(b.pts[i * 2], b.pts[i * 2 + 1]));
         try { b.roof = THREE.ShapeUtils.triangulateShape(contour, []); } catch (e) { b.roof = []; }
-        b.gable = gableOf(b, this.detail ? b.style : null);
+        b.gable = roofOf(b, SUN);
+        // Verklig höjd är till nocken: takfoten ligger lägre
+        b.h = b.gable && b.real ? Math.max(Math.min(b.h0, 2.4), b.h0 - b.gable.rise * 0.9) : b.h0;
       }
       if (b.church === undefined) b.church = b.cls && CHURCH.has(b.cls) ? churchOf(b) : null;
       const church = this.detail ? b.church : null;
-      const cost = church ? 40 : n * 2 + (b.gable ? 6 : b.roof.length);
+      const cost = church ? 40 : n * 2 + (b.gable ? b.gable.parts.length * 6 : b.roof.length);
       if (tris + cost > budget) break;
       // Grundhöjd = lägsta markhöjden under hörnen. Cachas per marken som syns under huset (ruta, rutnät,
       // version) – syns först en grov ruta räknas den om när den finare kommer, annars hamnar hus under marken
@@ -554,14 +571,13 @@ export class Buildings {
       }
       tris += cost;
       const x0 = c.o.x - ox, z0 = c.o.z - oz, y0 = b.base, y1 = b.base + b.h + 0.5;
-      const st = this.detail ? b.style : null, des = this.detail ? b.design : null;
-      const wc = (st && st.wall) || WALLS[b.col % WALLS.length];
-      const rc = church ? CHURCH_ROOF : (st && st.roof) || ROOFS[b.col % ROOFS.length];
+      const st = b.style, des = this.detail ? b.design : null, near = c.d2 < NEAR_R * NEAR_R && this.detail;
+      const wc = st.wall, rc = church ? CHURCH_ROOF : st.roof, kind = KINDS[b.type];
       // Fönstertyp efter byggnadstypen; butik/restaurang i högre hus: skyltfönster i bottenvåningen
-      const kind = KINDS[(st && st.kind) || (b.h >= 7 ? 'flats' : 'house')];
-      let win = des && des.win ? des.win : kind.win, gf = 0;
-      if (des && des.gf) { if (b.h >= 6) gf = des.gf; else win = des.gf; }
-      if (b.h < 2.5) { win = 0; gf = 0; }
+      let win = des && des.win && des.win !== W.CIVIC ? des.win : st.win, gf = 0;
+      if (des && des.gf) { if (b.h >= 6) gf = des.gf; else if (b.type !== 'bigbox') win = des.gf; }
+      if (b.h < 2.2) { win = BLANK[win] || 0; gf = 0; }
+      const blank = BLANK[win] || 0;
 
       // Taket: flygbilden från terrängrutan under byggnadens mitt, om den är högupplöst och syns
       const wx = c.o.x + b.cx, wz = c.o.z + b.cz;
@@ -573,20 +589,21 @@ export class Buildings {
       if (photo) {
         const mat = photo.mesh.material;
         roof = buckets.get(mat);
-        if (!roof) { roof = { mat, P: [], C: [], U: [], T: [] }; buckets.set(mat, roof); }
+        if (!roof) { roof = buf(mat); buckets.set(mat, roof); }
         ts = geo.tileSize(TZ); to = geo.tileOrigin(TZ, tt.tx, tt.ty);
       }
       // En takpunkt (lokala koordinater i byggnadens tile) med färg/ljus k
-      const roofPt = (lx, y, lz, k) => {
-        roof.P.push(x0 + lx, y, z0 + lz);
-        roof.T.push(0, 1);
-        if (photo) {
-          roof.C.push(k, k, k);
-          roof.U.push((c.o.x + lx - to.x) / ts, 1 - (c.o.z + lz - to.z) / ts);
-        } else {
-          roof.C.push(rc[0] * k, rc[1] * k, rc[2] * k);
-          roof.U.push(PLAIN_U, PLAIN_V);
-        }
+      const roofV = (lx, y, lz, k) => {
+        if (photo) roof.v(x0 + lx, y, z0 + lz, k, k, k, (c.o.x + lx - to.x) / ts, 1 - (c.o.z + lz - to.z) / ts, 0, 1);
+        else roof.v(x0 + lx, y, z0 + lz, rc[0] * k, rc[1] * k, rc[2] * k, PLAIN_U, PLAIN_V, 0, 1);
+      };
+      let rn = 0;
+      const roofPt = (lx, y, lz, k) => { roofV(lx, y, lz, k); if (++rn % 3 === 0) { roof.need(); roof.tri(); } };
+      // Platt yta över grundytan (tak eller undersida)
+      const flat = (y, h, col) => {
+        const at = h.n;
+        for (let i = 0; i < n; i++) { if (col) h.v(x0 + b.pts[i * 2], y, z0 + b.pts[i * 2 + 1], col[0], col[1], col[2], PLAIN_U, PLAIN_V, 0, 1); else roofV(b.pts[i * 2], y, b.pts[i * 2 + 1], 1); }
+        for (const t3 of b.roof) { h.need(); h.i[h.m++] = at + t3[0]; h.i[h.m++] = at + t3[1]; h.i[h.m++] = at + t3[2]; }
       };
 
       let segs;                         // väggarna i marknivå (för dörrar och skyltar)
@@ -597,11 +614,7 @@ export class Buildings {
           const j = (i + 1) % n, r = Math.abs(Math.sin(b.col * 12.9898 + i * 78.233) * 43758.5) % 1;
           wallQuad(wall, x0, z0, b.pts[i * 2], b.pts[i * 2 + 1], b.pts[j * 2], b.pts[j * 2 + 1], y0, y0 + 1.1 + r * Math.min(6, b.h * 0.45), dk, 0, 0);
         }
-        for (const tri of b.roof) for (let k = 0; k < 3; k++) {
-          wall.P.push(x0 + b.pts[tri[k] * 2], y0 + 1.2, z0 + b.pts[tri[k] * 2 + 1]);
-          wall.C.push(dk[0] * 0.7, dk[1] * 0.7, dk[2] * 0.7);
-          wall.U.push(PLAIN_U, PLAIN_V); wall.T.push(0, 1);
-        }
+        flat(y0 + 1.2, wall, [dk[0] * 0.7, dk[1] * 0.7, dk[2] * 0.7]);
         continue;
       }
       const cut = this.cutFor(b, c.t, y0);
@@ -613,19 +626,13 @@ export class Buildings {
             const j = (i + 1) % n;
             wallQuad(wall, x0, z0, b.pts[i * 2], b.pts[i * 2 + 1], b.pts[j * 2], b.pts[j * 2 + 1], ya, yb, wc, w, g);
           }
-          for (const tri of b.roof) for (let k = 0; k < 3; k++) roofPt(b.pts[tri[k] * 2], yb, b.pts[tri[k] * 2 + 1], 1);
-          if (under) {
-            for (const tri of b.roof) for (let k = 2; k >= 0; k--) {
-              wall.P.push(x0 + b.pts[tri[k] * 2], ya, z0 + b.pts[tri[k] * 2 + 1]);
-              wall.C.push(wc[0] * 0.45, wc[1] * 0.45, wc[2] * 0.45);
-              wall.U.push(PLAIN_U, PLAIN_V); wall.T.push(0, 0.45);
-            }
-          }
+          flat(yb, roof);
+          if (under) flat(ya, wall, [wc[0] * 0.45, wc[1] * 0.45, wc[2] * 0.45]);
         };
         const P = Buildings.pieces(y0, y1, cut);
         for (const [ya, yb] of P) {
           const ground = ya === y0;
-          prism(ya, yb, !ground, yb - ya > 4 ? win : 0, ground && yb - ya > 4 ? gf : 0);
+          prism(ya, yb, !ground, yb - ya > 4 ? win : blank, ground && yb - ya > 4 ? gf : 0);
         }
         if (c.d2 < FIX_R * FIX_R && P.length && P[0][0] === y0 && P[0][1] - y0 > 3) tris += this.fixtures(c, b, b.pts, kind, des, gf, wall, sg, x0, z0);
         continue;
@@ -633,54 +640,69 @@ export class Buildings {
       if (church) {
         drawChurch(church, wall, roofPt, x0, z0, y0, b, n);
         segs = church.box ? church.nave : b.pts;
-      } else if (b.gable) {
-        // Sadeltak: väggar upp till takfoten, gavelspetsar på kortsidorna och två takfall
-        const g = b.gable, p = g.p, eave = y1, ridge = y1 + g.rise;
-        for (let i = 0; i < 4; i++) {
-          const j = (i + 1) % 4;
-          wallQuad(wall, x0, z0, p[i * 2], p[i * 2 + 1], p[j * 2], p[j * 2 + 1], y0, eave, wc, win, gf);
+      } else if (st.open) {
+        // Skärmtak: en skiva på stolpar
+        const ya = y1 - 0.35;
+        for (let i = 0; i < n; i++) { const j = (i + 1) % n; wallQuad(wall, x0, z0, b.pts[i * 2], b.pts[i * 2 + 1], b.pts[j * 2], b.pts[j * 2 + 1], ya, y1, wc, 0, 0); }
+        flat(y1, roof); flat(ya, wall, [0.5, 0.5, 0.5]);
+        if (near) for (let i = 0, m = Math.min(n, 8); i < m; i++) {
+          const k = Math.floor(i * n / m), px = b.pts[k * 2] + (b.cx - b.pts[k * 2]) * 0.08, pz = b.pts[k * 2 + 1] + (b.cz - b.pts[k * 2 + 1]) * 0.08;
+          box(wall, x0 + px, z0 + pz, 1, 0, 0.1, 0.1, y0, ya, [0.6, 0.6, 0.62], false); tris += 8;
         }
-        // Gavlar (kortsidor 1–2 och 3–0) upp till nocken
-        const r1x = (p[2] + p[4]) / 2, r1z = (p[3] + p[5]) / 2, r0x = (p[6] + p[0]) / 2, r0z = (p[7] + p[1]) / 2;
-        gableTri(wall, x0, z0, p[2], p[3], p[4], p[5], r1x, r1z, eave, ridge, wc);
-        gableTri(wall, x0, z0, p[6], p[7], p[0], p[1], r0x, r0z, eave, ridge, wc);
-        // Takfall: p0-p1 upp till nocken, p2-p3 upp till nocken (ljuset skiljer sig mellan sidorna)
-        const ka = 0.8 + 0.2 * g.light, kb = 0.8 + 0.2 * (1 - g.light);
-        roofPt(p[0], eave, p[1], ka); roofPt(p[2], eave, p[3], ka); roofPt(r1x, ridge, r1z, ka);
-        roofPt(p[0], eave, p[1], ka); roofPt(r1x, ridge, r1z, ka); roofPt(r0x, ridge, r0z, ka);
-        roofPt(p[4], eave, p[5], kb); roofPt(p[6], eave, p[7], kb); roofPt(r0x, ridge, r0z, kb);
-        roofPt(p[4], eave, p[5], kb); roofPt(r0x, ridge, r0z, kb); roofPt(r1x, ridge, r1z, kb);
+        continue;
+      } else if (b.gable) {
+        // Sadeltak eller valmat tak, ett per del av huset: väggar upp till takfoten, gavelspetsar och takfall
+        const g = b.gable, p = g.p || b.pts, pn = p.length >> 1;
+        for (let i = 0; i < pn; i++) {
+          const j = (i + 1) % pn;
+          this.wallRow(wall, x0, z0, p[i * 2], p[i * 2 + 1], p[j * 2], p[j * 2 + 1], y0, y1, wc, win, gf, near && kind.unit, b);
+        }
+        for (const q of g.parts) roofPart(q, st, y1, x0, z0, wall, wc, blank, roof, roofV);
+        // Skorsten nära nocken
+        if (near && st.chimney) {
+          const q = g.parts[0], d = q.L * (0.3 + 0.4 * rnd(b, 21)), k = rnd(b, 22);
+          box(wall, x0 + q.x0 + q.ux * d + q.vx * 0.5, z0 + q.z0 + q.uz * d + q.vz * 0.5, q.ux, q.uz, 0.32, 0.32, y1 + q.rise * 0.6, y1 + q.rise + 0.8, k < 0.6 ? [0.5, 0.27, 0.21] : [0.8, 0.79, 0.76], true);
+          tris += 10;
+        }
         segs = p;
       } else {
+        // Stormarknad: skyltfönster på den längsta väggen
+        let lw = -1;
+        if (st.gfs) for (let i = 0, bl = 0; i < n; i++) { const j = (i + 1) % n, l = Math.hypot(b.pts[j * 2] - b.pts[i * 2], b.pts[j * 2 + 1] - b.pts[i * 2 + 1]); if (l > bl) { bl = l; lw = i; } }
         for (let i = 0; i < n; i++) {
           const j = (i + 1) % n;
-          wallQuad(wall, x0, z0, b.pts[i * 2], b.pts[i * 2 + 1], b.pts[j * 2], b.pts[j * 2 + 1], y0, y1, wc, win, gf);
+          this.wallRow(wall, x0, z0, b.pts[i * 2], b.pts[i * 2 + 1], b.pts[j * 2], b.pts[j * 2 + 1], y0, y1, wc, win, i === lw ? st.gfs : gf, near && kind.unit, b);
         }
-        // Platt tak
-        for (const tri of b.roof) {
-          for (let k = 0; k < 3; k++) {
-            const v = tri[k];
-            roofPt(b.pts[v * 2], y1, b.pts[v * 2 + 1], 1);
-          }
+        flat(y1, roof);
+        // Ventilation på taket till fabriker, lager och skolor
+        if (near && st.vents) for (let i = 0; i < st.vents; i++) {
+          const v = Math.floor(rnd(b, 30 + i) * n), px = b.cx + (b.pts[v * 2] - b.cx) * 0.5, pz = b.cz + (b.pts[v * 2 + 1] - b.cz) * 0.5;
+          if (!pointInPoly(b.pts, px, pz)) continue;
+          const j = (v + 1) % n, l = Math.hypot(b.pts[j * 2] - b.pts[v * 2], b.pts[j * 2 + 1] - b.pts[v * 2 + 1]) || 1;
+          box(wall, x0 + px, z0 + pz, (b.pts[j * 2] - b.pts[v * 2]) / l, (b.pts[j * 2 + 1] - b.pts[v * 2 + 1]) / l, 1.6, 1, y1, y1 + 1.4, [0.7, 0.72, 0.74], true); tris += 10;
         }
         segs = b.pts;
       }
       // Dörrar och skyltar nära fordonet
-      if (c.d2 < FIX_R * FIX_R && !(b.h < 2.5)) tris += this.fixtures(c, b, segs, kind, des, gf, wall, sg, x0, z0);
+      if (c.d2 < FIX_R * FIX_R && b.h > 1.9 && kind.door) tris += this.fixtures(c, b, segs, kind, des, gf, wall, sg, x0, z0);
     }
 
     // En mesh per hink (egen omslutande sfär): det som är utanför bilden ritas inte
     const grp = new THREE.Group();
     for (const h of [...walls, sg, ...buckets.values()]) {
-      if (!h.P.length) continue;
+      if (h === sg ? !h.P.length : !h.n) continue;
       if (performance.now() > this.until) yield;
-      const col = new Uint8Array(h.C.length);
-      for (let i = 0; i < col.length; i++) col[i] = Math.min(255, h.C[i] * 255);
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(h.P), 3));
-      g.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
-      g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(h.U), 2));
-      g.setAttribute('wt', new THREE.BufferAttribute(new Float32Array(h.T), 2));
+      let g;
+      if (h !== sg) g = h.geometry();
+      else {
+        const col = new Uint8Array(h.C.length);
+        for (let i = 0; i < col.length; i++) col[i] = Math.min(255, h.C[i] * 255);
+        g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(h.P), 3));
+        g.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
+        g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(h.U), 2));
+        g.setAttribute('wt', new THREE.BufferAttribute(new Float32Array(h.T), 2));
+      }
       g.computeBoundingSphere();
       const m = new THREE.Mesh(g, h.mat);
       m.matrixAutoUpdate = false;
@@ -697,6 +719,16 @@ export class Buildings {
     grp.updateMatrix(); grp.updateMatrixWorld(true);
     this.scene.add(grp);
     this.tris = tris;
+  }
+
+  // En vägg; radhus delas i lika breda hus med olika färg
+  wallRow(wall, x0, z0, ax, az, bx, bz, y0, y1, wc, win, gf, unit, b) {
+    const L = unit ? Math.hypot(bx - ax, bz - az) : 0, k = unit ? Math.round(L / unit) : 1;
+    if (k < 2) return wallQuad(wall, x0, z0, ax, az, bx, bz, y0, y1, wc, win, gf);
+    for (let i = 0; i < k; i++) {
+      const q = 0.82 + 0.3 * rnd(b, 40 + i), e = 0.94 + 0.12 * rnd(b, 60 + i);
+      wallQuad(wall, x0, z0, ax + (bx - ax) * i / k, az + (bz - az) * i / k, ax + (bx - ax) * (i + 1) / k, az + (bz - az) * (i + 1) / k, y0, y1, [wc[0] * q, wc[1] * q * e, wc[2] * q * e], win, gf);
+    }
   }
 
   // Dörrar (vid OSM:s ingångar, annars mitt på väggen mot gatan) och skyltar för verksamheter.
@@ -720,19 +752,21 @@ export class Buildings {
     // Lägg en dörr av typen ty på väggen s vid t m (flyttas in så att den ryms; hoppas över om den krockar)
     const door = (s, t, ty) => {
       if (!ty) return null;
-      const [dw, dh] = DOOR[ty];
+      const dw = DOOR[ty][0];
+      let dh = DOOR[ty][1];
       if (s.len < dw + 0.3) return null;
       t = Math.max(dw / 2 + 0.15, Math.min(s.len - dw / 2 - 0.15, t));
       for (const [a, e] of s.used) if (t + dw / 2 > a - 0.2 && t - dw / 2 < e + 0.2) return null;
       s.used.push([t - dw / 2, t + dw / 2]);
       const px = s.ax + s.ux * t, pz = s.az + s.uz * t, gy = ground(px, pz);
+      dh = Math.min(dh, b.base + b.h + 0.4 - gy);
+      if (dh < 1.6) return null;
       const qx = px + s.nx * 0.06, qz = pz + s.nz * 0.06;
       const ax = qx - s.ux * dw / 2, az = qz - s.uz * dw / 2, bx = qx + s.ux * dw / 2, bz = qz + s.uz * dw / 2;
-      wall.P.push(x0 + ax, gy - 0.05, z0 + az, x0 + bx, gy - 0.05, z0 + bz, x0 + bx, gy + dh, z0 + bz,
-                  x0 + ax, gy - 0.05, z0 + az, x0 + bx, gy + dh, z0 + bz, x0 + ax, gy + dh, z0 + az);
-      wall.U.push(0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1);
       const sh = 0.55 + 0.45 * Math.abs(s.nx * SUN.x + s.nz * SUN.z) + 0.1;
-      for (let k = 0; k < 6; k++) { wall.C.push(1, 1, 1); wall.T.push(ty, sh); }
+      wall.v(x0 + ax, gy - 0.05, z0 + az, 1, 1, 1, 0, 0, ty, sh); wall.v(x0 + bx, gy - 0.05, z0 + bz, 1, 1, 1, 1, 0, ty, sh);
+      wall.v(x0 + bx, gy + dh, z0 + bz, 1, 1, 1, 1, 1, ty, sh); wall.v(x0 + ax, gy + dh, z0 + az, 1, 1, 1, 0, 1, ty, sh);
+      wall.need(); wall.quad();
       tris += 2;
       const d = { s, t, w: dw, h: dh, gy, ty };
       doors.push(d);
@@ -762,12 +796,19 @@ export class Buildings {
       }
       // Ingen känd ingång: en passande plats på gatusidan
       if (!hasReal) {
-        if (kind === KINDS.flats && !des && front.len > 26) {
+        if (kind.unit && !des) {
+          // Radhus och parhus: en dörr per hus
+          const k = Math.max(1, Math.round(front.len / kind.unit));
+          for (let i = 0; i < k; i++) door(front, front.len * (i + 0.5) / k + (i & 1 ? 1.7 : -1.7) * (k > 1), mainT);
+        } else if (kind.port && !des) {
+          // Portar i rad: garage, lager och fabriker
+          const k = Math.max(1, Math.min(kind.max, Math.floor((front.len - 0.1) / kind.port)));
+          for (let i = 0; i < k; i++) door(front, front.len * (i + 0.5) / k, mainT);
+          if (kind.extra) door(front, front.len / k * 0.5 + DOOR[mainT][0] / 2 + 1.6, kind.extra);
+        } else if (kind === KINDS.flats && !des && front.len > 26) {
           // Lamellhus: ett trapphus ungefär var 14:e meter
           const k = Math.floor(front.len / 14);
           for (let i = 0; i < k; i++) door(front, front.len * (i + 0.5) / k, mainT);
-        } else if (kind.extra && !des) {
-          door(front, front.len / 2, mainT); door(front, front.len / 2 + DOOR[mainT][0] / 2 + 2.5, kind.extra);
         } else door(front, des && des.garage ? 1.5 : front.len / 2, mainT);
       }
     }
@@ -831,7 +872,7 @@ export class Buildings {
       if (s.len < 2.5) return;
       const mx = c.o.x + s.ax + s.ux * s.len / 2, mz = c.o.z + s.az + s.uz * s.len / 2;
       const road = loaded && (this.terrain.roadNear(mx + s.nx * 6, mz + s.nz * 6, 5) || this.terrain.roadNear(mx + s.nx * 14, mz + s.nz * 14, 6));
-      const sc = s.len * (road ? 4 : 1);
+      const sc = (KINDS[b.type].short ? 1 / s.len : s.len) * (road ? 4 : 1);
       if (sc > bs) { bs = sc; best = i; }
     });
     if (best < 0) return null;
@@ -871,63 +912,61 @@ function wallQuad(h, x0, z0, ax, az, bx, bz, y0, y1, wc, win = 0, gf = 0) {
 }
 // Väggbit ya..yb; våningarna räknas från base och delas jämnt (hela våningar), fönsterfacken likaså
 function wallPart(h, x0, z0, ax, az, bx, bz, ya, yb, base, wc, type, sh, len) {
-  h.P.push(x0 + ax, ya, z0 + az, x0 + bx, ya, z0 + bz, x0 + bx, yb, z0 + bz,
-           x0 + ax, ya, z0 + az, x0 + bx, yb, z0 + bz, x0 + ax, yb, z0 + az);
-  for (let k = 0; k < 6; k++) h.C.push(wc[0] * sh, wc[1] * sh, wc[2] * sh);
-  const d = type && WIN[type];
-  if (d && len >= d.bay * 0.6 && yb - base >= 2) {
-    const nu = Math.max(1, Math.round(len / d.bay));
+  let d = type && WIN[type], u = 1, v0 = PLAIN_V, v1 = PLAIN_V;
+  if (d && !d.blank && !(len >= d.bay * 0.6 && yb - base >= 2)) { type = BLANK[type] || 0; d = type && WIN[type]; }
+  if (d && d.blank) { u = len / d.bay; v0 = (ya - base) / d.floor; v1 = (yb - base) / d.floor; }
+  else if (d) {
+    u = Math.max(1, Math.round(len / d.bay));
     const nf = Math.max(1, Math.round((yb - base) / d.floor)), fh = (yb - base) / nf;
-    const v0 = (ya - base) / fh, v1 = (yb - base) / fh;
-    h.U.push(0, v0, nu, v0, nu, v1, 0, v0, nu, v1, 0, v1);
-    for (let k = 0; k < 6; k++) h.T.push(type, sh);
-  } else {
-    for (let k = 0; k < 6; k++) { h.U.push(PLAIN_U, PLAIN_V); h.T.push(0, sh); }
-  }
+    v0 = (ya - base) / fh; v1 = (yb - base) / fh;
+  } else type = 0;
+  const r = wc[0] * sh, g = wc[1] * sh, b = wc[2] * sh;
+  h.v(x0 + ax, ya, z0 + az, r, g, b, 0, v0, type, sh); h.v(x0 + bx, ya, z0 + bz, r, g, b, u, v0, type, sh);
+  h.v(x0 + bx, yb, z0 + bz, r, g, b, u, v1, type, sh); h.v(x0 + ax, yb, z0 + az, r, g, b, 0, v1, type, sh);
+  h.need(); h.quad();
+}
+
+// Låda med sidorna 2·hu × 2·hv (u-riktningen ux, uz)
+function box(h, x, z, ux, uz, hu, hv, y0, y1, col, top) {
+  const P = [];
+  for (const [a, c] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) P.push(x + ux * a * hu - uz * c * hv, z + uz * a * hu + ux * c * hv);
+  for (let i = 0; i < 4; i++) { const j = (i + 1) % 4; wallQuad(h, 0, 0, P[i * 2], P[i * 2 + 1], P[j * 2], P[j * 2 + 1], y0, y1, col, 0, 0); }
+  if (!top) return;
+  for (let i = 0; i < 4; i++) h.v(P[i * 2], y1, P[i * 2 + 1], col[0], col[1], col[2], PLAIN_U, PLAIN_V, 0, 1);
+  h.need(); h.quad();
+}
+
+// Taket på en rektangel (se roofOf): takfoten sticker ut st.eave m; valmat tak om st.hip och gaveln är fri
+function roofPart(q, st, eave, x0, z0, wall, wc, blank, roof, roofV) {
+  const o = st.eave, dy = q.rise / q.hw * o, hw = q.hw + o, ridge = eave + q.rise;
+  const hip = st.hip ? Math.min(q.hw, q.L * 0.48) : 0;
+  const ka = 0.8 + 0.2 * q.light, kb = 0.8 + 0.2 * (1 - q.light), ke = 0.88;
+  const at = (d, c) => [q.x0 + q.ux * d + q.vx * c, q.z0 + q.uz * d + q.vz * c];
+  const s0 = q.e0 ? 0 : -o, s1 = q.L + (q.e1 ? 0 : o);                 // takfotens ändar
+  const h0 = hip && !q.e0, h1 = hip && !q.e1;
+  const A = at(s0, hw), B = at(s1, hw), C = at(s1, -hw), D = at(s0, -hw);
+  const R0 = at(q.e0 ? -q.e0 : h0 ? hip : s0, 0), R1 = at(q.L + (q.e1 ? q.e1 : h1 ? -hip : o), 0), lo = eave - dy;
+  roofV(A[0], lo, A[1], ka); roofV(B[0], lo, B[1], ka); roofV(R1[0], ridge, R1[1], ka); roofV(R0[0], ridge, R0[1], ka); roof.need(); roof.quad();
+  roofV(C[0], lo, C[1], kb); roofV(D[0], lo, D[1], kb); roofV(R0[0], ridge, R0[1], kb); roofV(R1[0], ridge, R1[1], kb); roof.need(); roof.quad();
+  const end = (d, isHip, P, Q, R) => {
+    if (isHip) { roofV(P[0], lo, P[1], ke); roofV(Q[0], lo, Q[1], ke); roofV(R[0], ridge, R[1], ke); roof.need(); roof.tri(); return; }
+    const a = at(d, q.hw), b = at(d, -q.hw), r = at(d, 0);
+    gableTri(wall, x0, z0, a[0], a[1], b[0], b[1], r[0], r[1], eave, ridge, wc, blank);
+  };
+  if (!q.e0) end(0, h0, D, A, R0);
+  if (!q.e1) end(q.L, h1, B, C, R1);
 }
 
 // Gavelspets: triangel från takfoten (a, b) upp till nocken r
-function gableTri(h, x0, z0, ax, az, bx, bz, rx, rz, eave, ridge, wc) {
-  let nx = bz - az, nz = -(bx - ax);
-  const len = Math.hypot(nx, nz) || 1;
+function gableTri(h, x0, z0, ax, az, bx, bz, rx, rz, eave, ridge, wc, type = 0) {
+  const nx = bz - az, nz = -(bx - ax), len = Math.hypot(nx, nz) || 1;
   const sh = 0.55 + 0.45 * Math.abs((nx / len) * SUN.x + (nz / len) * SUN.z) + 0.1;
-  h.P.push(x0 + ax, eave, z0 + az, x0 + bx, eave, z0 + bz, x0 + rx, ridge, z0 + rz);
-  for (let k = 0; k < 3; k++) { h.C.push(wc[0] * sh, wc[1] * sh, wc[2] * sh); h.U.push(PLAIN_U, PLAIN_V); h.T.push(0, sh); }
+  const r = wc[0] * sh, g = wc[1] * sh, b = wc[2] * sh, d = type && WIN[type], u = d ? len / d.bay : PLAIN_U, v = d ? (ridge - eave) / d.floor : PLAIN_V;
+  h.v(x0 + ax, eave, z0 + az, r, g, b, 0, 0, type, sh); h.v(x0 + bx, eave, z0 + bz, r, g, b, u, 0, type, sh); h.v(x0 + rx, ridge, z0 + rz, r, g, b, u / 2, v, type, sh);
+  h.need(); h.tri();
 }
 
-// Sadeltak för småhus: byggnaden ska vara nästan rektangulär (4 hörn), lagom smal och låg.
-// Returnerar hörnen ordnade så att p0–p1 och p2–p3 är långsidorna, nockhöjden och ljuset på takfallen.
-function gableOf(b, st) {
-  if (st && !st.gable) return null;
-  const wmax = st ? st.wmax : 16, hmax = st ? st.hmax : 14, riseK = st ? st.rise : 0.32;
-  if (b.h > hmax) return null;
-  // Känd typ och nästan rektangulär grundyta med fler hörn: sadeltak över den omskrivna rektangeln
-  if ((b.pts.length >> 1) !== 4) {
-    if (!st || !st.mbr) return null;
-    const m = mbr(b.pts);
-    if (!m || m.fill < 0.85) return null;
-    const P = (a, c) => [a * m.ux - c * m.uz, a * m.uz + c * m.ux];
-    return gableOf({ pts: [...P(m.a0, m.b0), ...P(m.a1, m.b0), ...P(m.a1, m.b1), ...P(m.a0, m.b1)], h: b.h }, { ...st, mbr: false });
-  }
-  const q = b.pts, L = [];
-  for (let i = 0; i < 4; i++) {
-    const j = (i + 1) % 4;
-    L.push(Math.hypot(q[j * 2] - q[i * 2], q[j * 2 + 1] - q[i * 2 + 1]));
-  }
-  // Motstående sidor ungefär lika långa, och hörnen ungefär räta
-  if (Math.abs(L[0] - L[2]) > 0.2 * Math.max(L[0], L[2]) || Math.abs(L[1] - L[3]) > 0.2 * Math.max(L[1], L[3])) return null;
-  const ax = q[2] - q[0], az = q[3] - q[1], bx = q[6] - q[0], bz = q[7] - q[1];
-  if (Math.abs(ax * bx + az * bz) > 0.2 * L[0] * L[3]) return null;
-  const long0 = L[0] + L[2] >= L[1] + L[3];
-  const w = long0 ? (L[1] + L[3]) / 2 : (L[0] + L[2]) / 2;
-  if (w < 3 || w > wmax || (!st && w < 4)) return null;
-  // Rotera så att sida 0 (p0–p1) är en långsida
-  const p = long0 ? Array.from(q) : [q[2], q[3], q[4], q[5], q[6], q[7], q[0], q[1]];
-  // Ljus: hur mycket takfallet på p0–p1-sidan vetter mot solen
-  const nx = p[3] - p[1], nz = -(p[2] - p[0]), l = Math.hypot(nx, nz) || 1;
-  const light = 0.5 + 0.5 * ((nx / l) * SUN.x + (nz / l) * SUN.z);
-  return { p, rise: w * riseK, light };
-}
+const tileLat = (y) => { const k = Math.PI - 2 * Math.PI * y / 2 ** BZ; return 180 / Math.PI * Math.atan(Math.sinh(k)); };
 
 // Avstånd från punkten till polygonens närmaste kant
 function edgeDist(p, x, z) {
@@ -956,33 +995,6 @@ function pointInPoly(p, x, z) {
 // Kyrkor: långhus med brant sadeltak och ett fyrkantigt torn med spira i västra änden (de flesta svenska
 // kyrkor har tornet i väster och koret i öster). Formen räknas fram ur grundytans minsta omskrivna rektangel.
 // ---------------------------------------------------------------------------
-// Minsta omskrivna rektangel (prova varje kants riktning): axel u = (ux, uz), sträckor a (längs u) och
-// b (tvärs, längs v = (−uz, ux)), och hur stor del av rektangeln grundytan fyller
-function mbr(q) {
-  const n = q.length >> 1;
-  if (n < 3) return null;
-  let best = null;
-  for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n;
-    let ux = q[j * 2] - q[i * 2], uz = q[j * 2 + 1] - q[i * 2 + 1];
-    const l = Math.hypot(ux, uz);
-    if (l < 0.5) continue;
-    ux /= l; uz /= l;
-    let a0 = 1e9, a1 = -1e9, b0 = 1e9, b1 = -1e9;
-    for (let k = 0; k < n; k++) {
-      const a = q[k * 2] * ux + q[k * 2 + 1] * uz, c = -q[k * 2] * uz + q[k * 2 + 1] * ux;
-      if (a < a0) a0 = a; if (a > a1) a1 = a; if (c < b0) b0 = c; if (c > b1) b1 = c;
-    }
-    const area = (a1 - a0) * (b1 - b0);
-    if (!best || area < best.area) best = { area, ux, uz, a0, a1, b0, b1 };
-  }
-  if (!best || best.area <= 0) return null;
-  let pa = 0;
-  for (let i = 0, j = n - 1; i < n; j = i++) pa += q[j * 2] * q[i * 2 + 1] - q[i * 2] * q[j * 2 + 1];
-  best.fill = Math.abs(pa) / 2 / best.area;
-  return best;
-}
-
 function churchOf(b) {
   const q = b.pts, n = q.length >> 1;
   const best = mbr(q);
@@ -1059,7 +1071,7 @@ function drawChurch(k, wall, roofPt, x0, z0, y0, b, n) {
     const ax = t[i * 2], az = t[i * 2 + 1], bx = t[j * 2], bz = t[j * 2 + 1];
     const nx = bz - az, nz = -(bx - ax), l = Math.hypot(nx, nz) || 1;
     const sh = 0.5 + 0.4 * Math.abs((nx / l) * SUN.x + (nz / l) * SUN.z) + 0.25 * SUN.y;
-    wall.P.push(x0 + ax, top, z0 + az, x0 + bx, top, z0 + bz, x0 + cx, tip, z0 + cz);
-    for (let v = 0; v < 3; v++) { wall.C.push(SPIRE[0] * sh, SPIRE[1] * sh, SPIRE[2] * sh); wall.U.push(PLAIN_U, PLAIN_V); wall.T.push(0, sh); }
+    for (const [x, y, z] of [[ax, top, az], [bx, top, bz], [cx, tip, cz]]) wall.v(x0 + x, y, z0 + z, SPIRE[0] * sh, SPIRE[1] * sh, SPIRE[2] * sh, PLAIN_U, PLAIN_V, 0, sh);
+    wall.need(); wall.tri();
   }
 }

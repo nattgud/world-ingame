@@ -161,7 +161,7 @@ export class FarForest {
     for (let q = 0; q < 4; q++) {
       const qx = q & 1, qy = q >> 1;
       const sub = { tx: t.wx * 2 + qx, ty: t.wy * 2 + qy, wood: t.wood, roads: t.roads, data: empty, count: 0 };
-      const { mask, N } = this.trees.woodMask(sub, s15, empty);
+      const { mask, N } = yield* this.trees.woodMask(sub, s15, empty);
       yield;
       const M = s15 / N;
       for (let gj = 0; gj < G; gj++) {

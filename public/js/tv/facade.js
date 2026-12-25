@@ -1,9 +1,9 @@
 /*
  * facade.js – Fasader: fönster- och dörrtyper, fasadshadern och skyltar på/vid byggnaderna.
  *
- * - Fönster och dörrar ritas i en atlas (8 × 2 rutor à 128 px). Varje väggvertex har ett attribut
+ * - Fönster och dörrar ritas i en atlas (8 × 4 rutor à 128 px). Varje väggvertex har ett attribut
  *   wt = (typ, ljus): typ 0 = slät vägg, 1–7 fönstertyper (rutan upprepas per fönsterfack och våning),
- *   8– dörrar (rutan täcker hela dörren). Shadern väljer rutan i atlasen, så alla typer ritas i samma
+ *   9–16 dörrar (17–32 är fönster/väggar i olika material) (rutan täcker hela dörren). Shadern väljer rutan i atlasen, så alla typer ritas i samma
  *   draw call som förut.
  * - Atlasens alfakanal är en mask: 255 = vägg (får väggens färg), 128 = karm/dörr (egen färg),
  *   0 = glas (tänds slumpvis på natten).
@@ -14,9 +14,12 @@
 import * as THREE from '../../lib/three/three.module.js';
 
 // Fönstertyper (atlasruta = typ − 1) och dörrar
-export const W = { FLATS: 1, HOUSE: 2, OFFICE: 3, CIVIC: 4, INDUSTRY: 5, SHOP: 6, CHURCH: 7 };
-export const D = { SINGLE: 9, DOUBLE: 10, GLASS: 11, GARAGE: 12, FIRE: 13, ROLLER: 14 };
-const FIRST_DOOR = 9;
+export const W = { FLATS: 1, HOUSE: 2, OFFICE: 3, CIVIC: 4, INDUSTRY: 5, SHOP: 6, CHURCH: 7, MODERN: 8,
+  // Rad 3–4: samma fönster i olika väggmaterial, och tomma väggar (BOARDS, PLANKS, BRICKS, METAL, PANEL)
+  WOOD: 17, PLANK: 18, BRICK: 19, METAL: 20, PLANKS: 21, FLATBRICK: 22, BALCONY: 23, GREEN: 24,
+  PARKING: 25, BRICKS: 26, METALWIN: 27, SASH: 28, BOARDS: 29, SMALL: 30, CIVICBRICK: 31, PANEL: 32 };
+export const D = { SINGLE: 9, DOUBLE: 10, GLASS: 11, GARAGE: 12, FIRE: 13, ROLLER: 14, BARN: 15, PLANK: 16 };
+const FIRST_DOOR = 9, LAST_DOOR = 16;
 // Fönsterfackets bredd och våningshöjden (m) per fönstertyp
 export const WIN = {
   1: { bay: 2.7, floor: 2.9 },
@@ -26,14 +29,21 @@ export const WIN = {
   5: { bay: 4.5, floor: 5.0 },
   6: { bay: 4.2, floor: 3.8 },
   7: { bay: 4.2, floor: 7.0 },
+  8: { bay: 4.5, floor: 2.8 },
+  17: { bay: 3.4, floor: 2.7 }, 18: { bay: 3.4, floor: 2.7 }, 19: { bay: 3.4, floor: 2.7 },
+  20: { bay: 3, floor: 3, blank: true }, 21: { bay: 3, floor: 3, blank: true },
+  22: { bay: 2.7, floor: 2.9 }, 23: { bay: 3.6, floor: 2.9 }, 24: { bay: 3, floor: 3, blank: true },
+  25: { bay: 5, floor: 2.9 }, 26: { bay: 3, floor: 3, blank: true }, 27: { bay: 4.5, floor: 5.0 },
+  28: { bay: 2.4, floor: 3.2 }, 29: { bay: 3, floor: 3, blank: true }, 30: { bay: 3, floor: 2.7 },
+  31: { bay: 3.4, floor: 3.8 }, 32: { bay: 3, floor: 3, blank: true },
 };
 // Dörrarnas bredd och höjd (m)
-export const DOOR = { 9: [1.0, 2.1], 10: [1.8, 2.3], 11: [2.2, 2.4], 12: [2.6, 2.2], 13: [3.6, 4.2], 14: [4.0, 4.4] };
+export const DOOR = { 9: [1.0, 2.1], 10: [1.8, 2.3], 11: [2.2, 2.4], 12: [2.6, 2.2], 13: [3.6, 4.2], 14: [4.0, 4.4], 15: [3.2, 3.2], 16: [0.9, 1.9] };
 
 const WALL = '#ffffff', FRAME = '#808080', GLASS = '#000000';
 
 function makeAtlas(aniso) {
-  const CW = 1024, CH = 256, S = 128;
+  const CW = 1024, CH = 512, S = 128;
   const cv = document.createElement('canvas'); cv.width = CW; cv.height = CH;
   const mv = document.createElement('canvas'); mv.width = CW; mv.height = CH;
   const g = cv.getContext('2d'), m = mv.getContext('2d');
@@ -41,7 +51,7 @@ function makeAtlas(aniso) {
   m.fillStyle = WALL; m.fillRect(0, 0, CW, CH);
   let ox = 0, oy = 0, sx = 1, sy = 1;
   // Rutan för typ id, wm × hm meter. Koordinater i meter, y uppåt från rutans underkant.
-  const cell = (id, wm, hm) => { const ci = id - 1; ox = (ci % 8) * S; oy = (2 - Math.floor(ci / 8)) * S; sx = S / wm; sy = S / hm; };
+  const cell = (id, wm, hm) => { const ci = id - 1; ox = (ci % 8) * S; oy = (4 - Math.floor(ci / 8)) * S; sx = S / wm; sy = S / hm; };
   const r = (x, y, w, h, col, mask) => {
     const X = ox + x * sx, Y = oy - (y + h) * sy, Wp = w * sx, Hp = h * sy;
     g.fillStyle = col; g.fillRect(X, Y, Wp, Hp);
@@ -127,6 +137,71 @@ function makeAtlas(aniso) {
   for (let y = 0.12; y < 4.4; y += 0.14) r(0, y, 4.0, 0.03, '#868b90', FRAME);
   r(0, 4.2, 4.0, 0.2, '#6f7479', FRAME);
 
+  // 15 Ladugårdsport: plank med vita snedsträvor
+  cell(D.BARN, 3.2, 3.2);
+  r(0, 0, 3.2, 3.2, WHITE, FRAME);
+  for (const x of [0.12, 1.64]) {
+    r(x, 0.08, 1.44, 3.0, '#6e2a20', FRAME);
+    for (let k = 1; k < 7; k++) r(x + k * 0.2, 0.08, 0.02, 3.0, '#54201a', FRAME);
+    r(x, 1.5, 1.44, 0.12, WHITE, FRAME);
+  }
+  // 16 Boddörr i plank
+  cell(D.PLANK, 0.9, 1.9);
+  r(0, 0, 0.9, 1.9, '#5b4635', FRAME);
+  for (let k = 1; k < 6; k++) r(k * 0.15, 0, 0.015, 1.9, '#43321f', FRAME);
+  r(0.05, 0.3, 0.8, 0.09, '#4d3a2a', FRAME); r(0.05, 1.45, 0.8, 0.09, '#4d3a2a', FRAME); r(0.74, 0.9, 0.08, 0.04, '#c9c9c9', FRAME);
+
+  // --- Väggmaterial (gråskala: väggens färg läggs på) ---
+  let seed = 7;
+  const rd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  const grey = (v) => { const q = Math.max(0, Math.min(255, Math.round(v))); return 'rgb(' + q + ',' + q + ',' + q + ')'; };
+  const boards = (w, h) => { for (let i = 0, n = Math.round(h / 0.18); i < n; i++) { const y = i * h / n; r(0, y, w, h / n, grey(244 + rd() * 10), WALL); r(0, y, w, 0.035, grey(196), WALL); } };
+  const planks = (w, h) => { for (let i = 0, n = Math.round(w / 0.2); i < n; i++) { const x = i * w / n; r(x, 0, w / n, h, grey(236 + rd() * 19), WALL); r(x, 0, 0.035, h, grey(178), WALL); } };
+  const bricks = (w, h) => {
+    r(0, 0, w, h, grey(222), WALL);
+    const nr = Math.round(h / 0.15), nc = Math.round(w / 0.3), cw = w / nc, chh = h / nr;
+    for (let i = 0; i < nr; i++) for (let k = -1; k < nc; k++) {
+      const x = (k + (i & 1) / 2) * cw, a = Math.max(0, x + 0.02), e = Math.min(w, x + cw - 0.02);
+      if (e > a) r(a, i * chh + 0.02, e - a, chh - 0.035, grey(k < 0 || k === nc - 1 ? 240 : 226 + rd() * 29), WALL);
+    }
+  };
+  const metal = (w, h) => { const n = Math.round(w / 0.25), d = w / n; for (let i = 0; i < n; i++) { r(i * d, 0, d * 0.55, h, grey(250), WALL); r(i * d + d * 0.55, 0, d * 0.15, h, grey(205), WALL); r(i * d + d * 0.7, 0, d * 0.3, h, grey(232), WALL); } };
+  const win = (x, y, w, h, post, bar) => {
+    r(x, y, w, h, WHITE, FRAME); glass(x + 0.08, y + 0.08, w - 0.16, h - 0.16);
+    if (post) r(x + w / 2 - 0.03, y + 0.08, 0.06, h - 0.16, WHITE, FRAME);
+    if (bar) r(x + 0.08, y + h * bar, w - 0.16, 0.05, WHITE, FRAME);
+  };
+  // 8 Modern villa: panoramafönster
+  cell(W.MODERN, 4.5, 2.8);
+  r(0.9, 0.3, 2.7, 2.1, '#33373b', FRAME); glass(0.97, 0.37, 2.56, 1.96); r(2.2, 0.37, 0.07, 1.96, '#33373b', FRAME);
+  // 17–19 Villafönster i liggande panel, stående panel och tegel
+  cell(W.WOOD, 3.4, 2.7); boards(3.4, 2.7); r(1.08, 0.73, 1.24, 1.44, WHITE, FRAME); win(1.2, 0.85, 1.0, 1.2, true, 0.62);
+  cell(W.PLANK, 3.4, 2.7); planks(3.4, 2.7); r(1.08, 0.73, 1.24, 1.44, WHITE, FRAME); win(1.2, 0.85, 1.0, 1.2, true, 0.62);
+  cell(W.BRICK, 3.4, 2.7); bricks(3.4, 2.7); win(1.1, 0.85, 1.2, 1.2, true); r(1.05, 0.76, 1.3, 0.09, '#a9a49c', FRAME);
+  cell(W.METAL, 3, 3); metal(3, 3);
+  cell(W.PLANKS, 3, 3); planks(3, 3);
+  // 22 Tegelhus, 23 balkonger
+  cell(W.FLATBRICK, 2.7, 2.9); bricks(2.7, 2.9); win(0.7, 0.85, 1.3, 1.4, true); r(0.65, 0.76, 1.4, 0.09, '#a9a49c', FRAME);
+  cell(W.BALCONY, 3.6, 2.9);
+  win(0.35, 0.1, 0.9, 2.15); win(1.25, 0.85, 0.9, 1.4); r(0.1, 0.0, 2.3, 0.12, '#8f9193', FRAME); r(0.1, 0.12, 2.3, 0.95, '#b9c4cb', FRAME);
+  for (let k = 0; k < 6; k++) r(0.1 + k * 0.452, 0.12, 0.04, 0.95, '#6d7275', FRAME);
+  r(0.1, 1.05, 2.3, 0.05, '#6d7275', FRAME); r(0, 0, 0.1, 2.9, grey(214), WALL); win(2.65, 0.95, 0.7, 1.2);
+  // 24 Växthus: glas i smala spröjs
+  cell(W.GREEN, 3, 3); r(0, 0, 3, 3, '#a9c0bb', FRAME); for (let k = 0; k < 4; k++) { r(k * 0.75, 0, 0.05, 3, '#e4e8e6', FRAME); r(0, k * 0.75, 3, 0.05, '#e4e8e6', FRAME); }
+  // 25 Parkeringshus: öppna våningar med betongbröstning
+  cell(W.PARKING, 5, 2.9); r(0, 1.0, 5, 1.55, '#1d1f22', FRAME); r(0, 0, 0.35, 2.9, grey(225), WALL);
+  cell(W.BRICKS, 3, 3); bricks(3, 3);
+  // 27 Plåthall med fönsterband
+  cell(W.METALWIN, 4.5, 5.0); metal(4.5, 5.0); r(0.45, 3.55, 3.6, 0.9, '#6c7075', FRAME); glass(0.5, 3.6, 3.5, 0.8);
+  for (let i = 1; i < 4; i++) r(0.5 + i * 0.875 - 0.03, 3.6, 0.06, 0.8, '#6c7075', FRAME);
+  // 28 Äldre stenhus: höga fönster med omfattning och våningsband
+  cell(W.SASH, 2.4, 3.2); r(0, 0, 2.4, 0.14, grey(205), WALL); r(0.55, 0.65, 1.3, 2.1, grey(232), WALL); r(0.5, 2.75, 1.4, 0.13, grey(200), WALL); win(0.7, 0.75, 1.0, 1.95, false, 0.5); r(0.55, 0.62, 1.3, 0.1, grey(190), WALL);
+  cell(W.BOARDS, 3, 3); boards(3, 3);
+  cell(W.SMALL, 3, 2.7); planks(3, 2.7); win(1.15, 1.05, 0.7, 0.8, true, 0.45);
+  cell(W.CIVICBRICK, 3.4, 3.8); bricks(3.4, 3.8);
+  r(0.7, 0.9, 2.0, 2.1, WHITE, FRAME); glass(0.78, 0.98, 1.84, 1.94); r(1.36, 0.98, 0.05, 1.94, WHITE, FRAME); r(1.99, 0.98, 0.05, 1.94, WHITE, FRAME); r(0.78, 2.35, 1.84, 0.06, WHITE, FRAME);
+  cell(W.PANEL, 3, 3); r(0, 0, 3, 3, grey(246), WALL); r(0, 0, 0.05, 3, grey(190), WALL); r(0, 0, 3, 0.05, grey(200), WALL);
+
   // Färg från den ena duken, alfa (masken) från den andra; raderna vänds så att v = 0 är nederst
   const cd = g.getImageData(0, 0, CW, CH).data, md = m.getImageData(0, 0, CW, CH).data;
   const out = new Uint8Array(CW * CH * 4);
@@ -165,9 +240,9 @@ export function facadeMaterial(aniso) {
         if (wType > 0.5 && uFacade > 0.5) {
           float ci = wType - 1.0;
           vec2 cellO = vec2(mod(ci, 8.0), floor(ci / 8.0));
-          vec2 f = wType < ${FIRST_DOOR - 0.5} ? fract(vMapUv) : clamp(vMapUv, 0.0, 1.0);
-          vec2 k = vec2(0.96875 / 8.0, 0.96875 / 2.0);
-          vec2 auv = (cellO + 0.015625) / vec2(8.0, 2.0) + f * k;
+          vec2 f = wType < ${FIRST_DOOR - 0.5} || wType > ${LAST_DOOR + 0.5} ? fract(vMapUv) : clamp(vMapUv, 0.0, 1.0);
+          vec2 k = vec2(0.96875 / 8.0, 0.96875 / 4.0);
+          vec2 auv = (cellO + 0.015625) / vec2(8.0, 4.0) + f * k;
           wTex = textureGrad(map, auv, dFdx(vMapUv) * k, dFdy(vMapUv) * k);
         }
         float wWall = smoothstep(0.6, 0.9, wTex.a);
@@ -177,7 +252,7 @@ export function facadeMaterial(aniso) {
         if (uNight > 0.0) {
           vec2 cell = floor(vMapUv) + floor(vWp.xz / 41.0) * 7.0 + wType * 3.0;
           float r = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453);
-          float lit = (wType >= ${FIRST_DOOR - 0.5} ? 1.0 : step(0.5, r)) * (0.75 + 0.5 * fract(r * 13.7));
+          float lit = (wType > ${FIRST_DOOR - 0.5} && wType < ${LAST_DOOR + 0.5} ? 1.0 : step(0.5, r)) * (0.75 + 0.5 * fract(r * 13.7));
           vec3 warm = mix(vec3(1.0, 0.72, 0.38), vec3(0.85, 0.9, 1.0), step(0.9, fract(r * 7.3)));
           gl_FragColor.rgb += uNight * (wGlass * lit * warm * 0.95 + vec3(0.035, 0.03, 0.02));
         }

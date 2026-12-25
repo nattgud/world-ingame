@@ -14,7 +14,7 @@ import { geo, EARTH_C } from './geo.js';
 import { work } from './work.js';
 import { decodeTerrarium } from './demdecode.js';
 import { addHeadlight } from './headlight.js';
-import { buildRoadGeometry, sampleTri, bridgeDeckAt, bridgeHalfWidth, deckEdge, crossBridges, drawsRoad, railCuts, roadWidth, bridgeGroups, groupDeckAt, deckHeightAt } from './roadmesh.js';
+import { buildRoadGeometry, groupDrop, sampleTri, bridgeDeckAt, bridgeHalfWidth, deckEdge, crossBridges, drawsRoad, railCuts, roadWidth, bridgeGroups, groupDeckAt, deckHeightAt } from './roadmesh.js';
 const smooth01 = (t) => t * t * (3 - 2 * t);
 // Fri höjd (m) från marken till körbanan på en bro över en väg (per vägklass), och största lutning på
 // rampen upp dit. 0 motorväg … 6 skogsbilväg, 7 gång/cykel, 8 järnväg, 9 infart.
@@ -178,7 +178,7 @@ export class Terrain {
     this.texReady.length = 0;
     this.decodeQueue.length = 0;
     this.bridgeJobs.length = 0;
-    this.brPrep = null;
+    this.brPrep = null; this.levelCur = null;
     this.data.clear();
     this.loadQueue.length = 0;
     this.buildQueue.length = 0;
@@ -203,6 +203,7 @@ export class Terrain {
 
   // Flytande origo: flytta alla meshar
   shift(dx, dz) {
+    if (this.levelCur) { this.queueLevel(this.levelCur.d); this.levelCur = null; }     // räknas om från det nya origot
     this.bridgeCache.clear();   // broarnas koordinater gäller det gamla origot
     for (const j of this.bridgeJobs) j.O = { x: j.O.x - dx, z: j.O.z - dz };
     for (const ch of [...this.chunks.values(), ...this.ghosts, ...(this.base ? this.base.values() : [])]) {
@@ -276,16 +277,30 @@ export class Terrain {
       if (!this.runBridgeJob(j)) this.bridgeJobs.unshift(j);    // inte klar: fortsätt nästa bildruta
       heavy++;
     }
-    if (this.levelQ && this.levelQ.size && !heavy && (work.ok() || turn === 2)) {
+    if (this.levelCur && !heavy && (work.ok() || turn === 2)) {
+      // Utjämningen under broar: högst ~3 ms per bildruta
+      const { d, g } = this.levelCur, end = performance.now() + 3;
+      let q;
+      do q = g.next(); while (!q.done && performance.now() < end);
+      if (q.done) {
+        this.levelCur = null;
+        if (q.value) { this.stitch(d); const ch = this.chunks.get(d.key); if (ch) ch.dirty = true; }
+      }
+      heavy++;
+    } else if (!this.levelCur && this.levelQ && this.levelQ.size && !heavy && (work.ok() || turn === 2)) {
       const d = this.levelQ.values().next().value, rx = d.tx >> 1, ry = d.ty >> 1;
       this.levelQ.delete(d);
       // Broarnas förlängningar räknas först i kön (prepBridges) – annars görs de här i ett svep
       if (this.roadData.has(rx + '/' + ry) && !(this.bridgeListCache && this.bridgeListCache.has(rx + '/' + ry))) { this.listQuick(rx, ry); this.levelQ.add(d); }
-      else if (this.data.get(d.key) === d && d.state === 'ok' && !d.synthetic && this.levelUnder(d)) { this.stitch(d); const ch = this.chunks.get(d.key); if (ch) ch.dirty = true; }
+      else if (this.data.get(d.key) === d && d.state === 'ok' && !d.synthetic) this.levelCur = { d, g: this.levelUnder(d) };
       heavy++;
     }
     // Broarnas uträkning för nya vägrutor (förlängning, korsningar, ramper): i små bitar, högst ~3 ms per bildruta
-    if (this.brPrep && this.brPrep.list.length && work.ok()) this.stepBrPrep(performance.now() + 3);
+    // (minst var fjärde bildruta även när annat tar hela budgeten – annars kommer broarna aldrig fram)
+    if (this.brPrep && (this.brPrep.list.length || this.brPrep.cur)) {
+      const late = (this._brSkip = (this._brSkip || 0) + 1) >= 4;
+      if (work.ok() || late) { this._brSkip = 0; this.stepBrPrep(performance.now() + 3); }
+    }
     if (n || this.visDirty) this.updateVisibility();
     // Frigör texturer som laddats klart men inte längre används
     if (now - (this.lastTexGc || 0) > 3000) {
@@ -1098,37 +1113,29 @@ export class Terrain {
       ou = d.tx - (ttx << dz);
       ov = d.ty - (tty << dz);
     }
-    const nz = 1 << d.z;
-    const H = (i, j) => d.h[Math.min(DG - 1, Math.max(0, j)) * DG + Math.min(DG - 1, Math.max(0, i))];
-
-    for (let j = 0; j < n; j++) {
-      for (let i = 0; i < n; i++) {
-        const gi = i * step, gj = j * step;
-        const k = j * n + i;
-        const h = H(gi, gj);
-        pos[k * 3] = i * cell; pos[k * 3 + 1] = h; pos[k * 3 + 2] = j * cell;
+    const nz = 1 << d.z, DH = d.h, K = 1 / (2 * cell), DL = DG - 1, uvk = 1 / (res * s), u0 = ou / s, v0 = ov / s;
+    for (let j = 0, k = 0; j < n; j++) {
+      const gj = j * step, row = Math.min(DL, gj) * DG, up = Math.max(0, gj - step) * DG, dn = Math.min(DL, gj + step) * DG;
+      for (let i = 0; i < n; i++, k++) {
+        const gi = i * step, h = DH[row + gi], k3 = k * 3;
+        pos[k3] = i * cell; pos[k3 + 1] = h; pos[k3 + 2] = j * cell;
         // Normal från grannpunkter → bakad belysning
-        const hl = H(gi - step, gj), hr = H(gi + step, gj), hu = H(gi, gj - step), hd = H(gi, gj + step);
-        let nx = -(hr - hl) / (2 * cell), nzz = -(hd - hu) / (2 * cell), ny = 1;
-        const inv = 1 / Math.sqrt(nx * nx + ny * ny + nzz * nzz);
-        nx *= inv; ny *= inv; nzz *= inv;
-        const dot = Math.max(0, nx * SUN.x + ny * SUN.y + nzz * SUN.z);
-        let r, g, b;
+        const nx = (DH[row + (gi > 0 ? gi - step : 0)] - DH[row + (gi < DL ? gi + step : DL)]) * K, nzz = (DH[up + gi] - DH[dn + gi]) * K;
+        const inv = 1 / Math.sqrt(nx * nx + 1 + nzz * nzz);
+        const dot = Math.max(0, (nx * SUN.x + SUN.y + nzz * SUN.z) * inv);
         if (photo) {
-          const sh = clamp(0.97 + (dot - SUN_FLAT) * 1.8, 0.4, 1);
-          r = g = b = sh;
-          uv[k * 2] = (ou + i / res) / s;
-          uv[k * 2 + 1] = 1 - (ov + j / res) / s;
+          const sh = 0.97 + (dot - SUN_FLAT) * 1.8;
+          col[k3] = col[k3 + 1] = col[k3 + 2] = (sh < 0.4 ? 0.4 : sh > 1 ? 1 : sh) * 255;
+          uv[k * 2] = u0 + i * uvk;
+          uv[k * 2 + 1] = 1 - v0 - j * uvk;
         } else {
           // Globala koordinater i meter (oberoende av origo) för brus i färgerna
-          const gx = (d.tx + i / res) / nz * EARTH_C, gz = (d.ty + j / res) / nz * EARTH_C;
           const wet = d.water[gj * DG + gi] === 1;
           // Väntar på flyg-/kartbilden: enfärgat grönt (vatten blått) i stället för färgläget
-          const c = this.cfg.photo ? (wet ? WAIT_WATER : WAIT_GREEN) : landColor(h, 1 - ny, wet, gx, gz);
+          const c = this.cfg.photo ? (wet ? WAIT_WATER : WAIT_GREEN) : landColor(h, 1 - inv, wet, (d.tx + i / res) / nz * EARTH_C, (d.ty + j / res) / nz * EARTH_C);
           const sh = clamp(0.3 + 0.8 * dot, 0.3, 1.05);
-          r = c[0] * sh; g = c[1] * sh; b = c[2] * sh;
+          col[k3] = clamp(c[0] * sh, 0, 1) * 255; col[k3 + 1] = clamp(c[1] * sh, 0, 1) * 255; col[k3 + 2] = clamp(c[2] * sh, 0, 1) * 255;
         }
-        col[k * 3] = clamp(r, 0, 1) * 255; col[k * 3 + 1] = clamp(g, 0, 1) * 255; col[k * 3 + 2] = clamp(b, 0, 1) * 255;
       }
     }
 
@@ -1169,9 +1176,12 @@ export class Terrain {
     let tris = 2 * res * res + 8 * res;
     if (cr) tris += cr.idx.length / 3 - cr.cells.size * 2;
     const vtot = vcount + (cr ? cr.pos.length / 3 : 0);
-    const idx = vtot > 65535 ? new Uint32Array(tris * 3) : new Uint16Array(tris * 3);
+    // Utan kratrar är nätet likadant för alla rutor med samma upplösning: en enda gemensam indexbuffert på
+    // grafikkortet (kopplas loss i disposeObj innan geometrin släpps)
+    const IA = this._idx || (this._idx = new Map()), shared = !cr && IA.get(res);
+    const idx = shared ? null : vtot > 65535 ? new Uint32Array(tris * 3) : new Uint16Array(tris * 3);
     let p = 0;
-    for (let j = 0; j < res; j++) {
+    if (idx) for (let j = 0; j < res; j++) {
       for (let i = 0; i < res; i++) {
         if (cr && cr.cells.has(j * res + i)) continue;          // ersatt av kraterns nät
         const a = j * n + i, b = a + 1, c = a + n, dd = c + 1;
@@ -1179,7 +1189,7 @@ export class Terrain {
         idx[p++] = b; idx[p++] = c; idx[p++] = dd;
       }
     }
-    for (let e = 0; e < 4; e++) {
+    if (idx) for (let e = 0; e < 4; e++) {
       for (let k = 0; k < res; k++) {
         const a = edges[e](k), b = edges[e](k + 1), sa = base + e * n + k, sb = sa + 1;
         idx[p++] = a; idx[p++] = sa; idx[p++] = b;
@@ -1198,8 +1208,13 @@ export class Terrain {
     geom.setAttribute('position', new THREE.BufferAttribute(PS, 3));
     geom.setAttribute('color', new THREE.BufferAttribute(Cl, 3, true));
     if (UV) geom.setAttribute('uv', new THREE.BufferAttribute(UV, 2));
-    geom.setIndex(new THREE.BufferAttribute(idx, 1));
-    geom.computeBoundingSphere();
+    const ia = shared || new THREE.BufferAttribute(idx, 1);
+    if (!cr) { IA.set(res, ia); geom.userData.shared = true; }
+    geom.setIndex(ia);
+    // Klotet runt rutan direkt ur höjderna (i stället för att gå igenom alla punkter två gånger)
+    let lo = Infinity, hi = -Infinity;
+    for (let q = 1; q < PS.length; q += 3) { const v = PS[q]; if (v < lo) lo = v; if (v > hi) hi = v; }
+    geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(size / 2, (lo + hi) / 2, size / 2), Math.sqrt(size * size / 2 + (hi - lo) * (hi - lo) / 4));
 
     const mesh = new THREE.Mesh(geom, photo ? tex.mat : this.matColor);
     const o = geo.tileOrigin(d.z, d.tx, d.ty);
@@ -1403,7 +1418,8 @@ export class Terrain {
   addRoads(mesh, d, res, size, cell, ph) {
     if (d.z < BRIDGE_Z) return null;
     const roads = !!this.cfg.roads && d.z >= ROAD_Z && this.cfg.source !== 'street';   // kartläget har redan vägar
-    const RZ = 14, keys = [], lines = [], wait = [], plain = [];
+    const RZ = 14, keys = [], raw = [], wait = [], plain = [];
+    let pend = false;            // broar som inte är uträknade än
     if (d.z >= RZ) keys.push([d.tx >> (d.z - RZ), d.ty >> (d.z - RZ)]);
     else { const f = 1 << (RZ - d.z); for (let j = 0; j < f; j++) for (let i = 0; i < f; i++) keys.push([d.tx * f + i, d.ty * f + j]); }
     const O = geo.tileOrigin(d.z, d.tx, d.ty), sc = geo.tileSize(RZ) / 4096;
@@ -1431,50 +1447,85 @@ export class Terrain {
         }
       }
       // Broarna ritas först när deras uträkning gjorts i kön (prepBridges) – annars 50–200 ms i ett svep i en storstad
-      const bl = nbWait ? [] : this.listQuick(rx, ry) || [];
-      const groups = new Set();
-      for (const b of bl) {
-        const ends = [b.hA, b.hB];
-        ends.bumps = b.bumps; ends.cut = b.cut; ends.grouped = !!b.group;
-        ends.ramp = this.bridgeRamps(b, o.x, o.z);           // samma övergång vid ändarna som fysiken
-        if (b.group) groups.add(b.group);
-        // Linjen i den här rutans koordinater (samma punkter som fysiken): en grannrutas bro har sin
-        // egen ruta som origo i b.l
-        const n = b.x.length, l = new Array(1 + n * 2);
-        l[0] = b.code;
-        for (let i = 0; i < n; i++) { l[1 + i * 2] = b.x[i]; l[2 + i * 2] = b.z[i]; }
-        lines.push({ l, ox: o.x - O.x, oz: o.z - O.z, sc: 1, ends });
-      }
-      // Broar som hänger ihop: ett gemensamt däck med räcken längs ytterkanten (bara den här rutans del)
-      for (const G of groups) lines.push({ group: G, ox: o.x - O.x, oz: o.z - O.z, ts: geo.tileSize(RZ) });
+      const bl = nbWait ? null : this.listQuick(rx, ry);
+      if (!bl) pend = true; else if (bl.length) raw.push({ rx, ry, bl, ox: o.x - O.x, oz: o.z - O.z });
       // Väglagret (bara om det är valt): byggs i vägtråden (roadworker.js). Broar utan däck (platta) ritas inte.
       if (roads) for (const l of r) if (!(l[0] & 0x200)) plain.push({ l, ox: o.x - O.x, oz: o.z - O.z, sc });
     }
     const step = Math.min(cell, d.z >= MAX_Z ? 6 : 15), marks = d.z >= MARK_Z;
     if (plain.length) this.roadJob(mesh, d, res, size, step, marks, plain);
-    if (lines.length) {
-      // Samma broar som förra bygget av rutan (t.ex. bara ny flygbild): flytta över dem direkt. Annars
-      // byggs de i kön (runBridgeJob) – marken syns direkt och broarna en stund senare.
-      // Signatur av innehållet (broarna, deras ändhöjder och grupper) – inte globala räknare som ändras hela tiden
-      if (!this._gid) { this._gid = new WeakMap(); this._gn = 0; }
-      const gid = (G) => { let v = this._gid.get(G); if (!v) this._gid.set(G, v = ++this._gn); return v; };
-      let sig = res + ':' + (d.ver || 0) + ':' + (ph ? ph.s + ',' + ph.ou + ',' + ph.ov : '-');
-      for (const L of lines) {
-        if (L.group) { sig += ';G' + gid(L.group) + ',' + L.ox.toFixed(1); continue; }
-        const e = L.ends, r = e.ramp || {};
-        sig += ';' + L.l[0] + ',' + L.l[1] + ',' + L.l[2] + ',' + L.l.length + ',' + e[0] + ',' + e[1] + ',' + r.gA + ',' + r.gB + ',' + (e.grouped ? 1 : 0) + ',' + L.ox.toFixed(1);
-      }
-      const old = this.chunks.get(d.key), om = old && old.mesh.userData;
-      if (om && om.brSig === sig && om.brMeshes) {
-        for (const m of om.brMeshes) { old.mesh.remove(m); if (m.userData.deck) m.material = ph.mat; mesh.add(m); }
-        mesh.userData.brSig = sig; mesh.userData.brMeshes = om.brMeshes; om.brMeshes = null;
-      } else this.bridgeJobs.push({ mesh, d, res, size, ph, lines, O, step, sig });
+    // Förra byggets broar flyttas med direkt. Kön (runBridgeJob) räknar broarnas höjder och bygger om dem om
+    // något ändrats – marken syns direkt, och broarna försvinner aldrig medan de räknas om.
+    const old = this.chunks.get(d.key), om = old && old.mesh.userData;
+    if (om && om.brMeshes && (raw.length || pend) && (ph || !om.brMeshes.some((m) => m.userData.deck))) {
+      for (const m of om.brMeshes) { old.mesh.remove(m); if (m.userData.deck) m.material = ph.mat; mesh.add(m); }
+      mesh.userData.brSig = om.brSig; mesh.userData.brMeshes = om.brMeshes; om.brMeshes = null;
     }
+    if (raw.length) this.bridgeJobs.push({ mesh, d, res, size, ph, raw, lines: [], O, step, tries: old && old.deckTries || 0 });
     return wait.length ? wait : null;
   }
 
+  // Broarnas ändhöjder m.m. för en ruta, några ms i taget. true = klart
+  bridgeLines(j, until) {
+    const { raw, lines, size } = j, pm = this._deckMiss, pc = this._deckCoarse;
+    this._deckMiss = j.miss || (j.miss = new Set()); this._deckCoarse = false;
+    try {
+      for (j.r = j.r || 0; j.r < raw.length; j.r++, j.k = 0) {
+        const { rx, ry, bl, ox, oz } = raw[j.r], o = geo.tileOrigin(14, rx, ry);
+        for (j.k = j.k || 0; j.k < bl.length; j.k++) {
+          if (performance.now() > until) return false;
+          const b = bl[j.k], ends = [b.hA, b.hB];
+          ends.bumps = b.bumps; ends.cut = b.cut; ends.grouped = !!b.group;
+          ends.ramp = this.bridgeRamps(b, o.x, o.z);           // samma övergång vid ändarna som fysiken
+          // Linjen i den här rutans koordinater (samma punkter som fysiken): en grannrutas bro har sin
+          // egen ruta som origo i b.l
+          const n = b.x.length, l = new Array(1 + n * 2);
+          l[0] = b.code;
+          for (let i = 0; i < n; i++) { l[1 + i * 2] = b.x[i]; l[2 + i * 2] = b.z[i]; }
+          lines.push({ l, ox, oz, sc: 1, ends });
+        }
+        // Broar som hänger ihop: ett gemensamt däck med räcken längs ytterkanten (bara den här rutans del)
+        // (stora grupper delas i remsor om 24 cellrader som byggs var för sig)
+        const ts = geo.tileSize(14);
+        for (const G of new Set(bl.map((b) => b.group).filter(Boolean))) {
+          const a = Math.max(0, Math.floor((Math.max(0, -oz) - G.z0) / G.cs - 0.5)), b = Math.min(G.H - 1, Math.ceil((Math.min(ts, size - oz) - G.z0) / G.cs + 0.5));
+          for (let q = a; q < b; q += 24) lines.push({ group: G, ox, oz, ts, ja: q, jb: Math.min(b, q + 24) });
+        }
+      }
+      return true;
+    } finally {
+      j.coarse = j.coarse || this._deckCoarse;
+      this._deckMiss = pm; this._deckCoarse = pc;
+    }
+  }
+
+  // Signatur av innehållet (broarna, deras ändhöjder och grupper) – inte globala räknare som ändras hela tiden
+  bridgeSig({ lines, res, d, ph }) {
+    if (!this._gid) { this._gid = new WeakMap(); this._gn = 0; }
+    const gid = (G) => { let v = this._gid.get(G); if (!v) this._gid.set(G, v = ++this._gn); return v; };
+    let sig = res + ':' + (d.ver || 0) + ':' + (ph ? ph.s + ',' + ph.ou + ',' + ph.ov : '-');
+    for (const L of lines) {
+      if (L.group) { sig += ';G' + gid(L.group) + ',' + L.ox.toFixed(1) + ',' + L.ja; continue; }
+      const e = L.ends, r = e.ramp || {};
+      sig += ';' + L.l[0] + ',' + L.l[1] + ',' + L.l[2] + ',' + L.l.length + ',' + e[0] + ',' + e[1] + ',' + r.gA + ',' + r.gB + ',' + (e.grouped ? 1 : 0) + ',' + L.ox.toFixed(1);
+    }
+    return sig;
+  }
+
   runBridgeJob(j) {
-    const { mesh, d, res, size, ph, lines, O, step } = j;
+    const { mesh, d, res, size, ph, lines, O, step } = j, tj = performance.now(), ud = mesh.userData;
+    if (!j.sig) {
+      if (!this.bridgeLines(j, tj + 2.5)) return false;
+      j.sig = this.bridgeSig(j);
+      // Brofästen räknade på grövre höjddata: rutan byggs om när finaste nivån laddats
+      const ch = this.chunks.get(d.key);
+      if (j.coarse && ch && ch.mesh === mesh) {
+        ch.deckTries = j.tries + 1;
+        if (ch.deckTries <= 5 && j.miss.size) { ch.deckWait = [...new Set([...(ch.deckWait || []), ...j.miss])]; ch.deckRetry = performance.now() + 1000; }
+      }
+      if (ud.brMeshes && ud.brSig === j.sig) return true;       // samma broar som förut
+      if (performance.now() - tj > 1.5) return false;
+    }
     const miss = this._deckMiss; this._deckMiss = null;
     const hAt = (x, z) => sampleTri(d, res, x / size, z / size);
     const deck = (line) => line.ends || null;
@@ -1484,27 +1535,27 @@ export class Terrain {
     const deckBelow = (x, z, h) => this.deckBelow(O.x + x, O.z + z, h);
     // Brodäckens ovansida får chunkens flygbild (samma koordinater som marken)
     const uv = ph ? (x, z) => [(ph.ou + x / size) / ph.s, 1 - (ph.ov + z / size) / ph.s] : null;
-    // Några broar i taget (högst ~3 ms per bildruta), varje bit blir egna meshar
-    // (uppskattad kostnad: ett sammanhängande däck ~1 ms per 4000 celler, en vanlig bro ~0,2 ms)
-    const i0 = j.i || 0;
-    let i1 = i0, est = 0;
-    while (i1 < lines.length && (i1 === i0 || est < 3)) {
-      const G = lines[i1].group;
-      est += G ? G.W * G.H / 4000 : 0.2;
-      if (G && i1 > i0 && est >= 3) break;      // ett tungt däck får en egen bit
-      i1++;
-    }
-    j.i = i1;
-    const g = buildRoadGeometry(lines.slice(i0, i1), size, hAt, deck, { roads: false, marks: false, bridges: true, step, onRoad, isWater, groundAt, deckBelow, uv });
+    // Några broar i taget (högst ~3 ms per bildruta); allt samlas i samma buffertar och blir en mesh på slutet
+    const t0 = performance.now(), opt = { roads: false, marks: false, bridges: true, step, onRoad, isWater, groundAt, deckBelow, uv, buf: j.buf || (j.buf = {}) };
+    let i = j.i || 0, g = null;
+    do {
+      const L = lines[i];
+      if (L.group && !groupDrop(L.group, L.ox, L.oz, groundAt, isWater, t0 + 3)) break;
+      i++;
+      opt.last = i === lines.length;
+      g = buildRoadGeometry([L], size, hAt, deck, opt);
+    } while (i < lines.length && performance.now() - t0 < 2.5);
+    j.i = i;
     this._deckMiss = miss;
-    const list = j.list || (j.list = []), n0 = list.length;
+    if (!g || !opt.last) return false;
+    const list = [];
     if (g.road) { const m = new THREE.Mesh(g.road, this.matRoad); m.renderOrder = 1; list.push(m); }
     if (g.mark) { const m = new THREE.Mesh(g.mark, this.matMark); m.renderOrder = 2; list.push(m); }
     if (g.bridge) list.push(new THREE.Mesh(g.bridge, this.matBridge));
     if (g.deck) { const m = new THREE.Mesh(g.deck, ph.mat); m.userData.deck = true; list.push(m); }
-    for (let k = n0; k < list.length; k++) mesh.add(list[k]);
-    if (i1 < lines.length) return false;
-    mesh.userData.brSig = j.sig; mesh.userData.brMeshes = list;
+    if (ud.brMeshes) for (const m of ud.brMeshes) { mesh.remove(m); m.geometry.dispose(); }
+    for (const m of list) mesh.add(m);
+    ud.brSig = j.sig; ud.brMeshes = list;
     return true;
   }
 
@@ -2102,22 +2153,30 @@ export class Terrain {
       if (!this.roadGrid) this.roadGrid = new WeakMap();
       let G = this.roadGrid.get(rd);
       if (!G) {
-        G = Array.from({ length: 128 * 128 }, () => null);
-        const c = (v) => Math.max(0, Math.min(127, Math.floor(v / 32)));
+        // Kompakt: G.at[cell]..G.at[cell + 1] i G.it pekar ut segmenten (linje G.L[k], punkt G.I[k])
+        const L = [], I = [], B = [], at = new Uint32Array(128 * 128 + 1);
+        const c = (v) => (v < 0 ? 0 : v > 4095 ? 127 : v >> 5);
         for (const l of rd) {
           const m = (roadWidth(l[0]) / 2 + RN) / sc;
           for (let i = 1; i + 3 < l.length; i += 2) {
-            const i0 = c(Math.min(l[i], l[i + 2]) - m), i1 = c(Math.max(l[i], l[i + 2]) + m);
-            const j0 = c(Math.min(l[i + 1], l[i + 3]) - m), j1 = c(Math.max(l[i + 1], l[i + 3]) + m);
-            for (let j = j0; j <= j1; j++) for (let k = i0; k <= i1; k++) (G[j * 128 + k] || (G[j * 128 + k] = [])).push(l, i);
+            const ax = l[i], az = l[i + 1], bx = l[i + 2], bz = l[i + 3];
+            const i0 = c((ax < bx ? ax : bx) - m), i1 = c((ax < bx ? bx : ax) + m), j0 = c((az < bz ? az : bz) - m), j1 = c((az < bz ? bz : az) + m);
+            L.push(l); I.push(i); B.push(i0, i1, j0, j1);
+            for (let j = j0; j <= j1; j++) for (let k = i0; k <= i1; k++) at[j * 128 + k]++;
           }
         }
+        let sum = 0;
+        for (let q = 0; q <= 16384; q++) { sum += at[q]; at[q] = sum; }           // slutet av varje cell; fylls bakifrån
+        const it = new Uint32Array(sum);
+        for (let n = L.length - 1; n >= 0; n--) {
+          for (let j = B[n * 4 + 2]; j <= B[n * 4 + 3]; j++) for (let k = B[n * 4]; k <= B[n * 4 + 1]; k++) it[--at[j * 128 + k]] = n;
+        }
+        G = { L, I, at, it };
         this.roadGrid.set(rd, G);
       }
-      const cell = G[Math.floor(pz / 32) * 128 + Math.floor(px / 32)];
-      if (!cell) return false;
-      for (let q = 0; q < cell.length; q += 2) {
-        const l = cell[q], i = cell[q + 1];
+      const cell = (pz >> 5) * 128 + (px >> 5);
+      for (let q = G.at[cell], e = G.at[cell + 1]; q < e; q++) {
+        const n = G.it[q], l = G.L[n], i = G.I[n];
         if (l[0] & 0x200 && !this.flatBridge(l)) continue;   // broar räknas inte (platta broar är vägar)
         const lim = (roadWidth(l[0]) / 2 + r) / sc;
         const ax = l[i], az = l[i + 1], ex = l[i + 2] - ax, ez = l[i + 3] - az, el = ex * ex + ez * ez || 1;
@@ -2278,7 +2337,8 @@ export class Terrain {
   origHeight(x, z) {
     const t = geo.worldToTile(MAX_Z, x, z), d = this.data.get(MAX_Z + '/' + t.tx + '/' + t.ty);
     if (d && d.state === 'ok' && !d.synthetic) {
-      const v = d.h0 ? Object.assign(Object.create(d), { h: d.h0 }) : d;
+      let v = d;
+      if (d.h0) { v = d.v0; if (!v || v.h !== d.h0 || v.G !== d.G) v = d.v0 = { h: d.h0, G: d.G }; }
       return sampleTri(v, Math.min(d.G - 1, this.nearRes()), t.u, t.v);
     }
     return this.fineHeight(x, z);
@@ -2411,6 +2471,7 @@ export class Terrain {
   disposeObj(ch) {
     this.endFade(ch);
     this.group.remove(ch.mesh);
+    if (ch.mesh.geometry.userData.shared) ch.mesh.geometry.index = null;      // delas med andra rutor: får inte släppas
     ch.mesh.geometry.dispose();
     for (const c of ch.mesh.children) c.geometry.dispose();
     if (ch.texKey) {
@@ -2586,12 +2647,15 @@ export class Terrain {
   // Utjämningen (upp till ~30–80 ms i en storstad) görs i update, högst en per bildruta inom budgeten
   queueLevel(d) { (this.levelQ || (this.levelQ = new Set())).add(d); }
 
-  levelUnder(d) {
+// Generator (delas upp över bildrutor): räknar i en kopia (nh) som läggs in först när allt är klart
+  *levelUnder(d) {
     if (d.z !== MAX_Z || !d.h) return false;
     const rk = (d.tx >> 1) + '/' + (d.ty >> 1), r = this.roadData.get(rk);
     if (!r) return false;
     // Från originalhöjderna varje gång (görs om när bron under/över blivit känd)
-    if (!d.leveled || !d.h0) { d.h0 = d.h.slice(); d.deckTry = 0; } else d.h.set(d.h0);
+    let first = false;
+    if (!d.leveled || !d.h0) { d.h0 = d.h.slice(); d.deckTry = 0; first = true; }
+    const nh = d.h0.slice(), src = d.h;
     d.leveled = true; d.needDeck = false;
     const N = d.G, o = geo.tileOrigin(MAX_Z, d.tx, d.ty), S = geo.tileSize(MAX_Z), cell = S / (N - 1);
     const o14 = geo.tileOrigin(14, d.tx >> 1, d.ty >> 1), sc = geo.tileSize(14) / 4096;
@@ -2638,6 +2702,7 @@ export class Terrain {
       cellsOf(B, (k) => { const c = ug.get(k); if (c) for (const U of c) if (!seen.has(U)) { seen.add(U); pairs.push(B, U); } });
     }
     for (let pi = 0; pi < pairs.length; pi += 2) {
+      if ((pi & 31) === 30) yield;
       const B = pairs[pi], U = pairs[pi + 1];
       const ex = B[2] - B[0], ez = B[3] - B[1], fx = U[2] - U[0], fz = U[3] - U[1], den = ex * fz - ez * fx;
       if (!den) continue;
@@ -2662,7 +2727,7 @@ export class Terrain {
         const wt = Math.min(wa, wl);
         if (wt <= 0) continue;
         const want = h1 + (h2 - h1) * (Math.max(-Lh, Math.min(Lh, a)) + Lh) / (2 * Lh), k = j * N + i;
-        d.h[k] += (want - d.h[k]) * wt * wt * (3 - 2 * wt);
+        nh[k] += (want - nh[k]) * wt * wt * (3 - 2 * wt);
         changed = true;
       }
     }
@@ -2675,8 +2740,9 @@ export class Terrain {
     const rawEnds = [];
     for (const l of new Set(br.map((q) => q[5]))) rawEnds.push([o14.x + l[1] * sc, o14.z + l[2] * sc], [o14.x + l[l.length - 2] * sc, o14.z + l[l.length - 1] * sc]);
     const ends = rawEnds.concat(jobs.flatMap((J) => [[J.E[0], J.E[1]], [J.E[2], J.E[3]]])), mc = S / this.nearRes();
-    const hl = jobs.length ? d.h.slice() : null;
+    const hl = jobs.length ? nh.slice() : null;
     for (const { cx, cz, ux, uz, Lh, W, T, h1, h2, c, E, gA, gB } of jobs) {
+      yield;
       if (gA == null || gB == null) { d.needDeck = true; continue; }
       const EL = Math.hypot(E[2] - E[0], E[3] - E[1]) || 1, et = Math.max(0, Math.min(1, ((cx - E[0]) * (E[2] - E[0]) + (cz - E[1]) * (E[3] - E[1])) / (EL * EL)));
       const dd = (h1 + h2) / 2 + UNDER_CLEAR[c] + 0.6 - (gA + (gB - gA) * et);
@@ -2698,7 +2764,7 @@ export class Terrain {
         const px = o.x + i * cell - cx, pz = o.z + j * cell - cz;
         const e = Math.abs(px * ux + pz * uz) - Lh, lat = Math.abs(px * uz - pz * ux);
         const f = e <= 0 ? 1 : e < Wr ? 0.5 + 0.5 * Math.cos(Math.PI * e / Wr) : 0, wd = lat <= Wt ? 1 : 1 - (lat - Wt) / T;
-        if (f > 0 && wd > 0) { const k = j * N + i; d.h[k] = Math.min(d.h[k], hl[k] - dd * f * wd * wd * (3 - 2 * wd)); changed = true; }
+        if (f > 0 && wd > 0) { const k = j * N + i; nh[k] = Math.min(nh[k], hl[k] - dd * f * wd * wd * (3 - 2 * wd)); changed = true; }
       }
     }
     // U-form under broar på land: höjddatan har ofta en V-formad dal där bron togs bort. Under däcket blir
@@ -2711,6 +2777,7 @@ export class Terrain {
       const oo = geo.tileOrigin(14, tx, ty);
       for (const l of rr) {
         if (!(l[0] & 0x200)) continue;
+        yield;
         const X = this.bridgeExt(l, oo.x, oo.z, sc);
         if (!X || !X.l || X.flat) continue;
         const L2 = X.l, m2 = L2.length;
@@ -2738,7 +2805,7 @@ export class Terrain {
           const wa = Math.min(1, (a - p0) / wall, (L - p0 - a) / wall), wl = t <= hw ? 1 : 1 - (t - hw) / T;
           const w0 = Math.min(wa, wl), w = w0 * w0 * (3 - 2 * w0), k = j * N + i;
           const want = orig[k] + (hb - orig[k]) * w;
-          if (want < d.h[k]) { d.h[k] = want; changed = true; }
+          if (want < nh[k]) { nh[k] = want; changed = true; }
         }
       }
     }
@@ -2750,9 +2817,11 @@ export class Terrain {
       for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
         const r = Math.hypot(o.x + i * cell - P[0], o.z + j * cell - P[1]);
         if (r >= R) continue;
-        d.h[j * N + i] = orig[j * N + i];
+        nh[j * N + i] = orig[j * N + i];
       }
     }
+    if (d.h !== src || !d.leveled || this.data.get(d.key) !== d) return false;      // ny höjddata kom under tiden (rutan ligger i kön igen)
+    if (changed || !first) d.h.set(nh);
     // Däcket okänt (broarnas vägrutor laddas): gör om om en stund (högst 10 gånger)
     if (d.needDeck && (d.deckTry = (d.deckTry || 0) + 1) <= 10) {
       setTimeout(() => { if (d.leveled && d.state === 'ok') this.queueLevel(d); }, 2000);

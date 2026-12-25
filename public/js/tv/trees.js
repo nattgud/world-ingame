@@ -378,7 +378,7 @@ export class Trees {
 
   // Skogsmask för tilen: celler à MASK_M meter. 1 = skogsyta i OpenStreetMap (3 = liten skogsyta), 2 = nära tät skog i
   // trädhöjdskartan. Vägar (med marginal) nollas, så att utfyllnaden aldrig hamnar på vägen.
-  woodMask(t, s, keep) {
+  *woodMask(t, s, keep) {
     const N = Math.ceil(s / MASK_M), mask = new Uint8Array(N * N);
     const qx = (t.tx & 1) * 2048, qy = (t.ty & 1) * 2048, u = s / 2048;     // z14-enheter -> tilens meter
     if (t.wood && t.wood.length) {
@@ -401,21 +401,29 @@ export class Trees {
       this.scanRings(rings, mask, N, 1, 0);
       this.scanRings(small, mask, N, 3, 1);       // små ytor (bara där det redan är skog)
     }
-    // Runt tät skog i trädhöjdskartan
-    const d = t.data, R = Math.ceil(DENSE_REACH / MASK_M);
+    yield;
+    // Runt tät skog i trädhöjdskartan: en skiva per cell som har något sådant träd (inte per träd)
+    const d = t.data, R = Math.ceil(DENSE_REACH / MASK_M), done = new Uint8Array(N * N), half = [];
+    for (let q = -R; q <= R; q++) half.push(Math.floor(Math.sqrt(R * R - q * q)));
+    let work = 0;
     for (let i = 0; i < t.count; i++) {
       if (keep[i] !== 2) continue;
       const cx = Math.floor((d[i * 5] | (d[i * 5 + 1] << 8)) / 65535 * s / MASK_M);
       const cz = Math.floor((d[i * 5 + 2] | (d[i * 5 + 3] << 8)) / 65535 * s / MASK_M);
-      for (let b = Math.max(0, cz - R); b <= Math.min(N - 1, cz + R); b++) {
-        for (let a = Math.max(0, cx - R); a <= Math.min(N - 1, cx + R); a++) {
-          if ((a - cx) * (a - cx) + (b - cz) * (b - cz) <= R * R && !mask[b * N + a]) mask[b * N + a] = 2;
-        }
+      const ck = Math.min(N - 1, cz) * N + Math.min(N - 1, cx);
+      if (done[ck]) continue;
+      done[ck] = 1;
+      for (let b = Math.max(0, cz - R), b1 = Math.min(N - 1, cz + R); b <= b1; b++) {
+        const w = half[b - cz + R], o = b * N;
+        for (let a = o + Math.max(0, cx - w), a1 = o + Math.min(N - 1, cx + w); a <= a1; a++) if (!mask[a]) mask[a] = 2;
       }
+      if ((++work & 127) === 0) yield;
     }
     // Vägar: nolla cellerna inom halva vägbredden + ROAD_GAP (järnväg också)
     if (t.roads) {
+      let n = 0;
       for (const l of t.roads) {
+        if ((++n & 63) === 0) yield;
         const half = ROAD_W[l[0] & 15] / 2 + ROAD_GAP + MASK_M * 0.7;
         for (let j = 1; j + 3 < l.length; j += 2) {
           const ax = (l[j] - qx) * u, az = (l[j + 1] - qy) * u, bx = (l[j + 2] - qx) * u, bz = (l[j + 3] - qy) * u;
@@ -439,7 +447,7 @@ export class Trees {
   // Utfyllnadsträd: [x, z, höjd, sort (0 = gran, 1 = löv), ...] i tilens meter
   // Generator (delas upp över bildrutor); returnerar listan
   *fillTrees(t, s, fm) {
-    const { mask, N } = this.woodMask(t, s, fm.keep);
+    const { mask, N } = yield* this.woodMask(t, s, fm.keep);
     yield;
     const { grid, cells } = fm, R = NEIGHBOUR_R, out = [];
     // Hjälprutnät (räknas en gång i stället för per utfyllnadsträd):
