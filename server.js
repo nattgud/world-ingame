@@ -1446,13 +1446,7 @@ function speedCode(v) {
   const k = z || parseInt(v, 10);
   return k >= 5 && k <= 150 ? Math.max(1, Math.min(15, Math.round(k / 10))) : 0;
 }
-async function fetchLanes(lx, ly) {
-  const m = 0.002;      // lite marginal så att vägar vid kanten också kommer med
-  const s = tile2lat(ly + 1, LANE_Z) - m, n = tile2lat(ly, LANE_Z) + m;
-  const w = tile2lon(lx, LANE_Z) - m, e = tile2lon(lx + 1, LANE_Z) + m;
-  // Vägar med filantal, hastighetsgräns eller uppgift om gatubelysning (samma anrop för alla tre)
-  const bb = `(${s},${w},${n},${e})`;
-  const q = `[out:json][timeout:50];(way["highway"]["lanes"]${bb};way["highway"]["maxspeed"]${bb};way["highway"]["lit"]${bb};node["entrance"]${bb};node["highway"="traffic_signals"]${bb};node["railway"="level_crossing"]${bb};);out tags geom qt;`;
+async function overpassAsk(q) {
   // overpass-api.de ber att automatiska anrop inte görs mot den publika servern – den hoppas över här
   let json = null, lastErr = null;
   for (const endpoint of OVERPASS_URLS.filter((u) => !u.includes('overpass-api.de'))) {
@@ -1469,6 +1463,16 @@ async function fetchLanes(lx, ly) {
     } catch (e) { lastErr = e; }
   }
   if (!json) throw lastErr || new Error('Overpass svarade inte');
+  return json;
+}
+async function fetchLanes(lx, ly) {
+  const m = 0.002;      // lite marginal så att vägar vid kanten också kommer med
+  const s = tile2lat(ly + 1, LANE_Z) - m, n = tile2lat(ly, LANE_Z) + m;
+  const w = tile2lon(lx, LANE_Z) - m, e = tile2lon(lx + 1, LANE_Z) + m;
+  // Vägar med filantal, hastighetsgräns eller uppgift om gatubelysning (samma anrop för alla tre)
+  const bb = `(${s},${w},${n},${e})`;
+  const q = `[out:json][timeout:50];(way["highway"]["lanes"]${bb};way["highway"]["maxspeed"]${bb};way["highway"]["lit"]${bb};node["entrance"]${bb};node["highway"="traffic_signals"]${bb};node["railway"="level_crossing"]${bb};);out tags geom qt;`;
+  const json = await overpassAsk(q);
   const out = [], ent = [], sig = [];
   for (const el of json.elements || []) {
     const t = el.tags || {};
@@ -1500,6 +1504,51 @@ async function fetchLanes(lx, ly) {
     out.push(pts);
   }
   return { w: out, e: ent, s: sig };
+}
+
+// Järnvägsstationer under marken i en z12-ruta: { p: perronger [[x, y, …]], e: uppgångar [[x, y, namn]],
+// s: stationer [[x, y, namn]] } i samma koordinater som filantalen. TV:n bygger hallar och trappor (stations.js).
+const stationJobs = new Map();
+function stationTile(lx, ly) {
+  const file = path.join(CACHE_DIR, 'stations1', String(LANE_Z), String(lx), ly + '.json');
+  let p = stationJobs.get(file);
+  if (p) return p;
+  p = fs.promises.readFile(file).then((b) => { touch(file); return JSON.parse(b); }, async () => {
+    const f = failed.get(file);
+    if (f && Date.now() - f < 5 * 60 * 1000) throw new Error('Overpass misslyckades nyss');
+    try {
+      const data = await overpassQueue(() => fetchStations(lx, ly));
+      await saveBuffer(file, Buffer.from(JSON.stringify(data)));
+      return data;
+    } catch (e) { failed.set(file, Date.now()); throw e; }
+  }).finally(() => setTimeout(() => stationJobs.delete(file), 1000));
+  stationJobs.set(file, p);
+  return p;
+}
+async function fetchStations(lx, ly) {
+  const m = 0.004, bb = `(${tile2lat(ly + 1, LANE_Z) - m},${tile2lon(lx, LANE_Z) - m},${tile2lat(ly, LANE_Z) + m},${tile2lon(lx + 1, LANE_Z) + m})`;
+  const json = await overpassAsk(`[out:json][timeout:50];(way["railway"="platform"]${bb};relation["railway"="platform"]${bb};node["railway"~"^(station|halt)$"]${bb};node["railway"~"^(train_station_entrance|subway_entrance)$"]${bb};);out tags geom qt;`);
+  const X = (lon) => Math.round((lon2tx(lon, LANE_Z) - lx) * LANE_U), Y = (lat) => Math.round((lat2ty(lat, LANE_Z) - ly) * LANE_U);
+  const out = { p: [], e: [], s: [] };
+  for (const el of json.elements || []) {
+    const t = el.tags || {}, lvl = Math.min(parseFloat(t.layer) || 0, parseFloat(t.level) || 0);
+    if (el.type === 'node') {
+      const q = [X(el.lon), Y(el.lat), String(t.name || '').slice(0, 40)];
+      if (/entrance/.test(t.railway)) { if (lvl >= 0) out.e.push(q); } else if (q[2] && t.station !== 'subway' && t.station !== 'light_rail') out.s.push(q);
+      continue;
+    }
+    if (lvl >= 0 && t.location !== 'underground' && (!t.tunnel || t.tunnel === 'no')) continue;
+    for (const g of el.type === 'way' ? [el.geometry] : (el.members || []).filter((q) => q.role !== 'inner').map((q) => q.geometry)) {
+      const l = (g || []).filter(Boolean).flatMap((q) => [X(q.lon), Y(q.lat)]);
+      if (l.length >= 4) out.p.push(l);
+    }
+  }
+  return out;
+}
+async function handleStations(res, x, y) {
+  const n = 1 << LANE_Z;
+  if (x < 0 || y < 0 || x >= n || y >= n) return notFound(res);
+  try { sendJson(res, 200, await stationTile(x, y), 604800); } catch (e) { sendJson(res, 503, { error: 'kunde inte hämta stationer' }); }
 }
 
 // Sätt filantal på OpenFreeMap-vägarna: varje delsträcka får filantalet från närmaste OSM-väg
@@ -2984,6 +3033,7 @@ const server = http.createServer(async (req, res) => {
   if ((m = p.match(/^\/api\/vagar\/(\d+)\/(\d+)\.json$/))) return handleRoads(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/trafikljus\/(\d+)\/(\d+)\.json$/))) return handleSignals(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/foretag\/(\d+)\/(\d+)\.json$/))) return handlePlaces(res, +m[1], +m[2]);
+  if ((m = p.match(/^\/api\/stationer\/(\d+)\/(\d+)\.json$/))) return handleStations(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/ingangar\/(\d+)\/(\d+)\.json$/))) return handleEntrances(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/ljus\/(\d+)\/(\d+)\.json$/))) return handleLights(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/skog\/(\d+)\/(\d+)\.json$/))) return handleWood(res, +m[1], +m[2]);

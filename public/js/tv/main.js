@@ -495,6 +495,7 @@ function setOrigin() {
 // Spår: var fordonet har varit (en punkt per sekund, i lat/lon så att flytande origo inte stör).
 // Efter en krasch återuppstår man där man var ~3 s innan – nära kraschen men inte inne i huset.
 const trail = [];
+let spawnTun = null;          // höjden i tunneln man ska återuppstå i
 let spawnHdg = 0, spawnAlt = null, spawnVel = null, spawnGround = false, lastTrailT = 0;
 // En modd (t.ex. tredje-person) kan flytta världens mittpunkt från fordonet (terräng, kartor, origo)
 let focusPos = null, focusHdg = 0;
@@ -503,7 +504,7 @@ function recordTrail(now) {
   if (vehicle === car && car.airborne) return;
   lastTrailT = now;
   const ll = geo.toLatLon(vehicle.pos.x, vehicle.pos.z);
-  trail.push({ lat: ll.lat, lon: ll.lon, hdg: vehicle === car ? car.headingCompass() : vehicle.heading(), t: now });
+  trail.push({ lat: ll.lat, lon: ll.lon, hdg: vehicle === car ? car.headingCompass() : vehicle.heading(), t: now, tun: tunnels.floorAt(vehicle.pos.x, vehicle.pos.z, vehicle.pos.y) != null ? vehicle.pos.y : null });
   if (trail.length > 12) trail.shift();
 }
 
@@ -530,6 +531,7 @@ function respawn(here) {
   spawnAlt = here && here.x != null ? here.y : null;
   spawnVel = here && here.vel || null;
   spawnGround = !!(here && here.ground);
+  spawnTun = here && here.x != null ? (tunnels.floorAt(here.x, here.z, here.y) != null ? here.y : null) : at ? at.tun : null;
   spawnPos.set(w.x, 0, w.z);
   state = 'loading';
   showMsg('', 'Laddar terräng…');
@@ -581,6 +583,19 @@ function keepOutOfBuildings(now) {
 // Placera fordonet när marken under startpunkten är laddad
 function tryPlace() {
   if (!terrain.ready(spawnPos)) return;
+  // I en tunnel: kvar i den, stående på golvet (även flygplan och helikopter)
+  const tp = tunnels.place(spawnPos.x, spawnPos.z, spawnTun, 1.6);
+  if (tp) {
+    spawnTun = null; spawnPos.set(tp.x, 0, tp.z);
+    vehicle.reset(tp.x, tp.y + (vehicle === plane ? 1.6 : vehicle === heli ? 0.3 : 0), tp.z, spawnHdg);
+    if (vehicle === plane) plane.vel.set(0, 0, 0);
+    if (vehicle === car && spawnVel) { car.vx = spawnVel[0]; car.vz = spawnVel[2]; }
+    spawnVel = null;
+    pcoll.reset(performance.now());
+    state = 'play';
+    showMsg('', '');
+    return;
+  }
   // På marken: aldrig inne i en byggnad
   if (vehicle === car || spawnGround) { const f = freeSpot(spawnPos.x, spawnPos.z, null, 2.6); if (f) spawnPos.set(f.x, 0, f.z); }
   const gh = terrain.heightAt(spawnPos.x, spawnPos.z);

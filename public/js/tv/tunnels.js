@@ -13,9 +13,10 @@ import * as THREE from '../../lib/three/three.module.js';
 import { geo } from './geo.js';
 import { roadWidth } from './roadmesh.js';
 import { tunnelUniforms, TUNNEL_MAX } from './headlight.js';
+import { Stations } from './stations.js';
 
 const STEP = 5;              // m mellan tvärsnitten
-const SLOPE = 0.07, SLOPE_IN = 0.11, SLOPE_RAIL = 0.03;    // lutning: väg, väg nära mynningen, spår
+const SLOPE = 0.07, SLOPE_IN = 0.14, SLOPE_RAIL = 0.03;    // lutning: väg, väg nära mynningen, spår
 const COVER = 7.5;           // m från marken ner till golvet
 const DRAW = 900;            // m åt varje håll som ritas
 const CELL = 40;
@@ -33,6 +34,7 @@ export class Tunnels {
     this.dem = new Map();
     this.wallMat = null;         // husens väggar: får hål där en tunnel går in (main.js)
     this.ver = 0;                // ändras när en tunnel kommit till
+    this.st = new Stations(this);    // stationer under marken (stations.js)
     this.clear();
   }
 
@@ -41,7 +43,12 @@ export class Tunnels {
   clear() {
     this.list = []; this.cells = new Map(); this.ox = this.oz = 0; this.cuts = []; this.group.position.set(0, 0, 0);
     this.last = null; this.t = 0; this.seen = new Set(); this.passes = []; this.pcells = new Map(); this.gen = (this.gen || 0) + 1;
-    this.dispose(); this.upload(null);
+    this.st.clear(); this.dispose(); this.upload(null);
+  }
+  // Stationernas rör läggs in bland cellerna (de förra tas bort)
+  index(L) {
+    for (const [k, q] of this.cells) if (q.some((e) => e[0].st)) this.cells.set(k, q.filter((e) => !e[0].st));
+    for (const t of L) this.addCells(t);
   }
   dispose() { for (const m of [...this.group.children]) { this.group.remove(m); m.geometry.dispose(); } }
 
@@ -171,7 +178,7 @@ export class Tunnels {
     const c = code & 15, rail = c === 8, deep = Math.max(1, Math.min(4, (code >> 10) & 7));
     // Korta passager (genom ett hus) ligger i markhöjd, resten under marken
     const cover = ra && rb ? COVER * sm((TL - 50) / 80) : COVER;
-    return { code, rail, L: TL, n, x, z, nx, nz, s, pa, pb, mA: !!ra, mB: !!rb, A: P[0], B: P[P.length - 1],
+    return { code, rail, L: TL, n, x, z, nx, nz, s, pa, pb, pa0: pa, pb0: pb, h: null, mA: !!ra, mB: !!rb, A: P[0], B: P[P.length - 1],
       hw: rail ? 2.9 : roadWidth(code) / 2 + 0.9, H: rail ? 6.4 : c === 7 ? 3.2 : 5.4, cover: cover + (cover > 7 ? (deep - 1) * 7 : 0), g: null, f: null, hA: null, hB: null };
   }
 
@@ -199,7 +206,79 @@ export class Tunnels {
     return p;
   }
 
+  // Bilvägarna kring (x, z) (egna koordinater): [ax, az, ex, ez, halva bredden]
+  roadsNear(x, z, R) {
+    const T = this.T, out = [], sc = geo.tileSize(14) / 4096, seen = new Set();
+    for (const [u, v] of [[-R, -R], [R, -R], [-R, R], [R, R]]) {
+      const c = geo.worldToTile(14, x - this.ox + u, z - this.oz + v), k = c.tx + '/' + c.ty, rd = T.roadData.get(k);
+      if (!rd || seen.has(k)) continue;
+      seen.add(k);
+      const o = geo.tileOrigin(14, c.tx, c.ty), px = (x - this.ox - o.x) / sc, pz = (z - this.oz - o.z) / sc, r = R / sc;
+      for (const l of rd) {
+        const q = l[0] & 15;
+        if (q === 7 || q === 8 || l[0] & 0x200) continue;            // inte stigar, spår och broar
+        for (let i = 1; i + 3 < l.length; i += 2) {
+          if (Math.min(l[i], l[i + 2]) > px + r || Math.max(l[i], l[i + 2]) < px - r || Math.min(l[i + 1], l[i + 3]) > pz + r || Math.max(l[i + 1], l[i + 3]) < pz - r) continue;
+          out.push([o.x + l[i] * sc + this.ox, o.z + l[i + 1] * sc + this.oz, (l[i + 2] - l[i]) * sc, (l[i + 3] - l[i + 1]) * sc, roadWidth(l[0]) / 2]);
+        }
+      }
+    }
+    return out;
+  }
+  // Rampen börjar innanför en väg som korsar den, så att den vägen är hel (minst två steg ramp blir kvar)
+  trim(t) {
+    const R = [];
+    if (t.mA) R.push(...this.roadsNear(t.x[t.pa], t.z[t.pa], 45));
+    if (t.mB) R.push(...this.roadsNear(t.x[t.pb], t.z[t.pb], 45));
+    if (!R.length) return;
+    const cross = (i) => {
+      const dx = t.nz[i], dz = -t.nx[i];
+      return R.some(([ax, az, ex, ez, w]) => {
+        const l = Math.hypot(ex, ez) || 1;
+        if (Math.abs(ex * dx + ez * dz) / l > 0.75) return false;     // åt samma håll: samma väg
+        const q = Math.max(0, Math.min(1, ((t.x[i] - ax) * ex + (t.z[i] - az) * ez) / (l * l)));
+        return Math.hypot(ax + ex * q - t.x[i], az + ez * q - t.z[i]) < w + 3;
+      });
+    };
+    let a = 0, b = t.n - 1;
+    if (t.mA) for (let i = t.pa - 2; i >= 0; i--) if (cross(i)) { a = Math.min(i + 1, t.pa - 2); break; }
+    if (t.mB) for (let i = t.pb + 2; i < t.n; i++) if (cross(i)) { b = Math.max(i - 1, t.pb + 2); break; }
+    if (a <= 0 && b >= t.n - 1) return;
+    a = Math.max(0, a);
+    for (const k of ['x', 'z', 'nx', 'nz', 's']) t[k] = t[k].slice(a, b + 1);
+    for (let i = t.s.length - 1; i >= 0; i--) t.s[i] -= t.s[0];
+    t.n = b - a + 1; t.pa = t.pa0 = t.pa - a; t.pb = t.pb0 = t.pb - a;
+  }
+  // Taket: alltid under markytan, utom inne i ett hus. Är det för grunt för ett tak närmast mynningen fortsätter
+  // den öppna skärningen inåt (pa/pb flyttas), men aldrig tvärs över en vanlig väg
+  roofs(t) {
+    const T = this.T, B = this.B, n = t.n, h = t.h || (t.h = new Float32Array(n)), low = t.rail ? 4.7 : t.H < 4 ? 2.4 : 2.9, shallow = new Uint8Array(n);
+    t.pa = t.pa0; t.pb = t.pb0;
+    for (let i = 0; i < n; i++) {
+      h[i] = t.H;
+      if (i < t.pa || i > t.pb) continue;
+      let d = t.g[i] - t.f[i];
+      if (d < t.H + 12 || i < t.pa0 + 10 || i > t.pb0 - 10) for (const u of [0, -t.hw, t.hw]) { const g = T.heightAt(t.x[i] + t.nx[i] * u - this.ox, t.z[i] + t.nz[i] * u - this.oz); if (g != null) d = Math.min(d, g - t.f[i]); }
+      d -= 0.3;
+      if (d >= t.H || (B && B.hit(t.x[i] - this.ox, t.z[i] - this.oz) != null)) continue;
+      if (d < low) shallow[i] = 1;
+      h[i] = Math.max(0.1, d);
+    }
+    const road = (i) => this.roadsNear(t.x[i], t.z[i], t.hw + 12).some(([ax, az, ex, ez, w]) => {
+      if ((i < t.pa0 + 6 || i > t.pb0 - 6) && Math.abs(ex * t.nz[i] - ez * t.nx[i]) > 0.75 * Math.hypot(ex, ez)) return false;   // den egna vägen
+      const q = Math.max(0, Math.min(1, ((t.x[i] - ax) * ex + (t.z[i] - az) * ez) / (ex * ex + ez * ez || 1)));
+      return Math.hypot(ax + ex * q - t.x[i], az + ez * q - t.z[i]) < w + t.hw;
+    });
+    // (närmast mynningen är vägen den egna)
+    while (t.pa < t.pb && shallow[t.pa] && (t.pa < t.pa0 + 2 || !road(t.pa))) t.pa++;
+    while (t.pb > t.pa && shallow[t.pb] && (t.pb > t.pb0 - 2 || !road(t.pb))) t.pb--;
+  }
+  // Takets höjd över golvet vid läget q på biten i
+  gone(t, i) { return !!t.h && i >= t.pa && i < t.pb && Math.min(t.h[i], t.h[i + 1]) < 0.5; }     // golvet når markytan: inget rör där
+  hAt(t, i, q) { return t.h ? t.h[i] + (t.h[i + 1] - t.h[i]) * q : t.H; }
+
   async profile(t) {
+    this.trim(t);
     const gen = this.gen, z = t.L > 20000 ? 11 : t.L > 8000 ? 12 : 13, n = t.n, g = new Float32Array(n);
     const at = async (x, zz) => {
       const q = geo.worldToTile(z, x - this.ox, zz - this.oz), d = await this.demTile(z, q.tx, q.ty), W = d.W;
@@ -213,13 +292,17 @@ export class Tunnels {
     }
     if (gen !== this.gen) return;
     t.g = g; t.hA = g[0]; t.hB = g[n - 1];
+    this.addCells(t);
+    this.need = true;
+  }
+  addCells(t) {
+    const n = t.n;
     for (let i = 0; i + 1 < n; i++) {
       const add = (k) => { const q = this.cells.get(k); if (q) q.push([t, i]); else this.cells.set(k, [[t, i]]); };
       const x0 = Math.floor((Math.min(t.x[i], t.x[i + 1]) - 14) / CELL), x1 = Math.floor((Math.max(t.x[i], t.x[i + 1]) + 14) / CELL);
       const z0 = Math.floor((Math.min(t.z[i], t.z[i + 1]) - 14) / CELL), z1 = Math.floor((Math.max(t.z[i], t.z[i + 1]) + 14) / CELL);
       for (let a = x0; a <= x1; a++) for (let b = z0; b <= z1; b++) add(a + ',' + b);
     }
-    this.need = true;
   }
 
   // Rampens yttre ände ska ligga på den mark (eller bro) som visas där
@@ -243,7 +326,7 @@ export class Tunnels {
   solve() {
     const L = this.list.filter((t) => t.g), par = [], mem = [];
     const root = (a) => { while (par[a] !== a) a = par[a]; return a; };
-    for (const t of L) { t.br = new Map(); }
+    for (const t of L) { t.br = new Map(); t.pa = t.pa0; t.pb = t.pb0; }
     const node = (t, i) => { let k = t.br.get(i); if (k == null) { k = par.length; par.push(k); mem.push([t, i]); t.br.set(i, k); } return k; };
     // En ramp som slutar i en annan tunnels ramp (tätt mellan två tunnlar) går inte upp till marken emellan
     const outer = (u, k) => (u.mA && k < u.pa + 3) || (u.mB && k > u.pb - 3);
@@ -334,6 +417,7 @@ export class Tunnels {
         out[i] = (c[i + w + 1] - c[i - w]) / (2 * w + 1);
       }
       t.f = out; t.w1 = t.w2 = t.m = null;
+      this.roofs(t);
     }
     this.ver++;
   }
@@ -360,8 +444,19 @@ export class Tunnels {
     let fit = false;
     for (const t of this.list) if (t.f && t.d < 1000 && this.fitEnds(t)) fit = true;
     if (fit && !this.busy) this.solve(); else if (fit) this.need = true;
+    if (this.st.update(pos, now)) this.last = null;
     if (!this.busy && (fit || !this.last || Math.hypot(px - this.last[0], pz - this.last[1]) > 250)) { this.last = [px, pz]; this.build(px, pz); }
-    else if (now - (this.cutT || 0) > 2000) { this.cutT = now; this.findCuts(px, pz); }
+    else if (now - (this.cutT || 0) > 2000) {
+      this.cutT = now;
+      let ch = false;                                                 // marken har blivit finare: taket och nedfarterna efter den
+      for (const t of this.list) if (t.f && t.d < 500 && !this.busy) {
+        const a = t.pa, b = t.pb, h = t.h.slice();
+        this.roofs(t);
+        if (a !== t.pa || b !== t.pb || h.some((v, i) => Math.abs(v - t.h[i]) > 0.3)) ch = true;
+      }
+      if (ch) this.last = null;
+      this.findCuts(px, pz);
+    }
     this.upload(pos);
     this.markChunks();
     const W = this.wallMat;                              // (en gång: sedan kostar det nästan inget)
@@ -372,7 +467,7 @@ export class Tunnels {
   open(t, i, u) {
     const a = Math.floor(i), b = Math.min(t.n - 1, a + 1), k = i - a, mix = (v) => v[a] + (v[b] - v[a]) * k;
     const q = this.near(mix(t.x) + mix(t.nx) * u, mix(t.z) + mix(t.nz) * u, mix(t.f) + 1, t, 0, t.rail);
-    return q ? { f: q.f - mix(t.f), H: q.t.H, o: q.o } : null;
+    return q ? { f: q.f - mix(t.f), H: q.h, o: q.o } : null;
   }
 
   async build(px, pz) {
@@ -386,13 +481,14 @@ export class Tunnels {
         M.i.push(n, n + 1, n + 2, n, n + 2, n + 3);
       };
       let t0 = performance.now();
+      for (const t of this.list) if (t.f && t.d <= DRAW + 100) this.roofs(t);
       for (const t of this.list) {
         if (!t.f || t.d > DRAW + 100) continue;
         const { hw, H, rail, n } = t;
         const pt = (i, u, h) => [t.x[i] + t.nx[i] * u, t.f[i] + h, t.z[i] + t.nz[i] * u];
         const strip = (i, u0, h0, u1, h1, col, M = V) => { if (M === F) { h0 += 0.04; h1 += 0.04; } quad(M, pt(i, u0, h0), pt(i + 1, u0, h0), pt(i + 1, u1, h1), pt(i, u1, h1), col); };
         const part = (i, a, b, u, h0, h1, col) => {
-          const A = pt(i, u, 0), B = pt(i + 1, u, 0), p = (k, h) => [A[0] + (B[0] - A[0]) * k, A[1] + (B[1] - A[1]) * k + h, A[2] + (B[2] - A[2]) * k];
+          const A = pt(i, u, 0), B = pt(i + 1, u, 0), p = (k, y) => [A[0] + (B[0] - A[0]) * k, A[1] + (B[1] - A[1]) * k + Math.min(y, this.hAt(t, i, k)), A[2] + (B[2] - A[2]) * k];
           quad(V, p(a, h0), p(b, h0), p(b, h1), p(a, h1), col);
         };
         const marks = (i, M) => {
@@ -422,9 +518,11 @@ export class Tunnels {
             }
             continue;
           }
+          if (this.gone(t, i)) continue;
           const g = i & 1 ? 0.015 : 0;                                // fogar mellan elementen
           strip(i, -hw, 0, hw, 0, rail ? [0.23, 0.21, 0.2] : [0.2, 0.2, 0.21]);
-          strip(i, -hw, H, hw, H, [0.24 + g, 0.24 + g, 0.24 + g]);
+          const h0 = t.h[i], h1 = t.h[i + 1];
+          quad(V, pt(i, -hw, h0), pt(i + 1, -hw, h1), pt(i + 1, hw, h1), pt(i, hw, h0), [0.24 + g, 0.24 + g, 0.24 + g]);
           for (const s of [-1, 1]) {
             const u = s * (hw + 0.3), wall = (a, b) => {
               part(i, a, b, s * hw, 0, 1.1, [0.36 + g, 0.36 + g, 0.36 + g]);
@@ -440,12 +538,13 @@ export class Tunnels {
               if (!q.o && q.f + q.H < H - 0.05) part(i, a, b, s * hw, q.f + q.H - 0.1, H, [0.34, 0.33, 0.31]);
             }
           }
-          if (i % 2 === 0) for (const s of rail ? [0] : [-0.45, 0.45]) strip(i, s * hw - 0.14, H - 0.04, s * hw + 0.14, H - 0.04, [1, 0.94, 0.78]);
+          if (i % 2 === 0) for (const s of rail ? [0] : [-0.45, 0.45]) quad(V, pt(i, s * hw - 0.14, h0 - 0.04), pt(i + 1, s * hw - 0.14, h1 - 0.04), pt(i + 1, s * hw + 0.14, h1 - 0.04), pt(i, s * hw + 0.14, h0 - 0.04), [1, 0.94, 0.78]);
           marks(i, V);
         }
         // Mynningen: en betongram runt öppningen
-        for (const [i, dir, mouth] of [[t.pa, 1, t.mA], [t.pb, -1, t.mB]]) {
-          if (!inR(i)) continue;
+        for (const [i, dir, mouth] of [[t.pa, 1, t.mA || t.pa > t.pa0], [t.pb, -1, t.mB || t.pb < t.pb0]]) {
+          if (!inR(i) || (mouth && t.pa === t.pb)) continue;
+          const H = t.h[i];
           if (!mouth) {                                               // fortsätter i en annan tunnel: vägg bara där den är smalare
             const nu = Math.ceil(hw * 4), D = 0.5 / Math.max(1, Math.hypot(t.x[i] - t.x[i + dir], t.z[i] - t.z[i + dir]));
             const ex = (t.x[i] - t.x[i + dir]) * D, ez = (t.z[i] - t.z[i + dir]) * D;
@@ -466,12 +565,21 @@ export class Tunnels {
           const sL = this.open(t, i + dir, -(hw + 0.3)), sR = this.open(t, i + dir, hw + 0.3);
           if (!sL) blk(-hw - w, -hw, -1.5, H);
           if (!sR) blk(hw, hw + w, -1.5, H);
-          blk(sL ? -hw : -hw - w, sR ? hw : hw + w, H, H + 1.1);
+          // Muren ovanför går precis upp till marken bakom (utom på ett hus)
+          const top = this.B && this.B.hit(t.x[i] - this.ox, t.z[i] - this.oz) != null ? 1.1 : Math.max(0.35, Math.min(18, Math.max(ground(i, -hw), ground(i, 0), ground(i, hw)) + 0.3 - H));
+          blk(sL ? -hw : -hw - w, sR ? hw : hw + w, H, H + top);
         }
       }
+      for (const t of this.st.tubes) {
+        if (t.d > DRAW) continue;
+        this.st.draw(t, V, F, quad);
+        if (performance.now() - t0 > 2.5) { await breathe(); if (gen !== this.gen) return; t0 = performance.now(); }
+      }
+      const plates = this.st.signs(px, pz, quad, F);
       for (const p of this.passes) if (Math.hypot(p.P[0][0] - px, p.P[0][1] - pz) < 400) { this.fitPass(p); this.drawPass(p, quad, F); }
       if (performance.now() - t0 > 4) { await breathe(); if (gen !== this.gen) return; }
       this.dispose();
+      for (const m of plates) this.group.add(m);
       for (const [M, mat] of [[V, this.mat], [F, this.face]]) {
         if (!M.i.length) continue;
         const g = new THREE.BufferGeometry();
@@ -491,12 +599,12 @@ export class Tunnels {
   // Bitar av rören där marken ligger inne i dem: där klipps marken bort
   findCuts(px, pz) {
     const out = [], T = this.T, K = 5;
-    for (const t of this.list) {
+    for (const t of [...this.list, ...this.st.tubes]) {
       if (!t.f || t.d > DRAW) continue;
       const hit = (i) => {
         for (const u of [0, -t.hw, t.hw]) {
           const h = T.heightAt(t.x[i] + t.nx[i] * u - this.ox, t.z[i] + t.nz[i] * u - this.oz);
-          if (h != null && h > t.f[i] - 1 && h < t.f[i] + t.H + 2) return true;
+          if (h != null && h > t.f[i] - 1 && h < t.f[i] + (t.h ? t.h[i] : t.H) + 2) return true;
         }
         return false;
       };
@@ -504,11 +612,10 @@ export class Tunnels {
       const h = new Uint8Array(t.n);
       for (let i = t.pa; i <= t.pb; i++) if (inR(i)) h[i] = hit(i) ? 1 : 0;
       const add = (i, j, H) => out.push([t.x[i], t.f[i], t.z[i], t.hw, t.x[j], t.f[j], t.z[j], H]);
-      for (let i = t.pa; i < t.pb; i += K) {
-        const j = Math.min(t.pb, i + K);
-        let any = false;
-        for (let k = i; k <= j; k++) any = any || h[k];
-        if (any) add(i, j, t.H);
+      for (let i = t.pa, j; i < t.pb; i = j) {
+        let any = false, top = t.H;
+        for (j = i; ; j++) { any = any || h[j]; if (t.h) top = Math.min(top, t.h[j]); if (j >= t.pb || j - i >= (top < t.H ? 2 : K)) break; }
+        if (any && top >= 0.5) add(i, j, top < t.H ? top - 0.1 : top);
       }
       for (const [a, b] of [[0, t.pa], [t.pb, t.n - 1]]) for (let i = a; i < b; i += 2) if (inR(i)) add(i, Math.min(b, i + 2), 30);   // rampen: allt ovanför bort
     }
@@ -557,19 +664,21 @@ export class Tunnels {
     if (!C) return null;
     let best = null, bd = Infinity;
     for (const [t, i] of C) {
-      if (t === skip || !t.f || (rail != null && t.rail !== rail)) continue;
+      if (t === skip || !t.f || this.gone(t, i) || (rail != null && (t.rail || !!t.st) !== (rail || !!(skip && skip.st)))) continue;
       const o = i < t.pa || i >= t.pb;                               // rampen utanför mynningen
       const ax = t.x[i], az = t.z[i], ex = t.x[i + 1] - ax, ez = t.z[i + 1] - az, el = ex * ex + ez * ez || 1;
       let q = ((x - ax) * ex + (z - az) * ez) / el;
+      if (t.hard && ((q < 0 && i === 0) || (q > 1 && i === t.n - 2))) continue;
       if ((q < 0 && ((i === 0 && t.mA) || i === t.pa && t.mA)) || (q > 1 && ((i === t.n - 2 && t.mB) || i === t.pb - 1 && t.mB))) continue;
       if ((q < 0 && i < 4 && t.mA && this.past(t, 0, 1, x, z)) || (q > 1 && i > t.n - 6 && t.mB && this.past(t, t.n - 1, -1, x, z))) continue;
       q = Math.max(0, Math.min(1, q));
       const lat = Math.hypot(ax + ex * q - x, az + ez * q - z);
       if (lat > t.hw + extra) continue;
       const f = t.f[i] + (t.f[i + 1] - t.f[i]) * q;
-      if (y != null && (y < f - 3 || y > f + t.H - 0.3)) continue;
-      const d = (y == null ? 0 : Math.abs(y - f)) * 4 + lat;
-      if (d < bd) { bd = d; best = { t, f, lat, i, o, s: t.s[i] + (t.s[i + 1] - t.s[i]) * q }; }
+      const h = o ? t.H : this.hAt(t, i, q);
+      if (y != null && (y < f - 3 || y > f + h - 0.3)) continue;
+      const d = (y == null ? 0 : Math.abs(y - f)) * 4 + lat / t.hw;
+      if (d < bd) { bd = d; best = { t, f, h, lat, i, o, s: t.s[i] + (t.s[i + 1] - t.s[i]) * q }; }
     }
     return best;
   }
@@ -577,6 +686,7 @@ export class Tunnels {
   // Rampens yttersta metrar går över i marken: s = läget längs tunneln
   blend(t, s, f, g) {
     const d = Math.min(t.fA ? s : 99, t.fB ? t.s[t.n - 1] - s : 99);
+    if (t.st) return d >= 1 ? f : f + (g - f) * (1 - d);
     return d >= 8 ? f : f + Math.max(-1, Math.min(1, g - f)) * (1 - sm(d / 8));
   }
   // Är punkten utanför rampens yttre ände?
@@ -598,21 +708,21 @@ export class Tunnels {
     if (!C) return null;
     let r = null, bl = Infinity;
     for (const [t, i] of C) {
-      if (!t.f) continue;
+      if (!t.f || this.gone(t, i)) continue;
       const ax = t.x[i], az = t.z[i], ex = t.x[i + 1] - ax, ez = t.z[i + 1] - az, el = ex * ex + ez * ez || 1, q = ((x - ax) * ex + (z - az) * ez) / el;
       const o = i < t.pa || i >= t.pb, sl = i === t.pa || i === t.pb - 1 || i === 0 || i === t.n - 2 ? 0.001 : 0.3;
       if (q < -sl || q > 1 + sl) continue;
       const lat = Math.abs((x - ax) * ez - (z - az) * ex) / Math.sqrt(el);
       if (lat > t.hw) continue;
       const f = t.f[i] + (t.f[i + 1] - t.f[i]) * Math.max(0, Math.min(1, q));
-      if (o) { if (g > f - 4 && lat < bl) { bl = lat; r = this.blend(t, t.s[i] + (t.s[i + 1] - t.s[i]) * q, f, g); } } else if (bl === Infinity && g > f - 1 && g < f + t.H) r = Math.max(r == null ? -1e9 : r, f + t.H);
+      if (o) { if (g > f - 4 && lat < bl) { bl = lat; r = this.blend(t, t.s[i] + (t.s[i + 1] - t.s[i]) * q, f, g); } } else if (bl === Infinity && g > f - 1 && g < f + this.hAt(t, i, Math.max(0, Math.min(1, q)))) r = Math.max(r == null ? -1e9 : r, f + t.H);
     }
     return r;
   }
   ceilAt(x, z, y) {
     if (y == null || !this.cells.size) return null;
     const q = this.near(x + this.ox, z + this.oz, y);
-    return q && !q.o ? q.f + q.t.H : null;
+    return q && !q.o ? q.f + q.h : null;
   }
 
   // Går en tunnel med taket över höjden y under rutan?
@@ -630,8 +740,22 @@ export class Tunnels {
     if (!this.cells.size) return false;
     const X = x + this.ox, Z = z + this.oz, b = this.near(X, Z, y, null, 4);
     if (!b || b.lat <= b.t.hw || this.near(X, Z, y)) return false;
+    if (b.t.st && b.o && b.lat < b.t.hw + 0.3) return true;         // räcket runt en stationstrappa
     const g = this.T.heightAt(x, z), deep = g != null && g > y + 0.8;
     return deep || (!b.o && b.lat < b.t.hw + 0.8 && y > b.f - 1);
+  }
+
+  // Plats för ett fordon i tunneln vid (x, z, y): golvet, minst r m från väggarna. null = ingen tunnel där
+  place(x, z, y, r) {
+    const q = y == null || !this.cells.size ? null : this.near(x + this.ox, z + this.oz, y + 0.3);
+    if (!q) return null;
+    const t = q.t, a = q.i, m = Math.max(0, t.hw - r);
+    if (q.lat > m) {
+      const L = Math.hypot(t.x[a + 1] - t.x[a], t.z[a + 1] - t.z[a]) || 1, k = Math.max(0, Math.min(1, (q.s - t.s[a]) / L)), cx = t.x[a] + (t.x[a + 1] - t.x[a]) * k - this.ox, cz = t.z[a] + (t.z[a + 1] - t.z[a]) * k - this.oz;
+      x = cx + (x - cx) * m / q.lat; z = cz + (z - cz) * m / q.lat;
+    }
+    const f = this.floorAt(x, z, y + 0.3);
+    return f == null ? null : { x, y: f, z };
   }
 
   // Kameran 'to' för den som är i en tunnel vid 'from': dras in så att den inte går genom väggar och tak
@@ -641,7 +765,7 @@ export class Tunnels {
     let ok = 0.3;
     for (let d = 0.4; d <= L; d += 0.4) {
       const px = x + dx * d / L, py = y + dy * d / L, pz = z + dz * d / L, q = this.near(px + this.ox, pz + this.oz, py, null);
-      if (q ? q.lat > q.t.hw - 0.3 || py < q.f + 0.4 || (!q.o && py > q.f + q.t.H - 0.5) : this.solid(px, py, pz)) break;
+      if (q ? q.lat > q.t.hw - 0.3 || py < q.f + 0.4 || (!q.o && py > q.f + q.h - 0.5) : this.solid(px, py, pz)) break;
       ok = d;
     }
     to.set(x + dx * ok / L, y + dy * ok / L, z + dz * ok / L);
