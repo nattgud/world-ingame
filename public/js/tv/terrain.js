@@ -255,6 +255,7 @@ export class Terrain {
         if (d.z === MAX_Z) this.fineGen = (this.fineGen || 0) + 1;   // grovt uträknade broar räknas om
         const ch = this.chunks.get(d.key);
         if (ch) ch.dirty = true;
+        if (d.redo) this.redoData(d);
       } catch (e) { console.warn('Avkodning misslyckades', d.key, e); this.failed(d); }
     }
     let n = 0;
@@ -693,6 +694,14 @@ export class Terrain {
     return d;
   }
 
+  // Hämta om en ruta som redan används (bilden ligger i webbläsarens cache)
+  redoData(d) {
+    d.redo = false;
+    if (this.data.get(d.key) !== d || this.loadQueue.includes(d)) return;
+    d.synthetic = true;
+    this.loadQueue.push(d);
+  }
+
   pumpLoads() {
     while (this.loading < MAX_LOADS && this.loadQueue.length) {
       const d = this.loadQueue.shift();
@@ -718,8 +727,13 @@ export class Terrain {
           let sent = false;
           // Vattenytorna (OSM) kommer i samma svar som vägarna: de avgör var det är vatten
           const send = (roads) => { if (!sent) { sent = true; w.postMessage({ id, roads: roads || null, water: (roads && this.waterData.get(rx + '/' + ry)) || null, f, sx: d.tx - rx * f, sy: d.ty - ry * f }); } };
-          setTimeout(() => send(null), 4500);
-          this.roadTile(rx, ry).then(send, () => send(null));
+          let late = false;
+          setTimeout(() => { if (!sent) { late = true; send(null); } }, 4500);
+          this.roadTile(rx, ry).then((v) => {
+            send(v);
+            // Vägarna kom för sent: gör om höjdrutan med dem (den gamla syns under tiden)
+            if (late && v) { d.redo = true; if (d.state === 'ok') this.redoData(d); }
+          }, () => send(null));
         }
         continue;
       }

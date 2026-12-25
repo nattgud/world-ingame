@@ -89,11 +89,70 @@ function roadWidth(code) {
   return RW[c];
 }
 
+// Största tillåtna lutningsändring (per 20 m) och utjämningens halva fönster (m) per vägklass: stora vägar
+// är byggda mjuka, små följer marken mer. Är profilen ändå knölig (brus i höjddatan) breddas fönstret.
+const BEND = [0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.07, 1, 0.012, 1];
+const SMOOTH = [30, 26, 22, 18, 14, 12, 10, 8, 30, 8];
+
+// Glidande medelvärde (±w punkter) två gånger. Utanför ändarna speglas profilen kring ändpunkten, så att
+// lutningen behålls ända ut (ett vanligt medelvärde ger ett hopp där två vägbitar möts i en backe).
+function smoothProfile(src, out, P, w) {
+  w = Math.min(w, P - 1);
+  const E = new Float64Array(P + 2 * w + 1);
+  for (let p = 0; p < P; p++) out[p] = src[p];
+  for (let pass = 0; pass < 2 && w > 0; pass++) {
+    const a = out[0], b = out[P - 1];
+    let sum = 0;
+    for (let q = -w; q < P + w; q++) {
+      sum += q < 0 ? 2 * a - out[-q] : q >= P ? 2 * b - out[2 * (P - 1) - q] : out[q];
+      E[q + w + 1] = sum;
+    }
+    for (let p = 0; p < P; p++) out[p] = (E[p + 2 * w + 1] - E[p]) / (2 * w + 1);
+  }
+}
+
+// Vägbitar som bara möter en enda annan bit läggs ihop till en lång linje (kartan delar vägar vid varje
+// ändring av namn, filer m.m.) – profilen jämnas då ut förbi skarven. Störst väg först.
+function joinRoads(roads) {
+  const ls = [], ends = new Map(), key = (x, y) => x * 65536 + y;
+  for (const l of roads) {
+    const c = l[0] & 15;
+    if (c === 7 || c === 9 || (l[0] & 0x200) || l.length < 5) continue;      // gångvägar, infarter, broar
+    const i = ls.length; ls.push(l);
+    for (const k of [key(l[1], l[2]), key(l[l.length - 2], l[l.length - 1])]) { const e = ends.get(k); if (e) e.push(i); else ends.set(k, [i]); }
+  }
+  const used = new Uint8Array(ls.length), out = [];
+  for (let i = 0; i < ls.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    let pts = ls[i].slice(1), code = ls[i][0];
+    for (let side = 0; side < 2; side++) {
+      for (;;) {
+        const n = pts.length, e = ends.get(key(pts[n - 2], pts[n - 1]));
+        if (!e || e.length !== 2) break;
+        const o = used[e[0]] ? e[1] : e[0];
+        if (used[o] || ((ls[o][0] & 15) === 8) !== ((code & 15) === 8)) break;
+        used[o] = 1;
+        const l = ls[o];
+        if (roadWidth(l[0]) > roadWidth(code)) code = l[0];
+        if (l[1] === pts[n - 2] && l[2] === pts[n - 1]) for (let q = 3; q < l.length; q++) pts.push(l[q]);
+        else for (let q = l.length - 4; q > 0; q -= 2) pts.push(l[q], l[q + 1]);
+      }
+      const rev = [];
+      for (let q = pts.length - 2; q >= 0; q -= 2) rev.push(pts[q], pts[q + 1]);
+      pts = rev;
+    }
+    pts.unshift(code);
+    out.push(pts);
+  }
+  return out.sort((a, b) => (a[0] & 15) - (b[0] & 15));
+}
+
 export function flattenRoads(px, W, res, N, sizeM, roads, f, sx, sy) {
   const M = W - 1, mpp = sizeM / W, cellPx = W / (N - 1);
   const h = res.h, water = res.water;
   // Bilinjär höjd i kontinuerliga pixelkoordinater (0..W över rutan)
-  const hAt = (X, Y) => {
+  const hIn = (X, Y) => {
     let fx = X - 0.5, fy = Y - 0.5;
     fx = fx < 0 ? 0 : fx > M ? M : fx; fy = fy < 0 ? 0 : fy > M ? M : fy;
     const x0 = Math.min(M - 1, fx | 0), y0 = Math.min(M - 1, fy | 0), ax = fx - x0, ay = fy - y0;
@@ -101,58 +160,89 @@ export function flattenRoads(px, W, res, N, sizeM, roads, f, sx, sy) {
     const v = (k) => px[k] * 256 + px[k + 1] + px[k + 2] / 256;
     return (v(i) * (1 - ax) + v(i + 4) * ax) * (1 - ay) + (v(j) * (1 - ax) + v(j + 4) * ax) * ay - 32768;
   };
+  // Strax utanför rutan: spegla kring kanten så att backen fortsätter (grannrutan får då samma höjd i kanten)
+  const hAt = (X, Y) => {
+    if (X >= 0 && X <= W && Y >= 0 && Y <= W) return hIn(X, Y);
+    const ex = X < 0 ? 0 : X > W ? W : X, ey = Y < 0 ? 0 : Y > W ? W : Y;
+    return 2 * hIn(ex, ey) - hIn(2 * ex - X, 2 * ey - Y);
+  };
+  const nodes = new Map();                       // korsningar: höjden från den största vägen gäller alla
+  roads = joinRoads(roads);
   // Per punkt: största vikten, och viktat medelvärde av vägarnas höjder (korsningar blandas mjukt).
   // Varje väg räknas en gång per punkt (med sin största vikt där).
   const NN = N * N, wmax = new Float32Array(NN), wsum = new Float32Array(NN), hsum = new Float32Array(NN);
   const stamp = new Int32Array(NN).fill(-1), rw = new Float32Array(NN), rh = new Float32Array(NN);
   const step = 2 / mpp;                          // ett mätvärde varannan meter
   const k = W * f / 4096, ox = sx * W, oy = sy * W;
-  const xs = [], ys = [], hs = [], tmp = [];
+  const xs = [], ys = [], hs = [], raw = [], vert = [];
   const cross = [0, 0, 0, 0, 0];
   let touched = 0;
   for (let ri = 0; ri < roads.length; ri++) {
     const l = roads[ri], c = l[0] & 15;
-    if (c === 7 || c === 9 || (l[0] & 0x200)) continue;      // gångvägar, infarter, broar
     // Snabb koll: ligger linjen alls i närheten av rutan?
-    const mg = 40 / mpp;
-    let inside = false;
-    for (let i = 1; i < l.length; i += 2) {
-      const X = l[i] * k - ox, Y = l[i + 1] * k - oy;
-      if (X > -mg && X < W + mg && Y > -mg && Y < W + mg) { inside = true; break; }
+    const mg = 130 / mpp;
+    let i0 = 0, i1 = 0;                          // bara biten av vägen som är i närheten
+    for (let i = 1; i + 3 < l.length; i += 2) {
+      const ax = l[i] * k - ox, ay = l[i + 1] * k - oy, bx = l[i + 2] * k - ox, by = l[i + 3] * k - oy;
+      if (Math.max(ax, bx) > -mg && Math.min(ax, bx) < W + mg && Math.max(ay, by) > -mg && Math.min(ay, by) < W + mg) { if (!i0) i0 = i; i1 = i; }
     }
-    if (!inside) continue;
+    if (!i0) continue;
     const half = roadWidth(l[0]) / 2 / mpp;
     // Jämna steg längs linjen
-    xs.length = ys.length = 0;
-    for (let i = 1; i + 3 < l.length; i += 2) {
+    xs.length = ys.length = vert.length = 0;
+    for (let i = i0; i <= i1; i += 2) {
+      vert.push(xs.length, l[i] * 65536 + l[i + 1]);
       const ax = l[i] * k - ox, ay = l[i + 1] * k - oy, bx = l[i + 2] * k - ox, by = l[i + 3] * k - oy;
       const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / step));
       for (let s = 0; s < n; s++) { xs.push(ax + (bx - ax) * s / n); ys.push(ay + (by - ay) * s / n); }
     }
-    xs.push(l[l.length - 2] * k - ox); ys.push(l[l.length - 1] * k - oy);
+    vert.push(xs.length, l[i1 + 2] * 65536 + l[i1 + 3]);
+    xs.push(l[i1 + 2] * k - ox); ys.push(l[i1 + 3] * k - oy);
     const P = xs.length;
     if (P < 2) continue;
     // Höjd per mätpunkt: median tvärs över vägen (mittlinjen i OSM kan ligga någon meter fel)
-    hs.length = P;
+    raw.length = hs.length = P;
     for (let p = 0; p < P; p++) {
       const a = Math.max(0, p - 1), b = Math.min(P - 1, p + 1);
       let dx = xs[b] - xs[a], dy = ys[b] - ys[a];
       const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
       for (let q = 0; q < 5; q++) { const o = (q - 2) * 0.35 * half; cross[q] = hAt(xs[p] - dy * o, ys[p] + dx * o); }
       cross.sort((u, v) => u - v);
-      hs[p] = cross[2];
+      raw[p] = cross[2];
     }
-    // Utjämning längs vägen: glidande medelvärde (±8 m) två gånger
-    for (let pass = 0; pass < 2; pass++) {
-      tmp.length = P;
-      for (let p = 0; p < P; p++) {
-        const a = Math.max(0, p - 4), b = Math.min(P - 1, p + 4);
-        let s = 0;
-        for (let q = a; q <= b; q++) s += hs[q];
-        tmp[p] = s / (b - a + 1);
+    // Vägens ändar styr hela anslutningen. Vid ett brofäste har de sista metrarna ofta hamnat nere i slänten
+    // (bron är borttagen ur höjddatan): avviker de från vägens lutning innan dess följs lutningen i stället.
+    if (P >= 30) for (let e = 0; e < 2; e++) {
+      const at = (q) => (e ? P - 1 - q : q);
+      let s0 = 0, s1 = 0;
+      for (let q = 5; q < 9; q++) s0 += raw[at(q)];
+      for (let q = 11; q < 15; q++) s1 += raw[at(q)];
+      const g = Math.max(-0.2, Math.min(0.2, (s0 - s1) / 24)), m = s0 / 4;
+      for (let q = 0; q < 5; q++) { const v = m + g * (6.5 - q); if (Math.abs(raw[at(q)] - v) > 0.3) raw[at(q)] = v; }
+    }
+    // Utjämning längs vägen: bredare fönster tills vägen är så jämn som en sådan väg brukar vara
+    let w = Math.round(SMOOTH[c] / 2 / 2);       // (två varv ger dubbla räckvidden)
+    for (let tryN = 0; ; tryN++) {
+      smoothProfile(raw, hs, P, w);
+      if (tryN === 2 || w >= P) break;
+      let bend = 0;
+      for (let p = 10; p + 10 < P; p++) {
+        if (xs[p] < 0 || ys[p] < 0 || xs[p] > W || ys[p] > W) continue;
+        const v = Math.abs(hs[p + 10] - 2 * hs[p] + hs[p - 10]) / 20;
+        if (v > bend) bend = v;
       }
-      for (let p = 0; p < P; p++) hs[p] = tmp[p];
+      if (bend <= BEND[c]) break;
+      w *= 2;
     }
+    // Korsningar: vägen ansluter till den höjd en större väg redan har där (tonas ut över 40 m)
+    for (let q = 0; q < vert.length; q += 2) {
+      const p0 = vert[q], nh = nodes.get(vert[q + 1]);
+      if (nh === undefined) continue;
+      const dv = nh - hs[p0];
+      if (Math.abs(dv) < 0.02 || Math.abs(dv) > 4) continue;
+      for (let p = Math.max(0, p0 - 19); p <= Math.min(P - 1, p0 + 19); p++) { const u = 1 - Math.abs(p - p0) / 20; hs[p] += dv * u * u * (3 - 2 * u); }
+    }
+    for (let q = 0; q < vert.length; q += 2) if (!nodes.has(vert[q + 1])) nodes.set(vert[q + 1], hs[vert[q]]);
     // Lägg in i rutnätet: full vikt för alla hörn i rutor som vägen går igenom (diagonalen är 1,42
     // rutsteg – annars blandas sluttningen bredvid in i vägytan), sedan mjukt ned till 0 en ruta längre ut
     const full = half + 1.45 * cellPx, R = full + 1.0 * cellPx;
