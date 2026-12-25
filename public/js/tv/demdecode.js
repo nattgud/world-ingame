@@ -167,6 +167,7 @@ export function flattenRoads(px, W, res, N, sizeM, roads, f, sx, sy) {
     return 2 * hIn(ex, ey) - hIn(2 * ex - X, 2 * ey - Y);
   };
   const nodes = new Map();                       // korsningar: höjden från den största vägen gäller alla
+  const bridges = roads.filter((l) => l[0] & 0x200), profs = [];
   roads = joinRoads(roads);
   // Per punkt: största vikten, och viktat medelvärde av vägarnas höjder (korsningar blandas mjukt).
   // Varje väg räknas en gång per punkt (med sin största vikt där).
@@ -174,7 +175,7 @@ export function flattenRoads(px, W, res, N, sizeM, roads, f, sx, sy) {
   const stamp = new Int32Array(NN).fill(-1), rw = new Float32Array(NN), rh = new Float32Array(NN);
   const step = 2 / mpp;                          // ett mätvärde varannan meter
   const k = W * f / 4096, ox = sx * W, oy = sy * W;
-  const xs = [], ys = [], hs = [], raw = [], vert = [];
+  const raw = [], vert = [];
   const cross = [0, 0, 0, 0, 0];
   let touched = 0;
   for (let ri = 0; ri < roads.length; ri++) {
@@ -189,7 +190,8 @@ export function flattenRoads(px, W, res, N, sizeM, roads, f, sx, sy) {
     if (!i0) continue;
     const half = roadWidth(l[0]) / 2 / mpp;
     // Jämna steg längs linjen
-    xs.length = ys.length = vert.length = 0;
+    const xs = [], ys = [], hs = [];
+    vert.length = 0;
     for (let i = i0; i <= i1; i += 2) {
       vert.push(xs.length, l[i] * 65536 + l[i + 1]);
       const ax = l[i] * k - ox, ay = l[i + 1] * k - oy, bx = l[i + 2] * k - ox, by = l[i + 3] * k - oy;
@@ -243,6 +245,51 @@ export function flattenRoads(px, W, res, N, sizeM, roads, f, sx, sy) {
       for (let p = Math.max(0, p0 - 19); p <= Math.min(P - 1, p0 + 19); p++) { const u = 1 - Math.abs(p - p0) / 20; hs[p] += dv * u * u * (3 - 2 * u); }
     }
     for (let q = 0; q < vert.length; q += 2) if (!nodes.has(vert[q + 1])) nodes.set(vert[q + 1], hs[vert[q]]);
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (let p = 0; p < P; p++) { x0 = Math.min(x0, xs[p]); x1 = Math.max(x1, xs[p]); y0 = Math.min(y0, ys[p]); y1 = Math.max(y1, ys[p]); }
+    profs.push({ ri, xs, ys, hs, half, x0, x1, y0, y1 });
+  }
+
+  // Vägportar: där en väg går i en djup skärning under en bro bestämmer vägen markhöjden (platt botten över hela
+  // vägens bredd). Vägen eller banan som leder upp till bron får inte dra upp marken där – då blir porten ett V.
+  // Däcket förlängs av sig självt ut till där marken är hög (bridgeExt).
+  let zone = null;
+  for (const b of bridges) {
+    const n = b.length, X = (i) => b[i] * k - ox, Y = (i) => b[i + 1] * k - oy;
+    const ax = X(1), ay = Y(1), bx = X(n - 2), by = Y(n - 2), L = Math.hypot(bx - ax, by - ay), m = 60 / mpp;
+    if (!L || Math.max(ax, bx) < -m || Math.min(ax, bx) > W + m || Math.max(ay, by) < -m || Math.min(ay, by) > W + m) continue;
+    const ex = (bx - ax) / L, ey = (by - ay) / L, o = 6 / mpp;
+    const top = Math.min(hAt(ax - ex * o, ay - ey * o), hAt(bx + ex * o, by + ey * o));
+    const bw = (b[0] & 15) === 8 ? 5.5 : roadWidth(b[0]) + 2;
+    for (const r of profs) {
+      if (r.x1 < Math.min(ax, bx) || r.x0 > Math.max(ax, bx) || r.y1 < Math.min(ay, by) || r.y0 > Math.max(ay, by)) continue;
+      const { xs, ys, hs } = r;
+      for (let p = 0; p + 1 < xs.length; p++) {
+        // Skär vägen brons mittlinje mellan p och p + 1?
+        const s0 = (xs[p] - ax) * ey - (ys[p] - ay) * ex, s1 = (xs[p + 1] - ax) * ey - (ys[p + 1] - ay) * ex;
+        if ((s0 > 0) === (s1 > 0)) continue;
+        const t = s0 / (s0 - s1), cx = xs[p] + (xs[p + 1] - xs[p]) * t, cy = ys[p] + (ys[p + 1] - ys[p]) * t;
+        const a = (cx - ax) * ex + (cy - ay) * ey, hc = hs[p] + (hs[p + 1] - hs[p]) * t;
+        if (a < 0 || a > L || top - hc < 2.5) continue;
+        const dl = Math.hypot(xs[p + 1] - xs[p], ys[p + 1] - ys[p]) || 1, ux = (xs[p + 1] - xs[p]) / dl, uy = (ys[p + 1] - ys[p]) / dl;
+        const sin = Math.abs(ux * ey - uy * ex);
+        if (sin < 0.3) continue;
+        const Lh = (bw / 2 / sin + 4) / mpp + 1.45 * cellPx, wide = r.half + 1.45 * cellPx, R = Lh + Math.max(wide, L / 2) + cellPx;
+        const i0 = Math.max(0, Math.ceil((cx - R) / cellPx)), i1 = Math.min(N - 1, Math.floor((cx + R) / cellPx));
+        const j0 = Math.max(0, Math.ceil((cy - R) / cellPx)), j1 = Math.min(N - 1, Math.floor((cy + R) / cellPx));
+        for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+          const px2 = i * cellPx - cx, py2 = j * cellPx - cy, kk = j * N + i;
+          if (Math.abs(px2 * ux + py2 * uy) > Lh) continue;
+          if (Math.abs(px2 * uy - py2 * ux) > wide && h[kk] > hc + 1.5) continue;       // väggen eller banken utanför
+          if (!zone) zone = new Float32Array(NN).fill(Infinity);
+          if (hc < zone[kk]) zone[kk] = hc;
+        }
+      }
+    }
+  }
+
+  for (const { ri, xs, ys, hs, half } of profs) {
+    const P = xs.length;
     // Lägg in i rutnätet: full vikt för alla hörn i rutor som vägen går igenom (diagonalen är 1,42
     // rutsteg – annars blandas sluttningen bredvid in i vägytan), sedan mjukt ned till 0 en ruta längre ut
     const full = half + 1.45 * cellPx, R = full + 1.0 * cellPx;
@@ -262,6 +309,7 @@ export function flattenRoads(px, W, res, N, sizeM, roads, f, sx, sy) {
           if (d >= R) continue;
           let w = 1;
           if (d > full) { const u = (R - d) / (R - full); w = u * u * (3 - 2 * u); }
+          if (zone && hs[p] > zone[j * N + i] + 1.2) continue;       // banken upp mot bron: inte i vägporten
           // Blandningsvikt: närmaste vägen dominerar (parallella vägar på olika höjd blandas inte),
           // i korsningar är avstånden lika och höjderna blandas
           const dm = d * mpp * 0.25, kk = j * N + i, hv = hs[p] + (hs[p + 1] - hs[p]) * t, w2 = w * w / (1 + dm * dm * dm * dm);

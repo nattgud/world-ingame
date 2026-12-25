@@ -1687,6 +1687,9 @@ export class Terrain {
       const d = Math.hypot(E[i][0] - E[j][0], E[i][1] - E[j][1]);
       if (d > best) { best = d; e0 = E[i]; e1 = E[j]; }
     }
+    // Når systemet inte längre än bron själv (förlängd till kanterna) är det bara parallella broar, t.ex. två spår:
+    // bron har sina egna ändar (OSM-linjernas ändar kan ligga nere i vägporten)
+    if (best <= Math.hypot(xB - xA, zB - zA)) return null;
     const hOf = (P) => { const h = this.waterAt(P[0], P[1]) ? null : this.origHeight(P[0], P[1]); return h == null || !isFinite(h) ? null : h; };
     let h0 = hOf(e0), h1 = hOf(e1);
     if (h0 == null && h1 == null) h0 = h1 = 2; else if (h0 == null) h0 = h1; else if (h1 == null) h1 = h0;
@@ -1997,7 +2000,16 @@ export class Terrain {
       while (s < BRIDGE_CLIMB) {
         // Lutningen över 4 m (mindre brus än 2 m)
         const h4 = this.origHeight(X(i) + ux * (s + 4), Z(i) + uz * (s + 4));
-        if (h4 == null || h4 - h < 4 * BRIDGE_DIP) break;
+        if (h4 == null) break;
+        if (h4 - h < 4 * BRIDGE_DIP) {
+          // Platt botten i en vägport: fortsätt om en brant slänt (minst 12 %, 1,5 m) börjar strax framför
+          let up = false;
+          for (let d = 8; d <= 24 && !up; d += 4) {
+            const hd = this.origHeight(X(i) + ux * (s + d), Z(i) + uz * (s + d));
+            up = hd != null && hd - h > Math.max(1.5, d * 0.12);
+          }
+          if (!up) break;
+        }
         const h2 = this.origHeight(X(i) + ux * (s + 2), Z(i) + uz * (s + 2));
         s += 2; h = Math.max(h, h2 == null ? h : h2);
       }
@@ -2726,7 +2738,7 @@ export class Terrain {
       if (sin < 0.3) continue;
       const cx = B[0] + ex * t, cz = B[1] + ez * t, ux = fx / fl, uz = fz / fl;
       // Längs vägen: brons bredd (snett) + 8 m på var sida. I sidled: vägens bredd + 1,5 rutor, sedan toning.
-      const Lh = bridgeHalfWidth(B[4]) / sin + 8, W = roadWidth(U[4]) / 2 + 1.5 * cell, T = 1.5 * cell;
+      const Lh = bridgeHalfWidth(B[4]) / sin + 8, W = roadWidth(U[4]) / 2 + 1.5 * cell, T = 1.5 * cell, Wf = W - 0.05 * cell;
       const h1 = sample(cx - ux * Lh, cz - uz * Lh), h2 = sample(cx + ux * Lh, cz + uz * Lh);
       if (h1 == null || h2 == null) { d.needDeck = true; continue; }   // grannrutan har inte kommit: görs om
       const X = this.bridgeExt(B[5], o14.x, o14.z, sc), L2 = X && X.l ? X.l : B[5], m2 = L2.length;
@@ -2741,6 +2753,7 @@ export class Terrain {
         const wt = Math.min(wa, wl);
         if (wt <= 0) continue;
         const want = h1 + (h2 - h1) * (Math.max(-Lh, Math.min(Lh, a)) + Lh) / (2 * Lh), k = j * N + i;
+        if (lat > Wf && orig[k] - want > 2) continue;        // banken bredvid vägporten: rörs inte (höjdtråden har redan gjort porten)
         nh[k] += (want - nh[k]) * wt * wt * (3 - 2 * wt);
         changed = true;
       }
