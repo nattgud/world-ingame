@@ -48,6 +48,25 @@ const LEAFY = [{ c: 5, h: 0.996, r: 0.48 }, { c: 6, h: 0.621, r: 0.49 }, { c: 7,
 // (ned till MIN_SLIM av bredden), sedan krymps hela trädet; blir det lägre än MIN_H meter ritas det inte.
 const OVERHANG = 0.3, MIN_SLIM = 0.6, MIN_H = 4, ROAD_CELL = 16, ROAD_LOOK = 16;
 
+// De yttersta 35 m av varje tunnel (u: meter per z14-enhet)
+function mouths(tun, u) {
+  const out = [];
+  for (const l of tun) for (const rev of [0, 1]) {
+    const o = [l[0]], n = (l.length - 1) >> 1;
+    let L = 0;
+    for (let k = 0; k < n; k++) {
+      const i = 1 + (rev ? n - 1 - k : k) * 2, m = o.length;
+      if (m > 1) {
+        const dx = l[i] - o[m - 2], dy = l[i + 1] - o[m - 1], d = Math.hypot(dx, dy) * u, f = d ? Math.min(1, (35 - L) / d) : 0;
+        o.push(o[m - 2] + dx * f, o[m - 1] + dy * f); L += d;
+        if (L >= 35) break;
+      } else o.push(l[i], l[i + 1]);
+    }
+    out.push(o);
+  }
+  return out;
+}
+
 // Avstånd till närmaste vägkant (m) för punkter i en trädruta. Vägarna kommer per z14-ruta (z14-enheter,
 // 0..4096 med marginal); qx, qy, u räknar om till trädrutans meter. Utan väg inom ROAD_LOOK m: Infinity.
 function roadEdgeDist(roads, qx, qy, u, s) {
@@ -242,7 +261,9 @@ export class Trees {
         if (this.tiles.get(key) !== t) return;
         t.data = new Uint8Array(buf);
         t.count = Math.floor(t.data.length / 5);
-        t.wood = wood; t.roads = roads;
+        // Tunnlarnas mynningar räknas som väg (inga träd i öppningen); längre in står skogen kvar ovanpå
+        const tun = this.terrain.tunnelData.get((tx >> 1) + '/' + (ty >> 1));
+        t.wood = wood; t.roads = tun ? (roads || []).concat(mouths(tun, geo.tileSize(14) / 4096)) : roads;
         t.state = 'ok';
       })
       .catch(() => { t.state = 'err'; t.retryAt = performance.now() + 8000; })

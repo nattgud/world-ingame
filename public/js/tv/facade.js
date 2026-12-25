@@ -280,19 +280,23 @@ const LOOK = {
   restaurant: [null, null, '', 'Restaurang'], fast_food: [null, null, '', 'Snabbmat'], cafe: [null, null, '', 'Kafé'],
   bar: [null, null, '', 'Bar'], beer: [null, null, '', 'Pub'], bakery: [null, null, '', 'Bageri'],
   clothing_store: [null, null, '', 'Kläder'], hairdresser: [null, null, '', 'Frisör'], car: [null, null, '', 'Bilhandel'],
-  shop: [null, null, '', 'Butik'],
+  shop: [null, null, '', 'Butik'], office: ['#e9ebee', '#22303c', '', 'Kontor'], clinic: ['#e8f3f1', '#0b5d57', '', 'Klinik'],
 };
 const PALETTE = [['#1e2a38', '#f4e9d0'], ['#7a1f1f', '#fff'], ['#20402e', '#f1e6c8'], ['#f3efe6', '#1d1d1d'], ['#2f2f2f', '#f0c64a'], ['#0f4c5c', '#fff'], ['#5b3a29', '#f6e7c8']];
 
 export class SignAtlas {
   constructor() {
-    this.W = 2048; this.H = 1024; this.SW = 256; this.SH = 64;
+    this.W = 2048; this.H = 2048; this.SW = 256; this.SH = 64;
     this.cols = this.W / this.SW; this.n = this.cols * (this.H / this.SH);
     this.cv = document.createElement('canvas'); this.cv.width = this.W; this.cv.height = this.H;
     this.g = this.cv.getContext('2d');
     this.g.fillStyle = '#8a8d91'; this.g.fillRect(0, 0, this.SW, this.SH);      // ruta 0: grått (stolpar, kanter)
     this.tex = new THREE.CanvasTexture(this.cv);
     this.tex.anisotropy = 4;
+    // Nya skyltar skickas en och en till grafikkortet (inte hela kartan): se flush
+    this.wait = [];
+    this.small = document.createElement('canvas'); this.small.width = this.SW; this.small.height = this.SH;
+    this.smallTex = new THREE.CanvasTexture(this.small);
     this.slots = new Map();     // nyckel -> { i, frame }
     this.byIndex = new Array(this.n).fill(null);
     this.frame = 0;
@@ -305,6 +309,20 @@ export class SignAtlas {
   }
 
   begin() { this.frame++; }
+
+  // Körs när skyltarna ritas (onBeforeRender)
+  flush(renderer) {
+    if (!this.sent) { this.sent = true; this.wait.length = 0; return; }        // första gången laddas hela kartan
+    if (!this.wait.length) return;
+    const g = this.small.getContext('2d'), t = this.tex;
+    for (let n = 0; n < 12 && this.wait.length; n++) {
+      const i = this.wait.shift(), x = (i % this.cols) * this.SW, y = Math.floor(i / this.cols) * this.SH;
+      g.drawImage(this.cv, x, y, this.SW, this.SH, 0, 0, this.SW, this.SH);
+      t.generateMipmaps = n === 11 || !this.wait.length;
+      renderer.copyTextureToTexture({ x, y: this.H - y - this.SH }, this.smallTex, t);
+    }
+    t.generateMipmaps = true;
+  }
 
   // UV-rektangeln [u0, v0, u1, v1] för skylten (ritas om den inte redan finns), eller null om atlasen är full
   get(cls, name) {
@@ -323,7 +341,7 @@ export class SignAtlas {
       s = { i, frame: this.frame };
       this.slots.set(key, s); this.byIndex[i] = key;
       this.draw(i, cls, name);
-      this.tex.needsUpdate = true;
+      if (this.sent) this.wait.push(i); else this.tex.needsUpdate = true;
     }
     s.frame = this.frame;
     return this.uv(s.i);

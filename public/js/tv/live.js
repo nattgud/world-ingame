@@ -293,6 +293,9 @@ export class LiveTraffic {
         }
       }
     }
+    // Spåren i tunnlarna (tunnels.js) – där marken också har ett spår lika nära gäller det
+    const u = T.tunnels && T.tunnels.railNear(x, z, R);
+    if (u && (!best || u.d + 1 < Math.sqrt(bd))) best = u;
     return best;
   }
 
@@ -349,7 +352,7 @@ export class LiveTraffic {
       o.group.visible = true; o.shown = true;
       // Vagnarna bakåt längs spåret: varje vagns bakre ände hittas på spåret ett vagnslängd bakom den främre
       let fx = hx, fz = hz, dx = o.dir.x, dz = o.dir.z;
-      let fy = this.trainY(fx, fz, o.y);
+      let fy = this.trainY(fx, fz, o.y, s2.tun);
       for (let i = 0; i < o.cars; i++) {
         let bx = fx - dx * TRAIN_CAR, bz = fz - dz * TRAIN_CAR;
         const sb = this.railNear(bx, bz, 15);
@@ -357,7 +360,7 @@ export class LiveTraffic {
         const L = Math.hypot(fx - bx, fz - bz) || 1;
         dx = (fx - bx) / L; dz = (fz - bz) / L;
         bx = fx - dx * TRAIN_CAR; bz = fz - dz * TRAIN_CAR;
-        const by = this.trainY(bx, bz, fy);
+        const by = this.trainY(bx, bz, fy, sb ? sb.tun : null);
         const m = o.group.children[i];
         // Vagnen bortom spårets ände: inne i en tunnel (tunnlarna finns inte i spårdatan) – syns inte
         m.visible = !!this.railNear((fx + bx) / 2, (fz + bz) / 2, 8);
@@ -374,7 +377,8 @@ export class LiveTraffic {
   }
 
   // Rälsens höjd: marken, eller en bro om en ligger nära förra höjden
-  trainY(x, z, prev) {
+  trainY(x, z, prev, tun) {
+    if (tun != null) return tun;                                    // golvet i en tunnel
     const T = this.terrain;
     const g = T.heightAt(x, z);
     if (g == null) return prev != null ? prev : 0;

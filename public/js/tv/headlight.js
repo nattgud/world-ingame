@@ -18,6 +18,24 @@ const CRATER_CUT = `
     vec4 c = uCrater[i];
     if (length(vHeadW - c.xyz) < c.w * 1.02) discard;
   }`;
+// Tunnlar (tunnels.js): raka bitar av rören, [x, golv, z, halva bredden] och [x, golv, z, höjd]. Marken inne i dem
+// klipps bort (bara i rutor med TUNNEL_CUT: vid mynningarna)
+export const TUNNEL_MAX = 48;
+const vec4s = () => Array.from({ length: TUNNEL_MAX }, () => new THREE.Vector4());
+export const tunnelUniforms = { uTunA: { value: vec4s() }, uTunB: { value: vec4s() }, uTunN: { value: 0 } };
+const TUNNEL_DISCARD = `
+#ifdef TUNNEL_CUT
+  for (int i = 0; i < ${TUNNEL_MAX}; i++) {
+    if (i >= uTunN) break;
+    vec4 a = uTunA[i], b = uTunB[i];
+    vec2 e = b.xz - a.xz, p = vHeadW.xz - a.xz;
+    float l2 = dot(e, e), t = dot(p, e) / l2;
+    if (t < 0.0 || t > 1.02) continue;
+    float h = vHeadW.y - mix(a.y, b.y, t);
+    if (abs(p.x * e.y - p.y * e.x) < a.w * sqrt(l2) && h > -1.0 && h < b.w) discard;
+  }
+#endif
+`;
 const CRATER_NOISE = `
 float crHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float crNoise(vec2 p) {
@@ -61,13 +79,13 @@ export const headlightUniforms = {
 export function addHeadlight(mat, crater = null) {
   mat.customProgramCacheKey = () => 'headlight-' + crater;
   mat.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, headlightUniforms, craterUniforms);
+    Object.assign(sh.uniforms, headlightUniforms, craterUniforms, tunnelUniforms);
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vHeadW;')
       .replace('#include <fog_vertex>', '#include <fog_vertex>\nvHeadW = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vHeadW;\nuniform vec3 uHeadPos;\nuniform vec2 uHeadDir;\nuniform float uHead;\nuniform vec4 uCrater[' + CRATER_MAX + '];\nuniform int uCraterN;' + (crater === 'ground' ? CRATER_NOISE : ''))
-      .replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\n' + (crater === 'cut' ? CRATER_CUT : ''))
+      .replace('#include <common>', '#include <common>\nvarying vec3 vHeadW;\nuniform vec3 uHeadPos;\nuniform vec2 uHeadDir;\nuniform float uHead;\nuniform vec4 uCrater[' + CRATER_MAX + '];\nuniform int uCraterN;\n#ifdef TUNNEL_CUT\nuniform vec4 uTunA[' + TUNNEL_MAX + '];\nuniform vec4 uTunB[' + TUNNEL_MAX + '];\nuniform int uTunN;\n#endif\n' + (crater === 'ground' ? CRATER_NOISE : ''))
+      .replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\n' + (crater ? TUNNEL_DISCARD : '') + (crater === 'cut' ? CRATER_CUT : ''))
       .replace('#include <fog_fragment>', (crater === 'ground' ? CRATER_SOIL : '') + `
         if (uHead > 0.0) {
           vec3 hd = vHeadW - uHeadPos;

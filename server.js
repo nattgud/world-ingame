@@ -862,7 +862,7 @@ async function fetchBuildingsOFM(x, y, file) {
 // Overture Maps: byggnader som PMTiles (en fil med alla kartrutor, läses bitvis med Range-anrop).
 // Ingen nyckel eller konto. Senaste utgåvan slås upp i Overtures STAC-katalog (en gång per dygn).
 // ---------------------------------------------------------------------------
-const OVT = { url: null, t: 0, head: null, dirs: new Map() };
+const OVT = { url: null, t: 0, head: {}, dirs: new Map() };
 async function overtureUrl() {
   if (OVT.url && Date.now() - OVT.t < 24 * 3600 * 1000) return OVT.url;
   try {
@@ -871,7 +871,7 @@ async function overtureUrl() {
     const rel = (j.links || []).map((l) => (String(l.href).match(/\/(\d{4}-\d{2}-\d{2}\.\d+)\//) || [])[1]).filter(Boolean).sort().pop();
     if (!rel) throw new Error('ingen utgåva');
     const url = 'https://tiles.overturemaps.org/' + rel + '/buildings.pmtiles';
-    if (url !== OVT.url) { OVT.head = null; OVT.dirs.clear(); }
+    if (url !== OVT.url) { OVT.head = {}; OVT.dirs.clear(); }
     OVT.url = url; OVT.t = Date.now();
   } catch (e) {
     if (!OVT.url) throw e;
@@ -907,16 +907,16 @@ function pmTileId(z, x, y) {
   return acc + d;
 }
 const pmUnzip = (b, c) => (c === 2 ? zlib.gunzipSync(b) : b);
-async function pmTile(z, x, y) {
-  const url = await overtureUrl();
-  if (!OVT.head) {
+async function pmTile(z, x, y, theme = 'buildings') {
+  const url = (await overtureUrl()).replace('buildings.pmtiles', theme + '.pmtiles');
+  if (!OVT.head[theme]) {
     const h = await pmRange(url, 0, 127);
     const u = (o) => Number(h.readBigUInt64LE(o));
-    OVT.head = { rootOff: u(8), rootLen: u(16), leafOff: u(40), dataOff: u(56), ic: h[97], tc: h[98], maxz: h[101] };
+    OVT.head[theme] = { rootOff: u(8), rootLen: u(16), leafOff: u(40), dataOff: u(56), ic: h[97], tc: h[98], maxz: h[101] };
   }
-  const H = OVT.head, id = pmTileId(z, x, y);
+  const H = OVT.head[theme], id = pmTileId(z, x, y);
   const dir = async (off, len) => {
-    const k = off + '/' + len;
+    const k = theme + off + '/' + len;
     let d = OVT.dirs.get(k);
     if (!d) {
       d = pmRange(url, off, len).then((b) => pmDir(pmUnzip(b, H.ic)));
@@ -998,6 +998,68 @@ function poiInBuildings(bs, layer) {
     }
   }
   return [...best].map(([i, v]) => v[1] ? [i, v[0], v[1]] : [i, v[0]]);
+}
+// Företag och verksamheter med läge och namn (för dörrar och skyltar): OSM:s punkter plus Overture Places.
+// { p: [[x, y, klass, namn, o], …] } i z14-rutans 0..4096; o = 1 för OSM (exakt läge), 0 för Overture (ofta bara adressen).
+const POI_MORE = { office: 'office', dentist: 'clinic', doctors: 'clinic', clinic: 'clinic', veterinary: 'clinic', art_gallery: 'shop', alcohol_shop: 'shop',
+  laundry: 'shop', music: 'shop', ice_cream: 'cafe', gym: 'office', jewelry: 'shop', butcher: 'grocery' };
+// Overtures kategorier som har skylt mot gatan (konsulter, brevlådeföretag och liknande tas inte med)
+const PLACE_CLASS = [
+  [/fast_food/, 'fast_food'], [/restaurant|eatery|diner/, 'restaurant'], [/cafe|coffee|tea_room/, 'cafe'], [/bakery/, 'bakery'],
+  [/^(bar|pub|dance_club|night_club|brewery|lounge)/, 'bar'], [/^(hotel|lodging|hostel|motel|inn)/, 'lodging'],
+  [/pharmacy/, 'pharmacy'], [/^bank/, 'bank'], [/grocery|supermarket|food_and_beverage_store|convenience/, 'grocery'],
+  [/fashion|apparel|shoe/, 'clothing_store'], [/beauty_service|hair|barber/, 'hairdresser'], [/movie_theater/, 'cinema'],
+  [/auto_dealer|automotive_service|tire/, 'car'], [/_store$|^shopping$|^store$|art_gallery|_shop$/, 'shop'],
+  [/dental|_clinic$|outpatient|optometr|eye_care|veterinar|animal_hosp/, 'clinic'], [/^gym$|fitness|real_estate|travel_service|wellness_service|printing/, 'office'],
+];
+const plain = (s) => String(s).toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N} ]/gu, '').replace(/\b(ab|hb|ltd|inc|gmbh|llc)\b/g, '').replace(/\s+/g, '');
+async function handlePlaces(res, x, y) {
+  const n = 1 << BUILDING_Z;
+  if (x < 0 || y < 0 || x >= n || y >= n) return notFound(res);
+  const file = path.join(CACHE_DIR, 'places1', String(BUILDING_Z), String(x), y + '.json');
+  try { const b = await fs.promises.readFile(file); touch(file); return sendJson(res, 200, JSON.parse(b), 604800); } catch (e) { /* saknas */ }
+  let p = inflight.get(file);
+  if (!p) { p = fetchPlaces(x, y, file).finally(() => inflight.delete(file)); inflight.set(file, p); }
+  try { sendJson(res, 200, await p, 3600); } catch (e) { sendJson(res, 503, { error: 'kunde inte hämta företag' }); }
+}
+async function fetchPlaces(x, y, file) {
+  const out = [], upm = 4096 / (40075016.7 * Math.cos(tile2lat(y + 0.5, BUILDING_Z) * Math.PI / 180) / (1 << BUILDING_Z)), seen = [];
+  const add = (px, py, c, name, o) => {
+    name = String(name || '').trim().slice(0, 40);
+    if (px < 0 || py < 0 || px >= 4096 || py >= 4096) return;
+    // Samma företag en gång till i närheten (OSM och Overture, eller två register)
+    const k = plain(name);
+    if (k) {
+      // Samma början inom 90 m, eller det ena namnet i det andra inom 40 m (MQ / MQ Marqet, Casablanca / Restaurang Casablanca)
+      for (const [qx, qy, q] of seen) {
+        const d = Math.hypot(qx - px, qy - py) / upm;
+        if (d < 90 && q.slice(0, 9) === k.slice(0, 9)) return;
+        if (d < 40 && (q.startsWith(k) || k.startsWith(q) || (Math.min(q.length, k.length) > 4 && (q.includes(k) || k.includes(q))))) return;
+      }
+      seen.push([px, py, k]);
+    }
+    out.push([Math.round(px), Math.round(py), c, name, o]);
+  };
+  const osm = decodeMvt(await ofmTile(x, y), 'poi');
+  if (osm) for (const f of osm.features) {
+    const c = POI_KEEP.has(f.props.class) ? f.props.class : POI_MORE[f.props.class], sc = 4096 / osm.extent;
+    if (f.type === 1 && c && f.rings[0] && f.props.name) add(f.rings[0].pts[0] * sc, f.rings[0].pts[1] * sc, c, f.props.name, 1);
+  }
+  let ok = true;
+  try {
+    const buf = await pmTile(BUILDING_Z, x, y, 'places'), layer = buf && decodeMvt(buf, 'place'), sc = layer ? 4096 / layer.extent : 1;
+    if (layer) for (const f of layer.features.filter((q) => +q.props.confidence >= 0.6).sort((a, b) => b.props.confidence - a.props.confidence)) {
+      const P = f.props;
+      if (f.type !== 1 || !f.rings[0] || /closed/.test(P.operating_status || '')) continue;
+      let name = P['@name'];
+      if (!name) try { name = JSON.parse(P.names).primary; } catch (e) { /* utan namn */ }
+      const k = String(P.basic_category || ''), c = PLACE_CLASS.find((q) => q[0].test(k));
+      if (name && c) add(f.rings[0].pts[0] * sc, f.rings[0].pts[1] * sc, c[1], name, 0);
+    }
+  } catch (e) { ok = false; console.warn('Overture Places misslyckades', x, y, e.message); }
+  const body = { p: out };
+  if (ok) await saveBuffer(file, Buffer.from(JSON.stringify(body)));
+  return body;
 }
 // Uppgifter till våra OSM-hus: det närmaste Overture-huset vars yta innehåller vårt hus mitt (eller tvärtom)
 const SUBTYPE = { residential: 'residential', commercial: 'commercial', industrial: 'industrial', outbuilding: 'outbuilding', education: 'school',
@@ -1105,7 +1167,10 @@ function mergeML(osm, ml, ty, real) {
 // större ruta (z12 = 16 vägtiles) och kopplas till närmaste väg med samma riktning.
 const ROAD_CLASS = { motorway: 0, trunk: 1, primary: 2, secondary: 3, tertiary: 4, minor: 5, service: 5, track: 6, path: 7, rail: 8 };
 async function fetchRoadsOFM(x, y) {
-  return joinBridges(await parseRoadsOFM(x, y), x, y);
+  const own = await parseRoadsOFM(x, y), out = await joinBridges(own, x, y);
+  // Tunnlarna (t i svaret): hela från mynning till mynning, även genom flera rutor
+  if (own.tun && own.tun.length) out.tun = await joinBridges(own.tun, x, y, async (a, b) => (await parseRoadsOFM(a, b)).tun || [], 14);
+  return out;
 }
 
 async function parseRoadsOFM(x, y) {
@@ -1144,8 +1209,17 @@ function bridgeOverTunnels(out, tun, y) {
   if (!tun.length) return out;
   const upm = 4096 / (40075016.686 * Math.cos(tile2lat(y + 0.5, BUILDING_Z) * Math.PI / 180) / (1 << BUILDING_Z));   // enheter per meter
   const len = (l) => { let s = 0; for (let i = 1; i + 3 < l.length; i += 2) s += Math.hypot(l[i + 2] - l[i], l[i + 3] - l[i + 1]); return s; };
-  const short = tun.filter((t) => len(t) < 120 * upm);
-  if (!short.length) return out;
+  // (en bit som fortsätter utanför rutan är inte kort)
+  const outside = (t) => [1, t.length - 2].some((i) => t[i] < 0 || t[i] > 4096 || t[i + 1] < 0 || t[i + 1] > 4096);
+  const short = tun.filter((t) => len(t) < 120 * upm && ((t[0] & 15) === 7 || (t[0] & 15) === 9 || !outside(t)));
+  const crossed = new Set();
+  // Resten är riktiga tunnlar (inte gång- och cykeltunnlar): ritas som rör under marken. Bron-biten i koden är
+  // satt så att joinBridges fogar ihop dem.
+  const real = () => {
+    const keep = new Set(short.filter((t) => crossed.has(t) || (t[0] & 15) === 7 || (t[0] & 15) === 9 || len(t) < 40 * upm));
+    return [[...keep], tun.filter((t) => !keep.has(t) && (t[0] & 15) !== 7 && (t[0] & 15) !== 9).map((t) => [t[0] | 0x200, ...t.slice(1)])];
+  };
+  if (!short.length) { out.tun = real()[1]; return out; }
   const res = [];
   for (const u of out) {
     const c = u[0] & 15;
@@ -1166,7 +1240,7 @@ function bridgeOverTunnels(out, tun, y) {
           const ix = ax + p * (bx - ax), iy = ay + p * (by - ay), n = t.length;
           if (Math.hypot(ix - t[1], iy - t[2]) < 3 * upm || Math.hypot(ix - t[n - 2], iy - t[n - 1]) < 3 * upm) continue;
           const h = (ROAD_W_M[t[0] & 15] / 2 + 6) * upm;
-          spans.push([s0 + p * sl - h, s0 + p * sl + h]);
+          spans.push([s0 + p * sl - h, s0 + p * sl + h]); crossed.add(t);
         }
       }
       s0 += sl;
@@ -1185,7 +1259,9 @@ function bridgeOverTunnels(out, tun, y) {
     }
     if (from < s0) { const p = cutLine(u, from, s0); if (p) res.push(p); }
   }
-  for (const t of short) res.push(t);
+  const [keep, tubes] = real();
+  for (const t of keep) res.push(t);
+  res.tun = tubes;
   return res;
 }
 
@@ -1397,7 +1473,7 @@ function applyLanes(roads, lanes, x, y) {
  * grannrutorna (åt de håll där en bro är avklippt, högst två varv) klipps exakt vid sina egna
  * kanter och fogas ihop med våra där ändpunkterna möts. Koordinaterna kan då hamna utanför 0..4096.
  */
-async function joinBridges(roads, x, y) {
+async function joinBridges(roads, x, y, get = parseRoadsOFM, reach = 2) {
   const OUT = (v) => v < 0 || v > 4096;
   const cutDirs = (l) => {
     const dirs = [];
@@ -1426,13 +1502,13 @@ async function joinBridges(roads, x, y) {
   addTile(0, 0, roads);
   let want = [];
   for (const l of mine) for (const d of cutDirs(l)) want.push(d);
-  for (let round = 0; round < 2 && want.length; round++) {
+  for (let round = 0; round < reach && want.length; round++) {
     const next = [];
     for (const [dx, dy] of want) {
-      if (have.has(dx + ',' + dy) || Math.abs(dx) > 2 || Math.abs(dy) > 2) continue;
+      if (have.has(dx + ',' + dy) || Math.abs(dx) > reach || Math.abs(dy) > reach) continue;
       have.add(dx + ',' + dy);
       try {
-        const nl = await parseRoadsOFM(x + dx, y + dy);
+        const nl = await get(x + dx, y + dy);
         addTile(dx, dy, nl);
         for (const l of nl) if (l[0] & 0x200) for (const d of cutDirs(l)) next.push([dx + d[0], dy + d[1]]);
       } catch (e) { /* grannen gick inte att hämta: bron blir avklippt */ }
@@ -1474,6 +1550,10 @@ async function joinBridges(roads, x, y) {
         else if (ok0 && near(cx0, cy0, p[n - 2], p[n - 1])) { add = p; front = true; }
         else if (ok0 && near(cx0, cy0, p[1], p[2])) { add = rev(p); front = true; }
         if (!add) continue;
+        // Inte tvärt tillbaka (två spår som möts i en växel är inte en slinga)
+        const na = add.length, ux = front ? add[na - 2] - add[na - 4] : cx1 - c[c.length - 4], uy = front ? add[na - 1] - add[na - 3] : cy1 - c[c.length - 3];
+        const vx = front ? c[3] - cx0 : add[3] - add[1], vy = front ? c[4] - cy0 : add[4] - add[2];
+        if (ux * vx + uy * vy < 0) continue;
         used[j] = 1; grew = true;
         c = front ? [c[0], ...add.slice(1, add.length - 2), ...c.slice(1)] : [...c, ...add.slice(3)];
       }
@@ -1540,6 +1620,7 @@ async function fetchRoads(x, y, file) {
   ]);
   clearTimeout(timer);
   let roads = await ofm;
+  const tubes = roads.tun;
   if (lanes) roads = applyLanes(roads, lanes, x, y);
   // Breda vägar först, så att smalare ritas ovanpå (korsningar ser då rätt ut)
   roads.sort((a, b) => (a[0] & 15) - (b[0] & 15));
@@ -1548,6 +1629,7 @@ async function fetchRoads(x, y, file) {
   try { water = await parseWaterOFM(x, y); } catch (e) { /* då gissar TV:n som förut */ }
   const body = { r: roads };
   if (water) body.w = water;
+  if (tubes && tubes.length) body.t = tubes;
   if (!lanes) body.p = 1;   // p: filantal saknas än
   const buf = Buffer.from(JSON.stringify(body));
   if (lanes) await saveBuffer(file, buf);
@@ -1577,7 +1659,7 @@ async function handleSignals(res, x, y) {
 async function handleRoads(res, x, y) {
   const n = 1 << BUILDING_Z;
   if (x < 0 || y < 0 || x >= n || y >= n) return notFound(res);
-  const file = path.join(CACHE_DIR, 'roads9', String(BUILDING_Z), String(x), y + '.json');
+  const file = path.join(CACHE_DIR, 'roads10', String(BUILDING_Z), String(x), y + '.json');
   try {
     const data = await fs.promises.readFile(file);
     touch(file);
@@ -2805,6 +2887,7 @@ const server = http.createServer(async (req, res) => {
   if ((m = p.match(/^\/api\/trad\/(\d+)\/(\d+)\.bin$/))) return handleTrees(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/vagar\/(\d+)\/(\d+)\.json$/))) return handleRoads(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/trafikljus\/(\d+)\/(\d+)\.json$/))) return handleSignals(res, +m[1], +m[2]);
+  if ((m = p.match(/^\/api\/foretag\/(\d+)\/(\d+)\.json$/))) return handlePlaces(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/ingangar\/(\d+)\/(\d+)\.json$/))) return handleEntrances(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/ljus\/(\d+)\/(\d+)\.json$/))) return handleLights(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/skog\/(\d+)\/(\d+)\.json$/))) return handleWood(res, +m[1], +m[2]);

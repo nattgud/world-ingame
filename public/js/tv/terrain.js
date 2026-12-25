@@ -98,6 +98,7 @@ export class Terrain {
     this.matBridge = new THREE.MeshBasicMaterial({ vertexColors: true });
     addHeadlight(this.matColor, 'ground'); addHeadlight(this.matRoad, 'cut'); addHeadlight(this.matMark, 'cut'); addHeadlight(this.matBridge);
     this.waterData = new Map(); // z14-vägruta "x/y" -> vattenytor från OSM (följer med vägrutan)
+    this.tunnelData = new Map();   // z14-vägruta "x/y" -> tunnlarna (tunnels.js)
     this.roadData = new Map();  // z14-vägruta "x/y" -> vägar (när de laddats)
     this.bridgeCache = new Map();   // z14-vägruta -> { t, list } (broarnas däck för fysiken)
     this.tint = new THREE.Color(1, 1, 1);   // dygnsrytmen: ljuset (månsken på natten)
@@ -2413,6 +2414,8 @@ export class Terrain {
 
   // Marken eller bron under fordonet
   surfaceAt(x, z, y) {
+    const tf = this.tunnels ? this.tunnels.floorAt(x, z, y) : null;      // inne i en tunnel
+    if (tf != null) return tf;
     let g = this.heightAt(x, z);
     if (g == null) return null;
     const b = this.bridgeAt(x, z, y);
@@ -2887,7 +2890,8 @@ export class Terrain {
     const k = rx + '/' + ry;
     let p = this.roadCache.get(k);
     if (!p) {
-      p = fetch('api/vagar/' + k + '.json?v=10').then((r) => (r.ok ? r.json() : null)).then((j) => {
+      p = fetch('api/vagar/' + k + '.json?v=11').then((r) => (r.ok ? r.json() : null)).then((j) => {
+        if (j && j.t) { this.tunnelData.set(k, j.t); if (this.tunnelData.size > 800) this.tunnelData.delete(this.tunnelData.keys().next().value); }
         if (j && j.w) { this.waterData.set(k, j.w); if (this.waterData.size > 800) this.waterData.delete(this.waterData.keys().next().value); }
         // Filantalet hann inte hämtas: använd vägarna nu, men hämta om dem om en stund
         if (j && j.p) setTimeout(() => { if (this.roadCache.get(k) === p) this.roadCache.delete(k); }, 30000);

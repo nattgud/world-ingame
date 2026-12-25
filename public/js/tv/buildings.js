@@ -47,6 +47,8 @@ for (const c of 'grocery,shop,clothing_store,bakery,pharmacy,car,hairdresser,res
 const WHOLE_CLS = new Set(('school,kindergarten,university,college,public,civic,government,hospital,townhall,fire_station,sports_hall,'
   + 'library,train_station,transportation,church,chapel,cathedral,mosque,temple,synagogue,religious,office,commercial,retail,museum,stadium').split(','));
 const NEAR_R = 260;         // m: skorstenar, radhusdelar, ventilation och stolpar
+const NO_TUNNELS = { ver: 0, under: () => false };
+const SHOP_R = 220;         // m: företagens egna dörrar och skyltar
 const FIX_R = 400;          // m: dörrar och skyltar ritas inom detta avstånd
 // Broar genom byggnader (brotorn, förankringar, hus under en ramp – OSM/Overture ritar dem som hela
 // hus): huset kapas under däcket och fortsätter först en bit ovanför (en öppning för vägen)
@@ -239,6 +241,7 @@ export class Buildings {
         t.state = 'ok';
         this.dirty = true;
         this.loadEntrances(t);
+        this.loadShops(t);
       })
       .catch(() => { t.state = 'err'; t.retryAt = performance.now() + 30000; })
       .finally(() => { this.loading--; });
@@ -347,6 +350,72 @@ export class Buildings {
         this.dirty = true;
       }
     });
+  }
+
+  // Företagen (api/foretag): läggs på huset de ligger i, annars på det närmaste inom 10 m
+  async loadShops(t) {
+    let list = null;
+    for (let k = 0; k < 3 && !list; k++) {
+      if (k) await new Promise((r) => setTimeout(r, 30000));
+      if (this.tiles.get(t.tx + '/' + t.ty) !== t) return;
+      list = await fetch('api/foretag/' + t.tx + '/' + t.ty + '.json').then((r) => (r.ok ? r.json() : null)).then((j) => (j ? j.p : null), () => null);
+    }
+    if (!list || this.tiles.get(t.tx + '/' + t.ty) !== t) return;
+    const s = geo.tileSize(BZ) / 4096;
+    let t0 = performance.now(), any = false;
+    for (const [px, py, cls, name, osm] of list) {
+      if (performance.now() - t0 > 2) { await new Promise((r) => setTimeout(r, 8)); t0 = performance.now(); }
+      const X = px * s, Z = py * s;
+      let best = null, bd = 10;
+      for (let a = Math.floor((X - 10) / CELL); a <= Math.floor((X + 10) / CELL); a++) for (let c = Math.floor((Z - 10) / CELL); c <= Math.floor((Z + 10) / CELL); c++) {
+        for (const b of t.grid.get(a + c * 1000) || []) {
+          if (b === best || X < b.minx - 10 || X > b.maxx + 10 || Z < b.minz - 10 || Z > b.maxz + 10) continue;
+          const d = pointInPoly(b.pts, X, Z) ? 0 : edgeDist(b.pts, X, Z);
+          if (d < bd) { bd = d; best = b; }
+        }
+      }
+      // Garage och lador har inga butiker; en villa bara när OSM säger det (annars är det någons hemadress)
+      const home = best && /^(house|cabin|duplex|row|garage|garages|shed|barn|green)$/.test(best.type);
+      if (!best || best.h < 2.2 || (best.maxx - best.minx) * (best.maxz - best.minz) < 25) continue;
+      if (!osm && home) continue;
+      const L = best.shops || (best.shops = []);
+      if (L.length >= 24) continue;
+      L.push({ x: X, z: Z, cls, name, osm });
+      best.shopPos = null;
+      if (!best.design) { best.design = SHOP_GF; best.poi = cls; best.pname = name; }
+      any = true;
+    }
+    if (any) this.dirty = true;
+  }
+
+  // Var på huset företagen sitter: [vägg, meter längs den, företaget]. Luckor var 3:e meter längs väggarna; varje
+  // företag tar den närmaste lediga, helst mot en gata, aldrig mot ett grannhus.
+  placeShops(c, b, S) {
+    const P = b.shopPos;
+    if (P && P.det === this.detail && P.n === S.length) return P;
+    const loaded = this.terrain.roadData.has(c.t.tx + '/' + c.t.ty), slots = [];
+    S.forEach((s, i) => {
+      if (s.len < 2.6) return;
+      const mx = c.o.x + s.ax + s.ux * s.len / 2, mz = c.o.z + s.az + s.uz * s.len / 2;
+      const road = loaded && (this.terrain.roadNear(mx + s.nx * 6, mz + s.nz * 6, 5) || this.terrain.roadNear(mx + s.nx * 14, mz + s.nz * 14, 6));
+      const n = Math.max(1, Math.floor(s.len / 3)), w = s.len / n;
+      for (let k = 0; k < n; k++) {
+        const t = (k + 0.5) * w, x = s.ax + s.ux * t, z = s.az + s.uz * t, ox = x + s.nx * 1.2, oz = z + s.nz * 1.2;
+        if ((c.t.grid.get(Math.floor(ox / CELL) + Math.floor(oz / CELL) * 1000) || []).some((o) => o !== b && pointInPoly(o.pts, ox, oz))) continue;
+        slots.push({ i, t, x, z, w, pen: road ? 0 : 14, used: false });
+      }
+    });
+    const out = [];
+    for (const sh of b.shops.slice().sort((p, q) => q.osm - p.osm)) {
+      let best = null, bd = Infinity;
+      for (const q of slots) { if (q.used) continue; const d = Math.hypot(q.x - sh.x, q.z - sh.z) + q.pen; if (d < bd) { bd = d; best = q; } }
+      if (!best) break;
+      best.used = true;
+      out.push([best.i, best.t, sh, best.w]);
+    }
+    out.det = this.detail; out.n = S.length;
+    if (loaded) b.shopPos = out;
+    return out;
   }
 
   // Kollision: ligger punkten (x, z) inuti en byggnad? Returnerar byggnadens topphöjd eller null.
@@ -553,8 +622,8 @@ export class Buildings {
       if (tris + cost > budget) break;
       // Grundhöjd = lägsta markhöjden under hörnen. Cachas per marken som syns under huset (ruta, rutnät,
       // version) – syns först en grov ruta räknas den om när den finare kommer, annars hamnar hus under marken
-      const fd = this.terrain.findData(c.o.x + b.cx, c.o.z + b.cz);
-      const bk = fd ? fd.data.key + ':' + fd.res + ':' + (fd.data.ver || 0) + ':' + z : null;
+      const fd = this.terrain.findData(c.o.x + b.cx, c.o.z + b.cz), tun = this.terrain.tunnels || NO_TUNNELS;
+      const bk = fd ? fd.data.key + ':' + fd.res + ':' + (fd.data.ver || 0) + ':' + z + ':' + tun.ver : null;
       if (b.baseZ !== bk) {
         let mn = 1e9;
         for (let i = 0; i < n; i++) {
@@ -563,7 +632,8 @@ export class Buildings {
           if (hh < mn) mn = hh;
         }
         if (mn == null) { missing = true; continue; }
-        b.base = mn - 0.5; b.baseZ = bk;
+        // Väggarna går normalt 0,5 m ner i marken, men inte ner genom taket på en grund tunnel under huset
+        b.base = tun.under(c.o.x + b.minx, c.o.z + b.minz, c.o.x + b.maxx, c.o.z + b.maxz, mn - 0.5) ? mn : mn - 0.5; b.baseZ = bk;
       }
       if (fd && fd.data.z < 15) {
         const t15 = geo.worldToTile(15, c.o.x + b.cx, c.o.z + b.cz);
@@ -705,6 +775,7 @@ export class Buildings {
       }
       g.computeBoundingSphere();
       const m = new THREE.Mesh(g, h.mat);
+      if (h === sg) m.onBeforeRender = (r) => this.signs.flush(r);
       m.matrixAutoUpdate = false;
       grp.add(m);
     }
@@ -786,6 +857,19 @@ export class Buildings {
         if (best) door(best[0], best[1], mn === 1 || !doors.length ? mainT : kind.door || D.SINGLE);
       }
     }
+    // Företagen i huset: var sin dörr och skylt
+    let shopSigns = 0;
+    if (b.shops && c.d2 < SHOP_R * SHOP_R) {
+      for (const [i, t, sh, w0] of this.placeShops(c, b, S)) {
+        const s = S[i], d = door(s, t, w0 > 2.7 ? D.GLASS : D.SINGLE);
+        const at = d ? d.t : t, gy = d ? d.gy : ground(s.ax + s.ux * t, s.az + s.uz * t);
+        const uv = this.signs.get(sh.cls, sh.name);
+        if (!uv) break;                                 // skyltkartan är full: de närmaste husen kom först
+        const w = Math.min(2.8, w0 - 0.2), hh = w / 4, y = Math.min(gy + (gf ? Math.max(2.5, WIN[gf].floor - 0.35 - hh) : 2.6), b.base + b.h + 0.5 - hh);
+        signBox(sg, x0 + s.ax + s.ux * at + s.nx * 0.12, y, z0 + s.az + s.uz * at + s.nz * 0.12, s.nz, -s.nx, s.nx, s.nz, w, hh, 0.12, uv, this.signs.grey, SUN, false);
+        tris += 12; shopSigns++;
+      }
+    }
     const hasReal = doors.length > 0;
     const front = this.frontSeg(c, b, S);
     if (front) {
@@ -813,7 +897,7 @@ export class Buildings {
       }
     }
     // Skyltar
-    if (!des || !des.sign) return tris;
+    if (!des || !des.sign || (shopSigns && des.sign !== 'pylon')) return tris;
     const uv = this.signs.get(b.poi, b.pname);
     if (!uv) return tris;
     const grey = this.signs.grey;
