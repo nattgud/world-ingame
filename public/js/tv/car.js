@@ -6,6 +6,8 @@
  *   kapas sidkraften och bilen sladdar.
  * - Motor med begränsad effekt, luftmotstånd, rullmotstånd, bromsar och backväxel.
  * - Gravitation längs backar. Bilen lämnar marken på krön (hopp) och landar igen.
+ * - Stötdämpare: karossen hänger i en fjäder och dämpare över hjulen (höjd, nick och krängning). Den niger när
+ *   man bromsar, lutar utåt i kurvor och fjädrar ner vid gupp och landningar. Hjulen följer marken.
  * - Krasch: byggnad, för brant uppförskant (stor vinkelförändring) eller för hård/sned landning.
  */
 import * as THREE from '../../lib/three/three.module.js';
@@ -24,6 +26,11 @@ const BRAKE = 9.5;           // m/s² vid full broms
 const REV_MAX = 14;          // m/s backfart
 const SUSPENSION = 0.7;      // m/s: så mycket snabbare än fritt fall marken kan falla undan (sammanlagt) innan bilen lyfter
 
+// Fjädringen: egenfrekvens (rad/s) och dämpning (andel av kritisk) för höjd, nick och krängning
+const HEAVE = [9.4, 0.35], PITCH = [10.5, 0.38], ROLLS = [12, 0.42];
+const TRAVEL = 0.13;         // m: så långt fjädrar karossen åt varje håll
+const DIVE = 0.0036, LEAN = 0.0055;   // rad per m/s²: nick vid gas/broms, krängning i kurva
+
 export class Car {
   constructor() {
     this.type = 'car';
@@ -36,6 +43,9 @@ export class Car {
     this.sliding = 0;           // 0..1 hur mycket bilen sladdar
     this.slip = 0;              // sidledsfart i m/s
     this.pitch = 0; this.roll = 0;   // visuell lutning
+    this.heave = 0; this.heaveV = 0; this.pitchV = 0; this.rollV = 0;   // fjädringen: karossens höjd över viloläget
+    this.gPitch = 0; this.gRoll = 0;    // markens lutning under hjulen
+    this.ax = 0; this.wheelSpin = 0; this.steerA = 0;
     this.slope = 0;             // markens lutning i färdriktningen
     this.throttle = 0;
     this.braking = false;
@@ -51,6 +61,7 @@ export class Car {
     this.heading = -heading;
     this.yawRate = 0; this.airborne = false; this.sliding = 0;
     this.pitch = this.roll = 0; this.slope = 0;
+    this.heave = this.heaveV = this.pitchV = this.rollV = this.gPitch = this.gRoll = this.ax = 0; this.lastY = null;
     this.spinVel = 0; this.damage = 0;
     this.ghost = true;
   }
@@ -69,6 +80,9 @@ export class Car {
     let vl = this.vx * rx + this.vz * rz;
     const v = Math.hypot(vf, vl);
     this.throttle = inp.throttle;
+    const vf0 = vf;
+    this.steerA += (clamp(inp.roll, -1, 1) * 0.6 / (1 + Math.abs(vf) / 15) - this.steerA) * Math.min(1, dt * 12);   // framhjulens utslag
+    this.wheelSpin = (this.wheelSpin + vf * dt / 0.31) % (Math.PI * 2);
 
     if (!this.airborne) {
       // --- Styrning: mindre rattutslag i hög fart, girhastighet från cykelmodellen ---
@@ -124,6 +138,7 @@ export class Car {
       if (Math.abs(vf) < 0.05 && Math.abs(t) < 0.02) vf = 0;
       vl += aLat * dt;
       if (Math.abs(vl) < 0.02) vl = 0;
+      this.ax += (clamp((vf - vf0) / dt, -12, 8) - this.ax) * Math.min(1, dt * 20);     // m/s² från däcken
       this.slip = Math.abs(vl);                                          // sidledsfart (m/s) – för sladdvarningen
 
       this.vx = vf * fx + vl * rx;
@@ -289,13 +304,27 @@ export class Car {
       const hr = world.groundAt(this.pos.x + rx * 0.9, this.pos.z + rz * 0.9);
       const hl = world.groundAt(this.pos.x - rx * 0.9, this.pos.z - rz * 0.9);
       if (hf != null && hb != null && hr != null && hl != null) {
-        const tp = Math.atan2(hf - hb, 2.8), tr = Math.atan2(hr - hl, 1.8);
-        const k = Math.min(1, dt * 12);
-        this.pitch += (tp - this.pitch) * k;
-        // Lätt krängning i svängar
-        this.roll += (tr + clamp(this.yawRate * vf * 0.004, -0.08, 0.08) - this.roll) * k;
+        const k = Math.min(1, dt * 25);
+        this.gPitch += (Math.atan2(hf - hb, 2.8) - this.gPitch) * k;
+        this.gRoll += (Math.atan2(hr - hl, 1.8) - this.gRoll) * k;
       }
-    }
+      const tp = this.gPitch + this.ax * DIVE, tr = this.gRoll + clamp(this.yawRate * vf, -11, 11) * LEAN;
+      this.pitchV += (PITCH[0] * PITCH[0] * (tp - this.pitch) - 2 * PITCH[1] * PITCH[0] * this.pitchV) * dt;
+      this.rollV += (ROLLS[0] * ROLLS[0] * (tr - this.roll) - 2 * ROLLS[1] * ROLLS[0] * this.rollV) * dt;
+      this.pitch += this.pitchV * dt; this.roll += this.rollV * dt;
+    } else { this.pitchV = this.rollV = this.ax = 0; this.gPitch = this.pitch; this.gRoll = this.roll; }
+    // Höjden: markens (hjulens) fartändring trycker ihop eller drar ut fjädern
+    const vy = this.lastY == null || Math.abs(this.pos.y - this.lastY) > 2 ? null : (this.pos.y - this.lastY) / dt;
+    this.lastY = this.pos.y;
+    if (vy != null) {
+      if (this.lastVy != null && !(this.airborne && wasAir)) this.heaveV -= clamp(vy - this.lastVy, -8, 8);
+      this.lastVy = vy;
+      const rest = this.airborne ? TRAVEL * 0.7 : 0;                     // i luften hänger hjulen ner
+      this.heaveV += (HEAVE[0] * HEAVE[0] * (rest - this.heave) - 2 * HEAVE[1] * HEAVE[0] * this.heaveV) * dt;
+      this.heave += this.heaveV * dt;
+      if (this.heave < -TRAVEL) { this.heave = -TRAVEL; this.heaveV = Math.max(0, -this.heaveV * 0.15); }     // slår i botten
+      else if (this.heave > TRAVEL) { this.heave = TRAVEL; this.heaveV = Math.min(0, this.heaveV); }
+    } else this.lastVy = null;
     return null;
   }
 

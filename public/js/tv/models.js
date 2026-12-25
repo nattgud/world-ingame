@@ -200,7 +200,9 @@ export const CAR_SCALE = 0.95;
 
 // ---------------------------------------------------------------------------------------------
 // Bil: halvkombi i blått. Origo mellan hjulen på marken.
-export function makeCar() {
+// parts: hjulen som egna delar (userData.wheels: vänster fram, vänster bak, höger fram, höger bak) som kan fjädra, svänga och snurra
+export function makeCar(parts = false) {
+  const hubs = [];
   const P = [], C = [];
   const blue = [0.15, 0.4, 0.85], glass = [0.1, 0.13, 0.18], tire = [0.07, 0.07, 0.07], rim = [0.72, 0.74, 0.78],
     light = [1, 0.95, 0.75], tail = [0.9, 0.1, 0.1], trim = [0.12, 0.12, 0.13], plate = [0.92, 0.92, 0.9], amber = [1, 0.6, 0.1];
@@ -236,12 +238,22 @@ export function makeCar() {
     // Hjulhus (mörka) och hjul
     for (const z of [-1.35, 1.35]) {
       box(P, C, 0.06, 0.32, 0.86, s * 0.87, 0.5, z, trim);
-      wheel(P, C, s * 0.8, 0.33, z, 0.33, 0.24, s, tire, rim);
+      if (parts === true) {
+        const p = [], c = [];
+        wheel(p, c, 0, 0, 0, 0.33, 0.24, s, tire, rim);
+        const w = toMesh(p, c);
+        w.geometry.scale(CAR_SCALE, CAR_SCALE, CAR_SCALE);
+        w.position.set(s * 0.8 * CAR_SCALE, 0.33 * CAR_SCALE, z * CAR_SCALE);
+        w.rotation.order = 'YXZ';
+        hubs.push(w);
+      } else wheel(P, C, s * 0.8, 0.33, z, 0.33, 0.24, s, tire, rim);
     }
   }
   // Takreling
   for (const s of [-1, 1]) box(P, C, 0.04, 0.04, 1.1, s * 0.55, 1.475, 0.3, trim);
   const m = toMesh(P, C);
+  for (const w of hubs) { w.material = m.material; m.add(w); }
+  if (hubs.length) m.userData.wheels = hubs;
   m.geometry.scale(CAR_SCALE, CAR_SCALE, CAR_SCALE);   // något mindre än modellens måttstock – ser mer rätt ut mot husen
   m.geometry.computeBoundingSphere();
   return m;

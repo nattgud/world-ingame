@@ -464,9 +464,103 @@ export function* crossBridges(list, groundAt) {
       const dn = { s: aTop ? sb : sa, a: 0, plat: Math.min(40, bridgeHalfWidth(T.code) / sin + 3), w0: 6, w1: 6 };
       (T.bumps || (T.bumps = [])).push(up);         // även utan lyft: inga pelare ned genom den undre bron
       (U.bumps || (U.bumps = [])).push(dn);
+      if ((T.code & 15) === 7) (T.over || (T.over = [])).push({ s: up.s, U, us: dn.s, plat: bridgeHalfWidth(U.code) / sin + 1 });
     }
   }
   // Broarna är alltid raka: ingen lyft eller sänkning vid korsningar (markörerna ovan: inga pelare)
+  // – utom gångbroarna, som går upp över vägar och spår
+  footLift(list, box);
+}
+
+// Rör linjen (n punkter, px/pz) vid änden (x, z) av en annan linje med riktningen ut (ux, uz)? Ger { i } (0 eller
+// n − 1: ände mot ände) eller { s } (båglängd: mitt på). Samma bro en gång till (samma håll) räknas inte.
+export function footTouch(n, px, pz, x, z, ux, uz) {
+  for (const i of [0, n - 1]) {
+    if (Math.hypot(px(i) - x, pz(i) - z) > 1.5) continue;
+    const j = i ? n - 2 : 1, dx = px(i) - px(j), dz = pz(i) - pz(j), L = Math.hypot(dx, dz) || 1;
+    if ((dx * ux + dz * uz) / L < 0.9) return { i };
+    return null;
+  }
+  let s = 0;
+  for (let i = 0; i + 1 < n; i++) {
+    const ex = px(i + 1) - px(i), ez = pz(i + 1) - pz(i), L = Math.hypot(ex, ez) || 1;
+    const t = Math.max(0, Math.min(1, ((x - px(i)) * ex + (z - pz(i)) * ez) / (L * L)));
+    if (Math.hypot(px(i) + ex * t - x, pz(i) + ez * t - z) < 1.5 && Math.abs(ex * ux + ez * uz) / L < 0.9) return { s: s + t * L };
+    s += L;
+  }
+  return null;
+}
+
+// Gångbroar: däcket går plant och högt över vägar, spår och andra broar, med trappor (lutning FOOT_SLOPE) ner till
+// marken i de fria ändarna. Sitter flera gångbroar ihop (ramp, trappa, nästa bit) får skarvarna samma höjd i alla.
+const FOOT_SLOPE = 0.5;
+function footLift(list, box) {
+  const feet = [];
+  list.forEach((b, i) => { if ((b.code & 15) === 7) feet.push({ b, i, req: [], n: [null, null], on: false }); });
+  const line = (b, s) => b.hA + (b.hB - b.hA) * s / (b.len || 1);
+  let any = false;
+  for (const f of feet) {
+    for (const u of f.b.under || []) f.req.push({ s: u.s, h: u.h, plat: u.plat });
+    for (const u of f.b.over || []) f.req.push({ s: u.s, h: line(u.U, u.us) + ((u.U.code & 15) === 8 ? 6.8 : (u.U.code & 15) === 7 ? 3 : 5.6), plat: u.plat });
+    f.b.over = null;
+    f.req = f.req.filter((r) => r.h > line(f.b, r.s) + 0.3);
+    any = any || f.req.length > 0;
+  }
+  if (!any) return;
+  // Skarvarna
+  const nodes = [];
+  for (const f of feet) for (const e of [0, 1]) {
+    const b = f.b, m = b.x.length - 1, p = e ? m : 0, q = e ? m - 1 : 1, x = b.x[p], z = b.z[p], L = Math.hypot(x - b.x[q], z - b.z[q]) || 1;
+    let nd = f.n[e];
+    if (!nd) { nd = f.n[e] = { h: e ? b.hB : b.hA, ends: [[f, e]], mid: null, lock: false }; nodes.push(nd); }
+    for (const g of feet) {
+      const c = g.b, bb = box[g.i];
+      if (g === f || x < bb[0] - 2 || x > bb[1] + 2 || z < bb[2] - 2 || z > bb[3] + 2) continue;
+      const t = footTouch(c.x.length, (i) => c.x[i], (i) => c.z[i], x, z, (x - b.x[q]) / L, (z - b.z[q]) / L);
+      if (!t) continue;
+      if (t.s != null) { if (!nd.mid) nd.mid = { g, s: t.s }; continue; }
+      const k = t.i ? 1 : 0, o = g.n[k];
+      if (o === nd) continue;
+      if (o) { for (const w of o.ends) { w[0].n[w[1]] = nd; nd.ends.push(w); } nd.mid = nd.mid || o.mid; nodes.splice(nodes.indexOf(o), 1); }
+      else { g.n[k] = nd; nd.ends.push([g, k]); }
+    }
+  }
+  // Allt som sitter ihop med en bro som måste upp
+  const mark = feet.filter((f) => f.req.length);
+  for (const f of mark) f.on = true;
+  const add = (g) => { if (!g.on) { g.on = true; mark.push(g); } };
+  for (let i = 0; i < mark.length; i++) {
+    for (const nd of mark[i].n) { for (const [g] of nd.ends) add(g); if (nd.mid) add(nd.mid.g); }
+    for (const nd of nodes) if (nd.mid && nd.mid.g === mark[i]) for (const [g] of nd.ends) add(g);
+  }
+  for (const nd of nodes) nd.free = nd.ends.length < 2 && !nd.mid;
+  for (const f of mark) for (const r of f.req) for (const nd of f.n) if (!nd.free && !nd.mid) { nd.h = nd.lock ? Math.max(nd.h, r.h) : r.h; nd.lock = true; }
+  const bump = (f) => {
+    const b = f.b, hA = f.n[0].h, hB = f.n[1].h, at = (s) => hA + (hB - hA) * s / (b.len || 1), out = [];
+    let c = null;
+    for (const r of f.req.sort((p, q) => p.s - q.s)) {
+      const a = r.h - at(r.s);
+      if (a <= 0.05) continue;
+      if (c && r.s - c.s1 < 80) { c.s1 = Math.max(c.s1, r.s + r.plat); c.a = Math.max(c.a, a); } else out.push(c = { s0: r.s - r.plat, s1: r.s + r.plat, a });
+    }
+    return out.map((q) => {
+      const s0 = Math.max(0, q.s0), s1 = Math.min(b.len, q.s1), W = Math.PI * q.a / (2 * FOOT_SLOPE);
+      return { s: (s0 + s1) / 2, a: q.a, plat: (s1 - s0) / 2, w0: Math.max(1, Math.min(W, s0)), w1: Math.max(1, Math.min(W, b.len - s1)), foot: true };
+    });
+  };
+  // Skarvar utan egen korsning: jämn lutning mellan grannarna
+  for (let it = 0; it < 40; it++) for (const nd of nodes) {
+    if (nd.free || nd.lock || !nd.ends[0][0].on) continue;
+    if (nd.mid) { const g = nd.mid.g; nd.h = g.n[0].h + (g.n[1].h - g.n[0].h) * nd.mid.s / (g.b.len || 1) + deckBump(bump(g), nd.mid.s); continue; }
+    let sum = 0, w = 0;
+    for (const [g, e] of nd.ends) { const k = 1 / Math.max(1, g.b.len); sum += g.n[1 - e].h * k; w += k; }
+    nd.h = sum / w;
+  }
+  for (const f of mark) {
+    const b = f.b;
+    b.hA = f.n[0].h; b.hB = f.n[1].h; b.fixed = true;
+    b.bumps = (b.bumps || []).concat(bump(f));
+  }
 }
 
 // Räcken där broar möts: där en bros räcke skulle stå på en annan bros körbana (en ramp som lämnar en
@@ -550,7 +644,7 @@ export function deckBump(bumps, s) {
 // Ingen pelare rakt ned genom den undre bron
 function overCrossing(bumps, s) {
   if (!bumps) return false;
-  for (const b of bumps) if (Math.abs(s - b.s) < b.plat + 3) return true;
+  for (const b of bumps) if (!b.foot && Math.abs(s - b.s) < b.plat + 3) return true;
   return false;
 }
 

@@ -27,6 +27,21 @@ const SHIP_RANGE = 25000;
 const LABEL_AIR = 6000, LABEL_SHIP = 2500;
 const _v = new THREE.Vector3();
 
+// Krocklådor (collide.js): [halvbredd, halvlängd, mitt i z, underkant, överkant], fören/fronten åt −z
+const TRAIN_BOX = [[1.6, TRAIN_CAR / 2, 0, 0.2, 4.85]];
+const NOOP = () => {};
+function shipBoxes(o) {
+  const [L0, W0] = SHIP_SIZE[o.kind], sl = o.len / L0, sy = Math.pow(sl, 0.85), h = o.len / 2, w = o.wid / 2;
+  const big = L0 > 60, f = (big ? 6 : L0 * 0.12) * sy;           // fribord
+  const B = [[w, h * 0.85, h * 0.15, -2, f], [w * 0.55, h * 0.15, -h * 0.85, -2, f]];     // skrov och för
+  if (o.kind === 'cargo') B.push([w * 0.9, h * 0.6, -h * 0.03, f, f + 4 * sy]);          // containrar
+  if (o.kind === 'cargo' || o.kind === 'tanker') B.push([w * 0.9, 6 * sl, h * 0.73, f, f + 14 * sy]);
+  else if (o.kind === 'ferry') B.push([w * 0.94, h * 0.72, h * 0.05, f, f + 8 * sy], [w * 0.8, h * 0.4, -h * 0.05, f + 8 * sy, f + 14 * sy]);
+  else if (o.kind === 'fishing' || o.kind === 'tug') B.push([w * 0.7, h * 0.22, o.kind === 'tug' ? -h * 0.1 : -h * 0.4, f, f + L0 * 0.16 * sy]);
+  else B.push([w * 0.7, h * 0.3, -h * 0.05, f, f + L0 * 0.12 * sy]);
+  return B;
+}
+
 function labelTexture(text) {
   const cv = document.createElement('canvas'), g = cv.getContext('2d');
   const F = 26;
@@ -469,6 +484,40 @@ export class LiveTraffic {
     for (const o of this.air.values()) if (o.disp && !o.ground) out.push([o.disp.x, o.disp.z, 0, (o.trk || 0) * Math.PI / 180]);
     for (const o of this.ships.values()) if (o.disp) out.push([o.disp.x, o.disp.z, 1, (o.hdg || 0) * Math.PI / 180]);
     for (const o of this.trains.values()) if (o.X != null && o.dir) out.push([(o.X - geo.X0) * geo.M, (o.Y - geo.Y0) * geo.M, 2, Math.atan2(o.dir.x, -o.dir.z)]);
+    return out;
+  }
+
+  // Det man kan krocka med nära (x, z): vagnarna och fartygen där de ritas just nu (se collide.js)
+  solids(x, z) {
+    const out = this.solidList || (this.solidList = []);
+    out.length = 0;
+    if (!this.enabled) return out;
+    const M = geo.M;
+    for (const [k, o] of this.trains) {
+      if (!o.shown || !o.group) continue;
+      if (Math.hypot((o.X - geo.X0) * M - x, (o.Y - geo.Y0) * M - z) > o.cars * TRAIN_CAR + 30) continue;
+      for (const m of o.group.children) {
+        if (!m.visible || Math.hypot(m.position.x - x, m.position.z - z) > 30) continue;
+        const s = m.userData.sol || (m.userData.sol = { id: 'tag:' + k, kind: 'train', name: 'ett tåg', boxes: TRAIN_BOX, r: 30, h: 8, fixed: true, solid: NOOP, vel: { x: 0, y: 0, z: 0 } });
+        s.x = m.position.x; s.y = m.position.y; s.z = m.position.z; s.yaw = m.rotation.y;
+        s.vel.x = o.dir.x * o.v; s.vel.z = o.dir.z * o.v;
+        out.push(s);
+      }
+    }
+    for (const [k, o] of this.ships) {
+      if (!o.shown || !o.mesh || !o.mesh.visible) continue;
+      const r = Math.hypot(o.len, o.wid) / 2 + 10;
+      if (Math.abs(o.disp.x - x) > r || Math.abs(o.disp.z - z) > r) continue;
+      let s = o.sol;
+      if (!s || s.len !== o.len || s.wid !== o.wid) {
+        s = o.sol = { id: 'fartyg:' + k, kind: 'ship', name: o.len > 25 ? 'ett fartyg' : 'en båt', len: o.len, wid: o.wid, boxes: shipBoxes(o), r, h: 60,
+          mass: Math.max(3000, 60 * o.len * o.wid * o.wid), solid: NOOP, vel: { x: 0, y: 0, z: 0 } };
+      }
+      s.x = o.disp.x; s.y = o.disp.y; s.z = o.disp.z; s.yaw = o.mesh.rotation.y;
+      const go = Date.now() < o.t0 + (o.maxDt || 180) * 1000 ? 1 : 0;      // gammalt läge: fartyget ritas stilla
+      s.vel.x = o.vx * go; s.vel.z = o.vz * go;
+      out.push(s);
+    }
     return out;
   }
 

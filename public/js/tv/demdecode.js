@@ -91,8 +91,9 @@ function roadWidth(code) {
 
 // Största tillåtna lutningsändring (per 20 m) och utjämningens halva fönster (m) per vägklass: stora vägar
 // är byggda mjuka, små följer marken mer. Är profilen ändå knölig (brus i höjddatan) breddas fönstret.
-const BEND = [0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.07, 1, 0.012, 1];
-const SMOOTH = [30, 26, 22, 18, 14, 12, 10, 8, 30, 8];
+// Järnvägen är jämnast av alla: stora radier och aldrig en knyck där en väg korsar.
+const BEND = [0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.07, 1, 0.005, 1];
+const SMOOTH = [30, 26, 22, 18, 14, 12, 10, 8, 60, 8];
 
 // Glidande medelvärde (±w punkter) två gånger. Utanför ändarna speglas profilen kring ändpunkten, så att
 // lutningen behålls ända ut (ett vanligt medelvärde ger ett hopp där två vägbitar möts i en backe).
@@ -109,6 +110,11 @@ function smoothProfile(src, out, P, w) {
     }
     for (let p = 0; p < P; p++) out[p] = (E[p + 2 * w + 1] - E[p]) / (2 * w + 1);
   }
+}
+
+// Flytta profilen dv i punkten p0, mjukt uttonat över n punkter åt varje håll
+function pull(hs, P, p0, dv, n) {
+  for (let p = Math.max(0, p0 - n + 1); p <= Math.min(P - 1, p0 + n - 1); p++) { const u = 1 - Math.abs(p - p0) / n; hs[p] += dv * u * u * (3 - 2 * u); }
 }
 
 // Vägbitar som bara möter en enda annan bit läggs ihop till en lång linje (kartan delar vägar vid varje
@@ -145,7 +151,9 @@ function joinRoads(roads) {
     pts.unshift(code);
     out.push(pts);
   }
-  return out.sort((a, b) => (a[0] & 15) - (b[0] & 15));
+  // Järnvägen först: vägarna rättar sig efter spåret där de korsas
+  const rank = (l) => ((l[0] & 15) === 8 ? -1 : l[0] & 15);
+  return out.sort((a, b) => rank(a) - rank(b));
 }
 
 export function flattenRoads(px, W, res, N, sizeM, roads, f, sx, sy) {
@@ -167,7 +175,7 @@ export function flattenRoads(px, W, res, N, sizeM, roads, f, sx, sy) {
     return 2 * hIn(ex, ey) - hIn(2 * ex - X, 2 * ey - Y);
   };
   const nodes = new Map();                       // korsningar: höjden från den största vägen gäller alla
-  const bridges = roads.filter((l) => l[0] & 0x200), profs = [];
+  const bridges = roads.filter((l) => l[0] & 0x200), profs = [], rails = [];
   roads = joinRoads(roads);
   // Per punkt: största vikten, och viktat medelvärde av vägarnas höjder (korsningar blandas mjukt).
   // Varje väg räknas en gång per punkt (med sin största vikt där).
@@ -226,7 +234,7 @@ export function flattenRoads(px, W, res, N, sizeM, roads, f, sx, sy) {
     let w = Math.round(SMOOTH[c] / 2 / 2);       // (två varv ger dubbla räckvidden)
     for (let tryN = 0; ; tryN++) {
       smoothProfile(raw, hs, P, w);
-      if (tryN === 2 || w >= P) break;
+      if (tryN === 2 || w >= P || (c === 8 && tryN)) break;
       let bend = 0;
       for (let p = 10; p + 10 < P; p++) {
         if (xs[p] < 0 || ys[p] < 0 || xs[p] > W || ys[p] > W) continue;
@@ -242,12 +250,27 @@ export function flattenRoads(px, W, res, N, sizeM, roads, f, sx, sy) {
       if (nh === undefined) continue;
       const dv = nh - hs[p0];
       if (Math.abs(dv) < 0.02 || Math.abs(dv) > 4) continue;
-      for (let p = Math.max(0, p0 - 19); p <= Math.min(P - 1, p0 + 19); p++) { const u = 1 - Math.abs(p - p0) / 20; hs[p] += dv * u * u * (3 - 2 * u); }
+      pull(hs, P, p0, dv, c === 8 ? 75 : 20);
+    }
+    // Plankorsningar: vägen går i spårets höjd (kartan har sällan en gemensam punkt för väg och spår)
+    if (c !== 8) for (const r of rails) for (let q = 0; q + 2 < vert.length; q += 2) {
+      const a0 = vert[q], a1 = vert[q + 2], ax = xs[a0], ay = ys[a0], ex = xs[a1] - ax, ey = ys[a1] - ay;
+      if (Math.max(ax, xs[a1]) < r.x0 || Math.min(ax, xs[a1]) > r.x1 || Math.max(ay, ys[a1]) < r.y0 || Math.min(ay, ys[a1]) > r.y1) continue;
+      for (let s = 0; s + 1 < r.vs.length; s++) {
+        const b0 = r.vs[s], b1 = r.vs[s + 1], bx = r.xs[b0], by = r.ys[b0], fx = r.xs[b1] - bx, fy = r.ys[b1] - by, D = ex * fy - ey * fx;
+        if (!D) continue;
+        const t = ((bx - ax) * fy - (by - ay) * fx) / D, u = ((bx - ax) * ey - (by - ay) * ex) / D;
+        if (t < 0 || t > 1 || u < 0 || u > 1) continue;
+        const p0 = Math.round(a0 + t * (a1 - a0)), dv = r.hs[Math.round(b0 + u * (b1 - b0))] - hs[p0];
+        if (Math.abs(dv) > 0.02 && Math.abs(dv) < 2.5) pull(hs, P, p0, dv, 20);
+      }
     }
     for (let q = 0; q < vert.length; q += 2) if (!nodes.has(vert[q + 1])) nodes.set(vert[q + 1], hs[vert[q]]);
     let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
     for (let p = 0; p < P; p++) { x0 = Math.min(x0, xs[p]); x1 = Math.max(x1, xs[p]); y0 = Math.min(y0, ys[p]); y1 = Math.max(y1, ys[p]); }
-    profs.push({ ri, xs, ys, hs, half, x0, x1, y0, y1 });
+    const pr = { ri, xs, ys, hs, half, x0, x1, y0, y1 };
+    profs.push(pr);
+    if (c === 8) { pr.vs = vert.filter((v, q) => !(q & 1)); rails.push(pr); }
   }
 
   // Vägportar: där en väg går i en djup skärning under en bro bestämmer vägen markhöjden (platt botten över hela

@@ -1249,7 +1249,7 @@ function cutLine(l, a, b) {
 const LANE_Z = 12, LANE_U = 16384;
 const laneJobs = new Map();
 function laneTile(lx, ly) {
-  const file = path.join(CACHE_DIR, 'lanes3', String(LANE_Z), String(lx), ly + '.json');
+  const file = path.join(CACHE_DIR, 'lanes4', String(LANE_Z), String(lx), ly + '.json');
   let p = laneJobs.get(file);
   if (p) return p;
   p = fs.promises.readFile(file).then((b) => { touch(file); return JSON.parse(b); }, async () => {
@@ -1259,7 +1259,11 @@ function laneTile(lx, ly) {
       const data = await overpassQueue(() => fetchLanes(lx, ly));
       await saveBuffer(file, Buffer.from(JSON.stringify(data)));
       return data;
-    } catch (e) { failed.set(file, Date.now()); throw e; }
+    } catch (e) {
+      failed.set(file, Date.now());
+      // Förra formatet (utan trafikljus) duger så länge
+      return fs.promises.readFile(file.replace('lanes4', 'lanes3')).then((b) => JSON.parse(b), () => { throw e; });
+    }
   }).finally(() => setTimeout(() => laneJobs.delete(file), 1000));
   laneJobs.set(file, p);
   return p;
@@ -1277,7 +1281,7 @@ async function fetchLanes(lx, ly) {
   const w = tile2lon(lx, LANE_Z) - m, e = tile2lon(lx + 1, LANE_Z) + m;
   // Vägar med filantal, hastighetsgräns eller uppgift om gatubelysning (samma anrop för alla tre)
   const bb = `(${s},${w},${n},${e})`;
-  const q = `[out:json][timeout:50];(way["highway"]["lanes"]${bb};way["highway"]["maxspeed"]${bb};way["highway"]["lit"]${bb};node["entrance"]${bb};);out tags geom qt;`;
+  const q = `[out:json][timeout:50];(way["highway"]["lanes"]${bb};way["highway"]["maxspeed"]${bb};way["highway"]["lit"]${bb};node["entrance"]${bb};node["highway"="traffic_signals"]${bb};node["railway"="level_crossing"]${bb};);out tags geom qt;`;
   // overpass-api.de ber att automatiska anrop inte görs mot den publika servern – den hoppas över här
   let json = null, lastErr = null;
   for (const endpoint of OVERPASS_URLS.filter((u) => !u.includes('overpass-api.de'))) {
@@ -1294,11 +1298,19 @@ async function fetchLanes(lx, ly) {
     } catch (e) { lastErr = e; }
   }
   if (!json) throw lastErr || new Error('Overpass svarade inte');
-  const out = [], ent = [];
+  const out = [], ent = [], sig = [];
   for (const el of json.elements || []) {
     const t = el.tags || {};
     if (el.type === 'node') {
       // Ingång: 1 = huvudingång, 2 = annan (trapphus m.m.); nöd- och serviceingångar hoppas över
+      const pt = () => [Math.round((lon2tx(el.lon, LANE_Z) - lx) * LANE_U), Math.round((lat2ty(el.lat, LANE_Z) - ly) * LANE_U)];
+      // Trafikljus (1), järnvägsövergång med bommar (2), med bara ljus (3), helt utan (4), okänt (5)
+      if (t.highway === 'traffic_signals') { sig.push([...pt(), 1]); continue; }
+      if (t.railway === 'level_crossing') {
+        const b = t['crossing:barrier'], l = t['crossing:light'];
+        sig.push([...pt(), b && b !== 'no' ? 2 : l === 'yes' ? 3 : b === 'no' || l === 'no' || t.crossing === 'uncontrolled' ? 4 : 5]);
+        continue;
+      }
       const e = t.entrance;
       if (!e || e === 'emergency' || e === 'service' || e === 'no') continue;
       ent.push([Math.round((lon2tx(el.lon, LANE_Z) - lx) * LANE_U), Math.round((lat2ty(el.lat, LANE_Z) - ly) * LANE_U), e === 'main' ? 1 : 2]);
@@ -1316,7 +1328,7 @@ async function fetchLanes(lx, ly) {
     }
     out.push(pts);
   }
-  return { w: out, e: ent };
+  return { w: out, e: ent, s: sig };
 }
 
 // Sätt filantal på OpenFreeMap-vägarna: varje delsträcka får filantalet från närmaste OSM-väg
@@ -1551,6 +1563,16 @@ async function handleEntrances(res, x, y) {
     const d = await laneTile(x, y);
     sendJson(res, 200, { e: d.e || [] }, 604800);
   } catch (e) { sendJson(res, 503, { error: 'kunde inte hämta ingångar' }); }
+}
+// Trafikljus och järnvägsövergångar (OSM) för en z12-ruta: { s: [[x, y, typ]] }, typ enligt fetchLanes.
+async function handleSignals(res, x, y) {
+  const n = 1 << LANE_Z;
+  if (x < 0 || y < 0 || x >= n || y >= n) return notFound(res);
+  try {
+    const d = await laneTile(x, y);
+    if (!d.s) throw new Error('gammalt format');
+    sendJson(res, 200, { s: d.s }, 604800);
+  } catch (e) { sendJson(res, 503, { error: 'kunde inte hämta trafikljus' }); }
 }
 async function handleRoads(res, x, y) {
   const n = 1 << BUILDING_Z;
@@ -2782,6 +2804,7 @@ const server = http.createServer(async (req, res) => {
   if ((m = p.match(/^\/tiles\/hiresm\/(\d)\/(\d+)\/(\d+)\/(\d+)\.jpg$/))) return handleMeta(res, +m[1], +m[2], +m[3], +m[4]);
   if ((m = p.match(/^\/api\/trad\/(\d+)\/(\d+)\.bin$/))) return handleTrees(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/vagar\/(\d+)\/(\d+)\.json$/))) return handleRoads(res, +m[1], +m[2]);
+  if ((m = p.match(/^\/api\/trafikljus\/(\d+)\/(\d+)\.json$/))) return handleSignals(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/ingangar\/(\d+)\/(\d+)\.json$/))) return handleEntrances(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/ljus\/(\d+)\/(\d+)\.json$/))) return handleLights(res, +m[1], +m[2]);
   if ((m = p.match(/^\/api\/skog\/(\d+)\/(\d+)\.json$/))) return handleWood(res, +m[1], +m[2]);

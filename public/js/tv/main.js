@@ -29,6 +29,7 @@ import { RoadSnap } from './roadsnap.js';
 import { Cockpit, aimHorizon } from './cockpit.js';
 import { Sound } from './sound.js';
 import { SpeedSigns } from './signs.js';
+import { LightSignals } from './lightsignals.js';
 import { ModHost } from './modhost.js';
 import { Craters } from './craters.js';
 
@@ -156,7 +157,7 @@ function setAutoLevel(L, now) {
   farLights.setQuality(autoM.far, autoM.keep);
   buildings.setDetail(autoM.bdetail);
   buildings.wallMat.userData.uFacade.value = autoM.facade ? 1 : 0;
-  buildings.signMat.visible = signs.group.visible = autoM.signs;
+  buildings.signMat.visible = signs.group.visible = signals.group.visible = autoM.signs;
   lights.group.visible = autoM.lamps;
   cloudQuality();
   terrain.matWater.visible = autoM.water;
@@ -296,7 +297,7 @@ const car = new Car();
 const heli = new Heli();
 const heliMesh = makeHeli();
 const planeMesh = makePlane();
-const carMesh = makeCar();
+const carMesh = makeCar(true);
 const blob = makeBlob([1, 1]);
 const boom = makeBoom();
 scene.add(planeMesh, carMesh, heliMesh, blob, boom);
@@ -353,6 +354,7 @@ const mpQ = new THREE.Quaternion(), mpE = new THREE.Euler(), mpV = new THREE.Vec
 const lights = new StreetLights(scene, terrain);
 const farLights = new FarLights(scene, terrain);
 const signs = new SpeedSigns(scene, terrain);
+const signals = new LightSignals(scene, terrain);        // trafikljus och järnvägsbommar
 const clouds = new Clouds(scene);
 clouds.setMode(settings.weather);
 const live = new LiveTraffic(scene, terrain);
@@ -384,7 +386,7 @@ function updateDayNight(now, p) {
       buildings.signMat.color.copy(c).lerp(new THREE.Color(1, 1, 1), 0.3);   // skyltarna är belysta
       trees.mat.color.copy(c);
       lights.poleMat.color.copy(c);
-      signs.setTint(c);
+      signs.setTint(c); signals.setTint(c);
       live.setTint(c);
       for (const m of vehicleMats) m.color.copy(c).lerp(new THREE.Color(1, 1, 1), 0.25);   // fordonet lite ljusare (egen lyse)
       mp.setTint(c);
@@ -393,7 +395,7 @@ function updateDayNight(now, p) {
   }
   lights.setRange(autoM.near); live.rangeMul = mp.rangeMul = autoM.near;
   if (autoM.lamps) lights.update(p, daynight.night, now);
-  if (autoM.signs) signs.update(p, now);
+  if (autoM.signs) { signs.update(p, now); signals.update(p, now, live); }
   // Billyktor: lyser upp marken framför bilen (i markens shader, headlight.js)
   const hl = vehicle === car && daynight.night > 0.4 && state === 'play';
   headlightUniforms.uHead.value = hl ? Math.min(1, (daynight.night - 0.4) / 0.3) : 0;
@@ -643,6 +645,8 @@ let solids = null;                                  // modd: solids(x, z) → fa
 const solidMap = { list: null, values() { return this.list; } };
 function collidePlayers(now) {
   solidMap.list = solids ? solids(vehicle.pos.x, vehicle.pos.z) : null;
+  const big = live.solids(vehicle.pos.x, vehicle.pos.z);      // riktiga tåg och fartyg
+  if (big.length) solidMap.list = solidMap.list ? solidMap.list.concat(big) : big;
   if (solidMap.list && !solidMap.list.length) solidMap.list = null;
   if (!mp.others.size && !solidMap.list) return;
   const isCar = vehicle === car;
@@ -689,7 +693,7 @@ function rebase() {
   craters.shift(dx, dz);
   buildings.shift(dx, dz);
   trees.shift(dx, dz); farForest.shift(dx, dz);
-  lights.shift(dx, dz); farLights.shift(dx, dz); signs.shift(dx, dz);
+  lights.shift(dx, dz); farLights.shift(dx, dz); signs.shift(dx, dz); signals.shift(dx, dz);
   mp.shift(dx, dz);
   for (const b of booms) { b.position.x -= dx; b.position.z -= dz; }
   modHost.emit('rebase', dx, dz);
@@ -1162,7 +1166,7 @@ function onGps(m) {
   // Första punkten eller långt bort (> 3 km): flytta världen dit och ladda om marken där
   if (!prev || Math.hypot(w.x - car.pos.x, w.z - car.pos.z) > 3000) {
     geo.setOrigin(m.lat, m.lon);
-    terrain.clear(); buildings.clear(); trees.clear(); farForest.clear(); lights.clear(); farLights.clear(); signs.clear(); roadSnap.clear();
+    terrain.clear(); buildings.clear(); trees.clear(); farForest.clear(); lights.clear(); farLights.clear(); signs.clear(); signals.clear(); roadSnap.clear();
     spawnPos.set(0, 0, 0);
     car.pos.set(0, 0, 0);
     state = 'loading';
@@ -1214,7 +1218,7 @@ function gpsStep(dt) {
   const fx = -Math.sin(car.heading), fz = -Math.cos(car.heading);
   const ga = terrain.heightAt(car.pos.x + fx * 2, car.pos.z + fz * 2), gb = terrain.heightAt(car.pos.x - fx * 2, car.pos.z - fz * 2);
   car.pitch = ga != null && gb != null ? Math.atan2(ga - gb, 4) : 0;
-  car.roll = 0;
+  car.roll = 0; car.heave = 0; car.gPitch = car.pitch; car.gRoll = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,6 +1253,7 @@ function nextTrain() {
 }
 
 function trainStep(dt) {
+  car.heave = 0; car.gPitch = car.pitch; car.gRoll = car.roll;
   car.airborne = false; car.sliding = 0; car.slip = 0; car.vy = 0; car.roll = 0;
   let o = ride.key && live.trains.get(ride.key);
   if (!o) {
@@ -1264,7 +1269,7 @@ function trainStep(dt) {
   if (Math.hypot(x - car.pos.x, z - car.pos.z) > 3000) {
     const ll = geo.toLatLon(x, z);
     geo.setOrigin(ll.lat, ll.lon);
-    terrain.clear(); buildings.clear(); trees.clear(); farForest.clear(); lights.clear(); farLights.clear(); signs.clear(); roadSnap.clear();
+    terrain.clear(); buildings.clear(); trees.clear(); farForest.clear(); lights.clear(); farLights.clear(); signs.clear(); signals.clear(); roadSnap.clear();
     spawnPos.set(0, 0, 0); car.pos.set(0, 0, 0);
     state = 'loading';
     showMsg('', 'Laddar terräng vid tåget…');
@@ -1430,7 +1435,7 @@ function updateCamera(dt) {
     } else if (camMode === 2) {
       // Förarplatsen: lite till vänster om mitten (rattens plats i interiörbilden)
       const sx = -Math.sin(car.heading), sz = -Math.cos(car.heading), side = cockpit.has('car') ? 0.35 : 0;
-      camera.position.set(car.pos.x + sx * 0.3 + sz * side, car.pos.y + 1.25, car.pos.z + sz * 0.3 - sx * side);
+      camera.position.set(car.pos.x + sx * 0.3 + sz * side, car.pos.y + 1.25 + car.heave, car.pos.z + sz * 0.3 - sx * side);
       camera.rotation.set(car.pitch, car.heading, car.roll, 'YXZ');
     } else {
       const dist = camMode === 0 ? 8.5 : 20, hgt = camMode === 0 ? 3.2 : 8;
@@ -1565,7 +1570,15 @@ function frame(now) {
     planeMesh.userData.prop.rotation.z += dt * (12 + 60 * plane.throttle);   // propellern snurrar efter gasen
   } else {
     carMesh.position.copy(car.pos);
+    carMesh.position.y += car.heave;
     carMesh.rotation.set(car.pitch, car.heading, car.roll, 'YXZ');
+    // Hjulen står kvar på marken medan karossen fjädrar; framhjulen svänger
+    for (const w of carMesh.userData.wheels) {
+      const { x, z } = w.position;
+      const dy = -car.heave - z * (car.gPitch - car.pitch) + x * (car.gRoll - car.roll);
+      w.position.y = 0.313 + Math.max(-0.17, Math.min(0.17, dy));
+      w.rotation.set(-car.wheelSpin, z < 0 ? -car.steerA : 0, 0);
+    }
   }
   // "Skugga" under fordonet
   blob.visible = gh != null && agl < 80 && state === 'play';
@@ -1839,4 +1852,4 @@ connect();
 updatePair();
 raf(frame);
 // För felsökning i webbläsarens konsol
-window.game = { modHost, roadSnap, craters, gps, onGps, auto, setSetting, renderer, scene, camera, terrain, buildings, trees, lights, farLights, signs, clouds, live, daynight, mp, voice, sound, cockpit, pcoll, trail, plane, car, heli, settings, remote, get state() { return state; }, get fps() { return fps; } };
+window.game = { modHost, roadSnap, craters, gps, onGps, auto, setSetting, renderer, scene, camera, terrain, buildings, trees, lights, farLights, signs, signals, clouds, live, daynight, mp, voice, sound, cockpit, pcoll, trail, plane, car, heli, settings, remote, get state() { return state; }, get fps() { return fps; } };

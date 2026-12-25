@@ -1,5 +1,6 @@
 /*
- * collide.js – Krockar mellan spelare, och med parkerade fordon (game.setSolids, modden fordon).
+ * collide.js – Krockar mellan spelare, med parkerade fordon (game.setSolids, modden fordon)
+ * och med riktiga tåg och fartyg (live.solids).
  *
  * Varje TV räknar bara på sitt eget fordon: den andra spelarens läge (senaste paketet + farten sedan
  * dess) jämförs med det egna. Den andra spelarens TV ser samma krock och räknar på sitt fordon, så båda
@@ -53,6 +54,7 @@ export class PlayerCollisions {
   // self: { kind, pos, vel {x,y,z} (läses och ändras), yaw (= rotation.y) }
   // Returnerar null, 'hit' eller 'crash'.
   // others: spelarna (multiplayer.js) eller fasta fordon { solid, id, name, x, y, z, yaw, vel }. Ett fast fordon
+  // (eller tåg/fartyg: egna lådor i boxes, r = hur långt bort de når, h = höjd)
   // har ingen egen TV som räknar: då görs hela isärtrycket här, och solid(dvx, dvz, snurr) får stöten.
   step(self, others, now) {
     if (now < this.grace) return null;
@@ -66,7 +68,8 @@ export class PlayerCollisions {
       const age = Math.min(0.5, (now - p.t) / 1000);
       const ox = p.solid ? p.x : (p.X - geo.X0) * geo.M + p.vel.x * age, oy = p.solid ? p.y : p.alt + p.vel.y * age, oz = p.solid ? p.z : (p.Y - geo.Y0) * geo.M + p.vel.z * age;
       const dx = self.pos.x - ox, dy = self.pos.y - oy, dz = self.pos.z - oz;
-      if (dx * dx + dz * dz > (kind === 'jet' ? 2500 : 625) || Math.abs(dy) > 8) continue;            // långt ifrån: snabbt ut
+      const R = p.r || (kind === 'jet' ? 50 : 25);
+      if (dx * dx + dz * dz > R * R || Math.abs(dy) > (p.h || 8)) continue;            // långt ifrån: snabbt ut
 
       // Kurs (rotation.y) för båda: egen från fordonet, den andras ur kvaternionen (framåt är −z)
       if (!p.solid) _f.set(0, 0, -1).applyQuaternion(p.q);
@@ -76,10 +79,12 @@ export class PlayerCollisions {
       const axes = [[afx, afz], [arx, arz], [bfx, bfz], [brx, brz]];
       // Djupaste överlappet bland alla lådpar
       let nx = 0, ny = 0, nz = 0, pen = 0, rx = 0, rz = 0;
-      for (const A of BOXES[self.kind]) for (const B of BOXES[kind]) {
+      for (const A of BOXES[self.kind]) for (const B of p.boxes || BOXES[kind]) {
         const ay0 = self.pos.y + A[3], ay1 = self.pos.y + A[4], by0 = oy + B[3], by1 = oy + B[4];
         const oyv = Math.min(ay1, by1) - Math.max(ay0, by0);
         if (oyv <= 0) continue;
+        // Bil på en bro strax ovanför ett tåg eller fartyg: ingen krock
+        if (p.boxes && self.kind === 'car' && ay0 > by1 - 1) continue;
         const acx = self.pos.x + afx * -A[2], acz = self.pos.z + afz * -A[2];        // lådans mitt (z framåt = −)
         const bcx = ox + bfx * -B[2], bcz = oz + bfz * -B[2];
         const ex = acx - bcx, ez = acz - bcz;
@@ -94,7 +99,7 @@ export class PlayerCollisions {
         }
         if (!o) continue;
         // Uppifrån/underifrån om höjdöverlappet är minst (inte bil mot bil)
-        const vert = oyv < o && !(self.kind === 'car' && kind === 'car');
+        const vert = oyv < o && !(self.kind === 'car' && (kind === 'car' || p.boxes));
         const pp = vert ? oyv : o;
         if (pp <= pen) continue;
         pen = pp;
@@ -117,7 +122,7 @@ export class PlayerCollisions {
       const vn = (self.vel.x - p.vel.x) * nx + (self.vel.y - p.vel.y) * ny + (self.vel.z - p.vel.z) * nz;
       if (vn >= 0 || now - (this.lastHit.get(p.id) || 0) < COOLDOWN) continue;
       this.lastHit.set(p.id, now);
-      const m1 = MASS[self.kind], m2 = p.fixed ? 1e7 : MASS[kind];
+      const m1 = MASS[self.kind], m2 = p.fixed ? 1e7 : p.mass || MASS[kind];
       const dv = -(1 + E) * vn * m2 / (m1 + m2);        // fartändring för det egna fordonet
       if (!carVert) { self.vel.x += dv * nx; self.vel.y += dv * ny; self.vel.z += dv * nz; }
       // Lite friktion längs krockytan

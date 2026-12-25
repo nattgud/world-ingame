@@ -14,7 +14,7 @@ import { geo, EARTH_C } from './geo.js';
 import { work } from './work.js';
 import { decodeTerrarium } from './demdecode.js';
 import { addHeadlight } from './headlight.js';
-import { buildRoadGeometry, groupDrop, sampleTri, bridgeDeckAt, bridgeHalfWidth, deckEdge, crossBridges, drawsRoad, railCuts, roadWidth, bridgeGroups, groupDeckAt, deckHeightAt } from './roadmesh.js';
+import { buildRoadGeometry, groupDrop, sampleTri, bridgeDeckAt, bridgeHalfWidth, deckEdge, crossBridges, footTouch, drawsRoad, railCuts, roadWidth, bridgeGroups, groupDeckAt, deckHeightAt } from './roadmesh.js';
 const smooth01 = (t) => t * t * (3 - 2 * t);
 // Fri höjd (m) från marken till körbanan på en bro över en väg (per vägklass), och största lutning på
 // rampen upp dit. 0 motorväg … 6 skogsbilväg, 7 gång/cykel, 8 järnväg, 9 infart.
@@ -1576,6 +1576,7 @@ export class Terrain {
   // Brons ändar: markens höjd där (ändarna ligger en bit in i marken). Däcket går rakt mellan dem – samma
   // för ritningen och fysiken. b: en bro ur bridgeList, (ox, oz): rutans hörn i världen.
   bridgeRamps(b, ox, oz) {
+    if (b.fixed) return { gA: null, gB: null };       // gångbro med egna höjder (footLift)
     const n = b.x.length;
     // Den ursprungliga marken (sänkningen under når aldrig ändarna); saknas finaste höjddatan byggs chunken om
     const g = (i) => this.origHeight(ox + b.x[i], oz + b.z[i]);
@@ -1880,7 +1881,7 @@ export class Terrain {
         Math.hypot(c.x[0] + offx - b.x[0], c.z[0] + offz - b.z[0]) < 3 &&
         Math.hypot(c.x[c.x.length - 1] + offx - b.x[n - 1], c.z[c.z.length - 1] + offz - b.z[n - 1]) < 3);
       if (!src) continue;
-      b.hA = src.hA; b.hB = src.hB; b.bumps = src.bumps; b.cut = src.cut; b.attA = src.attA; b.attB = src.attB;
+      b.hA = src.hA; b.hB = src.hB; b.bumps = src.bumps; b.cut = src.cut; b.attA = src.attA; b.attB = src.attB; b.fixed = src.fixed;
       yield;
     }
     // En bro vars båda ändar ligger på en längre bro (samma bro i flera OSM-bitar, t.ex. Ölandsbron) tas
@@ -2016,6 +2017,10 @@ export class Terrain {
       return { e: (s + BRIDGE_IN) / sc, ux, uz, h };   // änden en bit in i marken: ingen glipa
     };
     const A = end(0, 1), B = end(n - 1, n - 2);
+    // Gångbro som fortsätter i en annan gångbro (ramp, trappa): ingen förlängning där
+    const jA = foot && this.footJoint(X(0), Z(0), A.ux, A.uz), jB = foot && this.footJoint(X(n - 1), Z(n - 1), B.ux, B.uz);
+    if (jA) A.e = 0;
+    if (jB) B.e = 0;
     if (!A || !B) { this._deckCoarse = prev || this._deckCoarse; return null; }
     // Ingen svacka under bron och bara gång-/cykelvägar under: vägen går i markhöjd
     // över en tunnel (en cykeltunnel under en rondell) – ingen bro, vägen ritas som vanligt
@@ -2044,8 +2049,10 @@ export class Terrain {
     // vid landfästet, inte under bron)
     const X0 = ox + l[1] * sc, Z0 = oz + l[2] * sc, X1 = ox + l[m - 2] * sc, Z1 = oz + l[m - 1] * sc;
     let U = this.underRoads(l2, ox, oz, sc, X0, Z0, X1, Z1);
-    // Ingen förlängning längre: däcket är rakt och vägen under sänks i stället (levelUnder)
-    for (let round = 0; round < 0 && U.list.length; round++) {
+    // Ingen förlängning längre: däcket är rakt och vägen under sänks i stället (levelUnder). Utom för gångbroar:
+    // de går upp med trappor över vägen eller spåret (lyftet görs i footLift i roadmesh.js)
+    if (foot) U.list = U.list.filter((u) => u.road);
+    for (let round = 0; round < (foot ? 1 : 0) && U.list.length; round++) {
       let needA = 0, needB = 0;
       for (const u of U.list) {
         const a = u.h - (hA + (hB - hA) * u.s / (U.len || 1));
@@ -2054,7 +2061,9 @@ export class Terrain {
         needA = Math.max(needA, W - (u.s - u.plat - 3));
         needB = Math.max(needB, W - (U.len - u.s - u.plat - 3));
       }
-      if (foot || (needA < 2 && needB < 2)) break;
+      if (jA) needA = 0;
+      if (jB) needB = 0;
+      if (needA < 2 && needB < 2) break;
       // Banken går ut tills rampen (med genomsnittlig lutning slope · 2/π) möter marken
       const avg = slope * 2 / Math.PI, list = U.list, L0 = U.len;
       const meets = (fromA) => (x, z, d) => {
@@ -2292,6 +2301,18 @@ export class Terrain {
       }
     }
     return { len, list };
+  }
+
+  // Sitter gångbrons ände (riktning ut: ux, uz) ihop med en annan gångbro?
+  footJoint(x, z, ux, uz) {
+    const t = geo.worldToTile(14, x, z), r = this.roadData.get(t.tx + '/' + t.ty);
+    if (!r) return false;
+    const o = geo.tileOrigin(14, t.tx, t.ty), px = x - o.x, pz = z - o.z;
+    for (const { l, Q, x0, z0, x1, z1 } of this.bridgePts(r)) {
+      if ((l[0] & 15) !== 7 || px < x0 - 2 || px > x1 + 2 || pz < z0 - 2 || pz > z1 + 2) continue;
+      if (footTouch(Q.length, (i) => Q[i][0], (i) => Q[i][1], px, pz, ux, uz)) return true;
+    }
+    return false;
   }
 
   // Förläng bron l (end 0 = början, 1 = slutet) dist meter längs vägen som ansluter där (rakt fram om
@@ -2710,7 +2731,7 @@ export class Terrain {
       }
       return out;
     };
-    const br = segs((c) => (c & 0x200) !== 0);
+    const br = segs((c) => (c & 0x200) !== 0 && (c & 15) !== 7);      // gångbroar går över i stället: marken rörs inte
     // (inga egna broar: grannrutornas kan ändå ge U-botten här)
     const un = segs((c) => !(c & 0x200) && UNDER_CLEAR[c & 15] != null);
     let changed = false;
@@ -2803,7 +2824,7 @@ export class Terrain {
       if (!rr) continue;
       const oo = geo.tileOrigin(14, tx, ty);
       for (const l of rr) {
-        if (!(l[0] & 0x200)) continue;
+        if (!(l[0] & 0x200) || (l[0] & 15) === 7) continue;
         yield;
         const X = this.bridgeExt(l, oo.x, oo.z, sc);
         if (!X || !X.l || X.flat) continue;
