@@ -51,7 +51,10 @@ const OVERHANG = 0.3, MIN_SLIM = 0.6, MIN_H = 4, ROAD_CELL = 16, ROAD_LOOK = 16;
 // De yttersta 35 m av varje tunnel (u: meter per z14-enhet)
 function mouths(tun, u) {
   const out = [];
-  for (const l of tun) for (const rev of [0, 1]) {
+  for (const T of tun) if (T.a && T.a.length) out.push([T.l[0], T.l[1], T.l[2], ...T.a]);
+  for (const T of tun) if (T.b && T.b.length) out.push([T.l[0], ...T.l.slice(-2), ...T.b]);
+  for (const { l, a, b } of tun) for (const rev of [0, 1]) {
+    if (!(rev ? b : a)) continue;                                 // ingen mynning: fortsätter i en annan tunnel
     const o = [l[0]], n = (l.length - 1) >> 1;
     let L = 0;
     for (let k = 0; k < n; k++) {

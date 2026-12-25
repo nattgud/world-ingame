@@ -98,6 +98,7 @@ export class Terrain {
     this.matBridge = new THREE.MeshBasicMaterial({ vertexColors: true });
     addHeadlight(this.matColor, 'ground'); addHeadlight(this.matRoad, 'cut'); addHeadlight(this.matMark, 'cut'); addHeadlight(this.matBridge);
     this.waterData = new Map(); // z14-vägruta "x/y" -> vattenytor från OSM (följer med vägrutan)
+    this.passData = new Map();     // z14-vägruta -> korta vägportar (tunnels.js: öppning i husen över)
     this.tunnelData = new Map();   // z14-vägruta "x/y" -> tunnlarna (tunnels.js)
     this.roadData = new Map();  // z14-vägruta "x/y" -> vägar (när de laddats)
     this.bridgeCache = new Map();   // z14-vägruta -> { t, list } (broarnas däck för fysiken)
@@ -2418,6 +2419,8 @@ export class Terrain {
     if (tf != null) return tf;
     let g = this.heightAt(x, z);
     if (g == null) return null;
+    const cut = this.tunnels ? this.tunnels.openAt(x, z, g) : null;      // framför en mynning, eller taket på röret
+    if (cut != null) g = cut;
     const b = this.bridgeAt(x, z, y);
     if (b != null && b > g) return b;
     if (this.craterFloor) g = this.craterFloor(x, z, y, g);   // bortsprängt (craters.js)
@@ -2890,7 +2893,8 @@ export class Terrain {
     const k = rx + '/' + ry;
     let p = this.roadCache.get(k);
     if (!p) {
-      p = fetch('api/vagar/' + k + '.json?v=11').then((r) => (r.ok ? r.json() : null)).then((j) => {
+      p = fetch('api/vagar/' + k + '.json?v=12').then((r) => (r.ok ? r.json() : null)).then((j) => {
+        if (j) { this.passData.set(k, j.g || null); if (this.passData.size > 800) this.passData.delete(this.passData.keys().next().value); }
         if (j && j.t) { this.tunnelData.set(k, j.t); if (this.tunnelData.size > 800) this.tunnelData.delete(this.tunnelData.keys().next().value); }
         if (j && j.w) { this.waterData.set(k, j.w); if (this.waterData.size > 800) this.waterData.delete(this.waterData.keys().next().value); }
         // Filantalet hann inte hämtas: använd vägarna nu, men hämta om dem om en stund

@@ -232,7 +232,7 @@ export class Buildings {
     t = { tx, ty, state: 'loading', list: [], grid: new Map(), retryAt: 0 };
     this.tiles.set(key, t);
     this.loading++;
-    fetch('api/byggnader/' + tx + '/' + ty + '.json?v=9')
+    fetch('api/byggnader/' + tx + '/' + ty + '.json?v=10')
       .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(async (j) => {
         if (this.tiles.get(key) !== t) return;

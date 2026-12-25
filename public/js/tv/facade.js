@@ -12,6 +12,7 @@
  * - Skyltar (namn från OpenStreetMap via OpenFreeMap) ritas i en egen atlas som fylls efter behov.
  */
 import * as THREE from '../../lib/three/three.module.js';
+import { tunnelUniforms, TUNNEL_DECL, tunnelDiscard } from './headlight.js';
 
 // Fönstertyper (atlasruta = typ − 1) och dörrar
 export const W = { FLATS: 1, HOUSE: 2, OFFICE: 3, CIVIC: 4, INDUSTRY: 5, SHOP: 6, CHURCH: 7, MODERN: 8,
@@ -227,13 +228,15 @@ export function facadeMaterial(aniso) {
   mat.userData.uNight = { value: 0 };
   mat.userData.uFacade = { value: 1 };            // 0 = släta väggar (inga fönster/dörrar): billigare på svaga enheter
   mat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, tunnelUniforms);
     sh.uniforms.uNight = mat.userData.uNight;
     sh.uniforms.uFacade = mat.userData.uFacade;
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\nattribute vec2 wt;\nvarying vec2 vWt;\nvarying vec3 vWp;')
       .replace('#include <fog_vertex>', '#include <fog_vertex>\nvWt = wt;\nvWp = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform float uNight;\nuniform float uFacade;\nvarying vec2 vWt;\nvarying vec3 vWp;')
+      .replace('#include <common>', '#include <common>\nuniform float uNight;\nuniform float uFacade;\nvarying vec2 vWt;\nvarying vec3 vWp;' + TUNNEL_DECL)
+      .replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\n' + tunnelDiscard('vWp', 'min(abs(b.w), 5.0)'))
       .replace('#include <map_fragment>', `
         float wType = floor(vWt.x + 0.5);
         vec4 wTex = vec4(1.0);

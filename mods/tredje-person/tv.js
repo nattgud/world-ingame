@@ -918,7 +918,7 @@ export default function (game) {
     // Kameran får inte hamna under marken eller inne i ett hus: korta avståndet
     for (let t = 0.5; t <= D; t += 0.4) {
       const x = hx - dx * t, y = hy - dy * t, z = hz - dz * t;
-      const g = terrain.heightAt(x, z), b = game.world && game.world.buildingAt ? game.world.buildingAt(x, z, y) : null;
+      const g = terrain.surfaceAt ? terrain.surfaceAt(x, z, y) : terrain.heightAt(x, z), b = game.world && game.world.buildingAt ? game.world.buildingAt(x, z, y) : null;
       if ((g != null && y < g + 0.3) || (b != null && y < b)) { D = Math.max(0.4, t - 0.4); break; }
     }
     camera.position.set(hx - dx * D, hy - dy * D, hz - dz * D);

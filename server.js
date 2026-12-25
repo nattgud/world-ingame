@@ -576,7 +576,7 @@ const OVERPASS_URLS = (process.env.OVERPASS_URLS || [
 async function handleBuildings(res, x, y) {
   const n = 1 << BUILDING_Z;
   if (x < 0 || y < 0 || x >= n || y >= n) return notFound(res);
-  const file = path.join(CACHE_DIR, 'buildings9', String(BUILDING_Z), String(x), y + '.json');
+  const file = path.join(CACHE_DIR, 'buildings10', String(BUILDING_Z), String(x), y + '.json');
   try {
     const data = await fs.promises.readFile(file);
     touch(file);
@@ -793,18 +793,37 @@ function ofmTile(x, y) {
   return p;
 }
 
+// Innergårdar: varje hål fogas in i husets kontur med ett snitt där de är närmast varandra, så att huset
+// fortfarande är en enda polygon (väggar, tak och krockar hos TV:n fungerar som vanligt). b = [höjd, x, y, …]
+function cutYards(b, holes) {
+  for (const q of holes.sort((p, r) => r.length - p.length).slice(0, 12)) {
+    let bd = Infinity, bi = 1, bj = 0;
+    for (let i = 1; i < b.length; i += 2) for (let j = 0; j < q.length; j += 2) {
+      const d = (b[i] - q[j]) ** 2 + (b[i + 1] - q[j + 1]) ** 2;
+      if (d < bd) { bd = d; bi = i; bj = j; }
+    }
+    b.splice(bi + 2, 0, ...q.slice(bj), ...q.slice(0, bj), q[bj], q[bj + 1], b[bi], b[bi + 1]);
+  }
+}
 async function fetchBuildingsOFM(x, y, file) {
   const buf = await ofmTile(x, y);
   const layer = decodeMvt(buf, 'building');
-  const out = [], real = new Set(), info = new Map();     // real = verklig höjd (inte gissad), info = färger/takform
+  const out = [], real = new Set(), info = new Map(), yards = new Map();     // real = verklig höjd (inte gissad), info = färger/takform
   if (layer) {
     const sc = 4096 / layer.extent;
     for (const f of layer.features) {
       if (f.type !== 3 || f.props.hide_3d) continue;          // bara polygoner; hide_3d = ritas via sina delar
       // render_height = 5 är schemats standardvärde när OSM saknar höjd → gissa från grundytan
       const rh = +f.props.render_height || 5;
+      let outer = null;
       for (const ring of f.rings) {
-        if (ring.area <= 0 || ring.pts.length < 6) continue;   // hål (negativ area) hoppas över
+        if (ring.pts.length < 6) continue;
+        if (ring.area <= 0) {                                    // hål: innergården i huset före (skärs in sist)
+          const q = ring.pts.map((v) => Math.round(v * sc));
+          if (outer && ringArea(q, y) >= 40) { const L = yards.get(outer); if (L) L.push(q); else yards.set(outer, [q]); }
+          continue;
+        }
+        outer = null;
         // Byggnader nära kanten finns i flera tiles (buffert) – behåll den bara i tilen där mitten ligger
         let cx = 0, cy = 0; const n = ring.pts.length / 2;
         for (let i = 0; i < n; i++) { cx += ring.pts[i * 2]; cy += ring.pts[i * 2 + 1]; }
@@ -817,7 +836,7 @@ async function fetchBuildingsOFM(x, y, file) {
         if (rh !== 5) real.add(pts);
         const col = cssHex(f.props.colour);
         if (col) info.set(pts, ['', col]);
-        out.push(pts);
+        out.push(pts); outer = pts;
       }
     }
   }
@@ -854,6 +873,7 @@ async function fetchBuildingsOFM(x, y, file) {
   const u = landuseOf(out, decodeMvt(buf, 'landuse')).map((c, i) => (real.has(out[i]) ? (c === '-' ? '_' : c.toUpperCase()) : c)).join('');
   const xs = [];
   out.forEach((b, i) => { const e = info.get(b); if (e) xs.push([i, ...e]); });
+  for (const b of out) if (yards.has(b)) cutYards(b, yards.get(b));
   const body = Buffer.from(JSON.stringify(Object.assign({ b: out, u }, types.length ? { t: types } : {}, pois.length ? { p: pois } : {}, xs.length ? { x: xs } : {})));
   return ov ? saveBuffer(file, body) : body;
 }
@@ -1169,7 +1189,67 @@ const ROAD_CLASS = { motorway: 0, trunk: 1, primary: 2, secondary: 3, tertiary: 
 async function fetchRoadsOFM(x, y) {
   const own = await parseRoadsOFM(x, y), out = await joinBridges(own, x, y);
   // Tunnlarna (t i svaret): hela från mynning till mynning, även genom flera rutor
-  if (own.tun && own.tun.length) out.tun = await joinBridges(own.tun, x, y, async (a, b) => (await parseRoadsOFM(a, b)).tun || [], 14);
+  if (own.tun && own.tun.length) {
+    const L = await joinBridges(own.tun, x, y, async (a, b) => (await parseRoadsOFM(a, b)).tun || [], 14);
+    out.tun = [];
+    for (const l of L) out.tun.push({ l, a: await tunnelEnd(l, x, y, 1), b: await tunnelEnd(l, x, y, l.length - 2) });
+  }
+  out.pass = own.pass;
+  return out;
+}
+
+// Tunnelns ände vid index e i linjen l: 0 = den fortsätter i en annan tunnel (ingen mynning), annars vägen
+// de närmaste 25 metrarna utanför mynningen, från den och utåt ([] = ingen väg hittad)
+const tunKind = (l) => { const c = l[0] & 15; return c === 8 ? 2 : c === 7 || c === 9 ? 1 : 0; };
+function lineDist(l, px, py) {
+  let best = Infinity;
+  for (let i = 1; i + 3 < l.length; i += 2) {
+    const dx = l[i + 2] - l[i], dy = l[i + 3] - l[i + 1], q = dx * dx + dy * dy, t = q ? Math.max(0, Math.min(1, ((px - l[i]) * dx + (py - l[i + 1]) * dy) / q)) : 0;
+    best = Math.min(best, Math.hypot(l[i] + dx * t - px, l[i + 1] + dy * t - py));
+  }
+  return best;
+}
+async function tunnelEnd(l, x, y, e) {
+  const ox = Math.floor(l[e] / 4096), oy = Math.floor(l[e + 1] / 4096), upm = 4096 / (40075016.686 * Math.cos(tile2lat(y + 0.5, BUILDING_Z) * Math.PI / 180) / (1 << BUILDING_Z));
+  let R;
+  try { R = await parseRoadsOFM(x + ox, y + oy); } catch (err) { return []; }
+  const L = [l[0]];                                              // tunneln i den rutans koordinater
+  for (let i = 1; i < l.length; i += 2) L.push(l[i] - ox * 4096, l[i + 1] - oy * 4096);
+  let px = L[e], py = L[e + 1];
+  const kind = tunKind(l), q = e === 1 ? 3 : e - 2;
+  for (const t of R.tun || []) {
+    if (tunKind(t) !== kind || lineDist(t, px, py) > 3 * upm) continue;
+    // Samma tunnel (hela biten ligger på vår linje)? Annars möter den en annan
+    let off = 0;
+    for (let i = 1; i < t.length; i += 2) if (t[i] >= 0 && t[i] <= 4096 && t[i + 1] >= 0 && t[i + 1] <= 4096) off = Math.max(off, lineDist(L, t[i], t[i + 1]));
+    if (off > 3 * upm) return 0;
+  }
+  let ux = px - L[q], uy = py - L[q + 1], left = 25 * upm;
+  const out = [], used = new Set();
+  for (let step = 0; step < 4 && left > 0.5; step++) {
+    let best = null, bs = 0.3;
+    const un = Math.hypot(ux, uy) || 1;
+    for (const r of R) {
+      if (used.has(r) || tunKind(r) !== kind && !(kind < 2 && tunKind(r) < 2)) continue;
+      const n = r.length;
+      for (const rev of [0, 1]) {
+        const i = rev ? n - 2 : 1, j = rev ? n - 4 : 3;
+        if (Math.hypot(r[i] - px, r[i + 1] - py) > 2.5 * upm) continue;
+        const vx = r[j] - r[i], vy = r[j + 1] - r[i + 1], c = (vx * ux + vy * uy) / un / (Math.hypot(vx, vy) || 1) + (tunKind(r) === kind ? 0.2 : 0);
+        if (c > bs) { bs = c; best = [r, rev]; }
+      }
+    }
+    if (!best) break;
+    const [r, rev] = best, n = (r.length - 1) >> 1;
+    used.add(r);
+    for (let k = 1; k < n && left > 0.5; k++) {
+      const i = 1 + (rev ? n - 1 - k : k) * 2, dx = r[i] - px, dy = r[i + 1] - py, d = Math.hypot(dx, dy);
+      if (d < 0.5) continue;
+      const f = Math.min(1, left / d);
+      px += dx * f; py += dy * f; left -= d * f; ux = dx; uy = dy;
+      out.push(Math.round((px + ox * 4096) * 10) / 10, Math.round((py + oy * 4096) * 10) / 10);
+    }
+  }
   return out;
 }
 
@@ -1192,7 +1272,9 @@ async function parseRoadsOFM(x, y) {
         if (line.pts.length < 4) continue;
         // layer (OSM): vilken bro som går överst där broar korsar varandra (0–7, bara för broar)
         const ly = br ? Math.max(0, Math.min(7, Math.round(+pr.layer || 0))) : 0;
-        const pts = [c | ow << 8 | br << 9 | ly << 10];
+        // (tunnlar: hur djupt ner, 1 = strax under marken)
+        const deep = pr.brunnel === 'tunnel' ? Math.max(1, Math.min(7, Math.round(-pr.layer || 1))) : 0;
+        const pts = [c | ow << 8 | br << 9 | (ly || deep) << 10];
         for (let i = 0; i < line.pts.length; i++) pts.push(Math.round(line.pts[i] * sc));
         if (pr.brunnel === 'tunnel') tun.push(pts); else out.push(pts);
       }
@@ -1209,17 +1291,29 @@ function bridgeOverTunnels(out, tun, y) {
   if (!tun.length) return out;
   const upm = 4096 / (40075016.686 * Math.cos(tile2lat(y + 0.5, BUILDING_Z) * Math.PI / 180) / (1 << BUILDING_Z));   // enheter per meter
   const len = (l) => { let s = 0; for (let i = 1; i + 3 < l.length; i += 2) s += Math.hypot(l[i + 2] - l[i], l[i + 3] - l[i + 1]); return s; };
-  // (en bit som fortsätter utanför rutan är inte kort)
+  // Bitar som hänger ihop (OSM delar en tunnel där namn, filer m.m. byts) räknas som en tunnel
   const outside = (t) => [1, t.length - 2].some((i) => t[i] < 0 || t[i] > 4096 || t[i + 1] < 0 || t[i + 1] > 4096);
-  const short = tun.filter((t) => len(t) < 120 * upm && ((t[0] & 15) === 7 || (t[0] & 15) === 9 || !outside(t)));
+  const comp = tun.map((t, i) => i), root = (i) => { while (comp[i] !== i) i = comp[i]; return i; };
+  tun.forEach((t, i) => tun.forEach((u, j) => {
+    if (i !== j && tunKind(t) === tunKind(u) && [1, t.length - 2].some((e) => lineDist(u, t[e], t[e + 1]) < 2.5 * upm)) comp[root(i)] = root(j);
+  }));
+  const total = new Map(), cut = new Set();
+  tun.forEach((t, i) => { const r = root(i); total.set(r, (total.get(r) || 0) + len(t)); if (outside(t)) cut.add(r); });
+  const isPass = (i) => total.get(root(i)) < 50 * upm && !cut.has(root(i));
+  const isShort = (i) => total.get(root(i)) < 120 * upm && !cut.has(root(i));
+  const short = tun.filter((t, i) => isShort(i));
   const crossed = new Set();
-  // Resten är riktiga tunnlar (inte gång- och cykeltunnlar): ritas som rör under marken. Bron-biten i koden är
-  // satt så att joinBridges fogar ihop dem.
+  // Korta som går under en annan väg eller ett spår är vägportar: vägen ligger kvar i marken och den över blir bro.
+  // Under 50 m är det en passage (genom ett hus): också vanlig väg, och huset får en öppning.
+  // Resten blir rör. Långa gångtunnlar (stationsgångar) ritas inte.
+  // Bron-biten i koden är satt så att joinBridges fogar ihop dem.
   const real = () => {
-    const keep = new Set(short.filter((t) => crossed.has(t) || (t[0] & 15) === 7 || (t[0] & 15) === 9 || len(t) < 40 * upm));
-    return [[...keep], tun.filter((t) => !keep.has(t) && (t[0] & 15) !== 7 && (t[0] & 15) !== 9).map((t) => [t[0] | 0x200, ...t.slice(1)])];
+    const hit = new Set();
+    tun.forEach((t, i) => { if (crossed.has(t) || isPass(i)) hit.add(root(i)); });
+    const keep = tun.filter((t, i) => isShort(i) && hit.has(root(i)));
+    return [keep, tun.filter((t, i) => !(isShort(i) && hit.has(root(i))) && (tunKind(t) !== 1 || isShort(i))).map((t) => [t[0] | 0x200, ...t.slice(1)])];
   };
-  if (!short.length) { out.tun = real()[1]; return out; }
+  if (!short.length) { out.pass = []; out.tun = real()[1]; return out; }
   const res = [];
   for (const u of out) {
     const c = u[0] & 15;
@@ -1262,6 +1356,7 @@ function bridgeOverTunnels(out, tun, y) {
   const [keep, tubes] = real();
   for (const t of keep) res.push(t);
   res.tun = tubes;
+  res.pass = keep;
   return res;
 }
 
@@ -1620,7 +1715,7 @@ async function fetchRoads(x, y, file) {
   ]);
   clearTimeout(timer);
   let roads = await ofm;
-  const tubes = roads.tun;
+  const tubes = roads.tun, pass = roads.pass;
   if (lanes) roads = applyLanes(roads, lanes, x, y);
   // Breda vägar först, så att smalare ritas ovanpå (korsningar ser då rätt ut)
   roads.sort((a, b) => (a[0] & 15) - (b[0] & 15));
@@ -1630,6 +1725,7 @@ async function fetchRoads(x, y, file) {
   const body = { r: roads };
   if (water) body.w = water;
   if (tubes && tubes.length) body.t = tubes;
+  if (pass && pass.length) body.g = pass;      // vägportar: husen ovanför får en öppning
   if (!lanes) body.p = 1;   // p: filantal saknas än
   const buf = Buffer.from(JSON.stringify(body));
   if (lanes) await saveBuffer(file, buf);
@@ -1659,7 +1755,7 @@ async function handleSignals(res, x, y) {
 async function handleRoads(res, x, y) {
   const n = 1 << BUILDING_Z;
   if (x < 0 || y < 0 || x >= n || y >= n) return notFound(res);
-  const file = path.join(CACHE_DIR, 'roads10', String(BUILDING_Z), String(x), y + '.json');
+  const file = path.join(CACHE_DIR, 'roads11', String(BUILDING_Z), String(x), y + '.json');
   try {
     const data = await fs.promises.readFile(file);
     touch(file);
@@ -2482,7 +2578,7 @@ async function ensureLights(x, y) {
   try { await p; return true; } catch (e) { failed.set(file, Date.now()); return false; }
 }
 async function ensureBuildings(x, y) {
-  const file = path.join(CACHE_DIR, 'buildings9', String(BUILDING_Z), String(x), y + '.json');
+  const file = path.join(CACHE_DIR, 'buildings10', String(BUILDING_Z), String(x), y + '.json');
   try { await fs.promises.access(file); touch(file); return false; } catch (e) { /* saknas */ }
   const f = failed.get(file);
   if (f && Date.now() - f < 5 * 60 * 1000) return false;

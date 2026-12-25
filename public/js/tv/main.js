@@ -356,8 +356,15 @@ const lights = new StreetLights(scene, terrain);
 const farLights = new FarLights(scene, terrain);
 const signs = new SpeedSigns(scene, terrain);
 const tunnels = new Tunnels(scene, terrain);
+tunnels.wallMat = buildings.wallMat; tunnels.B = buildings;
 // Golvet i tunneln om (x, z, y) är inne i en, annars marken
-const floorOr = (x, z, y) => { const f = tunnels.floorAt(x, z, y); return f != null ? f : terrain.heightAt(x, z); };
+const floorOr = (x, z, y) => {
+  let f = tunnels.floorAt(x, z, y);
+  if (f != null) return f;
+  const g = terrain.heightAt(x, z);
+  f = g == null ? null : tunnels.openAt(x, z, g);
+  return f != null ? f : g;
+};
 const signals = new LightSignals(scene, terrain);        // trafikljus och järnvägsbommar
 const clouds = new Clouds(scene);
 clouds.setMode(settings.weather);
@@ -435,8 +442,8 @@ const world = {
   groundAt: (x, z) => terrain.surfaceAt(x, z, vehicle.pos.y),
   buildingAt: (x, z, y) => {
     // Inne i en tunnel: husen ovanför finns inte, men väggarna gör det
-    if (y != null && tunnels.floorAt(vehicle.pos.x, vehicle.pos.z, y) != null) return tunnels.wallAt(x, z, vehicle.pos.x, vehicle.pos.z, y) ? 1e4 : null;
-    if (y != null && tunnels.floorAt(x, z, y) != null) return null;
+    if (y != null && tunnels.wallAt(x, z, y)) return 1e4;
+    if (y != null && (tunnels.floorAt(x, z, y) != null || tunnels.passAt(x, z, y))) return null;
     return buildingsActive ? buildings.hit(x, z, y) : null;
   },
   // Närmaste plats utanför husen om (x, z) ligger i ett, annars null (för moddar: figuren till fots)
@@ -534,7 +541,7 @@ function respawn(here) {
 // Servern har flyttat fordonet vidare medan spelet låg i bakgrunden: fortsätt därifrån
 function onSelf(m) {
   // Till fots (en modd följer figuren) eller vraket ligger kvar: servern får inte flytta tillbaka spelaren till fordonet
-  if (wrecked || focusPos) return;
+  if (wrecked || focusPos || performance.now() - startT < 15000) return;      // (inte heller till förra platsen efter ett byte av startplats)
   if (state !== 'play' || !isFinite(m.X) || !isFinite(m.Y) || settings.vehicle === 'gps' || settings.vehicle === 'train') return;
   respawn({ x: (m.X - geo.X0) * geo.M, y: m.alt, z: (m.Y - geo.Y0) * geo.M, hdg: vehicle === car ? car.headingCompass() : vehicle.heading(), vel: Array.isArray(m.v) ? m.v : null });
 }
@@ -548,6 +555,7 @@ function inBuilding(x, z, y, r) {
   return false;
 }
 function freeSpot(x, z, y, rad = 0) {
+  if (y != null && (tunnels.floorAt(x, z, y) != null || tunnels.passAt(x, z, y) || tunnels.wallAt(x, z, y))) return null;      // i en tunnel under huset
   const g = y != null ? y : terrain.heightAt(x, z);
   if (g == null || !inBuilding(x, z, g + 0.5, rad)) return null;
   for (let r = 1; r <= 240; r += r < 8 ? 1 : 4) {          // närmast först: en knuff ut ur väggen, inte ett hopp
@@ -1216,7 +1224,7 @@ function gpsStep(dt) {
   const k = d > 150 ? 1 : 1 - Math.exp(-dt * 4);
   car.pos.x += (tx - car.pos.x) * k;
   car.pos.z += (tz - car.pos.z) * k;
-  const g = terrain.heightAt(car.pos.x, car.pos.z);
+  const g = floorOr(car.pos.x, car.pos.z, car.pos.y);
   if (g != null) car.pos.y = g;
   car.vx = gps.vx; car.vz = gps.vz;
   // Riktning: vägens riktning (eller färdriktningen) när bilen rör sig – står den still behålls den
@@ -1228,7 +1236,7 @@ function gpsStep(dt) {
   }
   // Lutning efter marken i färdriktningen (bara utseende)
   const fx = -Math.sin(car.heading), fz = -Math.cos(car.heading);
-  const ga = terrain.heightAt(car.pos.x + fx * 2, car.pos.z + fz * 2), gb = terrain.heightAt(car.pos.x - fx * 2, car.pos.z - fz * 2);
+  const ga = floorOr(car.pos.x + fx * 2, car.pos.z + fz * 2, car.pos.y), gb = floorOr(car.pos.x - fx * 2, car.pos.z - fz * 2, car.pos.y);
   car.pitch = ga != null && gb != null ? Math.atan2(ga - gb, 4) : 0;
   car.roll = 0; car.heave = 0; car.gPitch = car.pitch; car.gRoll = 0;
 }
@@ -1333,6 +1341,7 @@ function lockSetting(k, why) {
   }
   if (!$('menu').classList.contains('hidden')) drawMenu();
 }
+let startT = -1e9;
 function setSetting(k, v, force) {
   if (!(k in settings)) return;
   if (!force && lockedSettings.has(k)) { showMsg('', lockedSettings.get(k)); sendState(); return; }
@@ -1342,6 +1351,7 @@ function setSetting(k, v, force) {
     if (!v || !isFinite(v.lat) || !isFinite(v.lon)) return;
     settings.start = { lat: +v.lat, lon: +v.lon };
     saveSettings(); sendState();
+    startT = performance.now();
     setOrigin(); respawn(); rideReset();
     return;
   }
@@ -1409,7 +1419,7 @@ function updateCamera(dt) {
       const dist = camMode === 0 ? 17 : 45, hgt = camMode === 0 ? 6.5 : 20;
       tmpV.set(heli.pos.x - fx * dist, heli.pos.y + hgt, heli.pos.z - fz * dist);
       const g = terrain.heightAt(tmpV.x, tmpV.z);
-      if (g != null && tmpV.y < g + 2) tmpV.y = g + 2;
+      if (!tunnels.keep(heli.pos, tmpV) && g != null && tmpV.y < g + 2) tmpV.y = g + 2;
       camera.position.copy(tmpV);
       camera.lookAt(tmpV2.set(heli.pos.x + fx * 8, heli.pos.y + 2, heli.pos.z + fz * 8));
     }
@@ -1440,7 +1450,7 @@ function updateCamera(dt) {
       } else {
         tmpV.set(car.pos.x - fx * 40, car.pos.y + 14, car.pos.z - fz * 40);
         const g = terrain.heightAt(tmpV.x, tmpV.z);
-        if (g != null && tmpV.y < g + 3) tmpV.y = g + 3;
+        if (!tunnels.keep(car.pos, tmpV) && g != null && tmpV.y < g + 3) tmpV.y = g + 3;
         camera.position.copy(tmpV);
         camera.lookAt(tmpV2.set(car.pos.x + fx * 20, car.pos.y + 2, car.pos.z + fz * 20));
       }
@@ -1452,9 +1462,8 @@ function updateCamera(dt) {
     } else {
       const dist = camMode === 0 ? 8.5 : 20, hgt = camMode === 0 ? 3.2 : 8;
       tmpV.set(car.pos.x - fx * dist, car.pos.y + hgt, car.pos.z - fz * dist);
-      const g = floorOr(tmpV.x, tmpV.z, Math.min(tmpV.y, car.pos.y + 3)), roof = tunnels.ceilAt(tmpV.x, tmpV.z, car.pos.y + 3);
-      if (g != null && tmpV.y < g + 1.5) tmpV.y = g + 1.5;
-      if (roof != null && tmpV.y > roof - 0.6) tmpV.y = roof - 0.6;
+      const g = floorOr(tmpV.x, tmpV.z, Math.min(tmpV.y, car.pos.y + 3));
+      if (!tunnels.keep(car.pos, tmpV) && g != null && tmpV.y < g + 1.5) tmpV.y = g + 1.5;
       camera.position.copy(tmpV);
       camera.lookAt(tmpV2.set(car.pos.x + fx * 4, car.pos.y + 1.2, car.pos.z + fz * 4));
     }
@@ -1612,7 +1621,7 @@ function frame(now) {
   work.ms = state === 'loading' ? 40 : workMs;
   work.begin();
   const speed = focusPos ? 0 : vehicle.speed();
-  const F = focusPos || p, fgh = focusPos ? terrain.heightAt(F.x, F.z) : gh, fagl = fgh == null ? F.y : F.y - fgh;
+  const F = focusPos || p, fgh = focusPos ? floorOr(F.x, F.z, F.y) : gh, fagl = fgh == null ? F.y : F.y - fgh;
   if (focusPos) terrain.setMotion(0, 0); else terrain.setMotion(vehicle === car ? car.vx : vehicle.vel.x, vehicle === car ? car.vz : vehicle.vel.z);
   terrain.update(F, camera, focusPos ? 'car' : settings.vehicle, Math.max(0, fagl), speed, now);
   const q = QUALITY[settings.quality];
