@@ -639,8 +639,12 @@ function crash(reason) {
 // ---------------------------------------------------------------------------
 const pcoll = new PlayerCollisions();
 const pcSelf = { kind: 'car', pos: null, vel: null, yaw: 0, spin: 0 }, pcCarVel = { x: 0, y: 0, z: 0 };
+let solids = null;                                  // modd: solids(x, z) → fasta fordon i närheten (se collide.js)
+const solidMap = { list: null, values() { return this.list; } };
 function collidePlayers(now) {
-  if (!mp.others.size) return;
+  solidMap.list = solids ? solids(vehicle.pos.x, vehicle.pos.z) : null;
+  if (solidMap.list && !solidMap.list.length) solidMap.list = null;
+  if (!mp.others.size && !solidMap.list) return;
   const isCar = vehicle === car;
   pcSelf.kind = vehicle === plane ? 'plane' : vehicle === heli ? 'heli' : 'car';
   pcSelf.pos = vehicle.pos;
@@ -650,14 +654,15 @@ function collidePlayers(now) {
     pcSelf.vel = vehicle.vel;           // flygplan/helikopter: farten ändras direkt
     pcSelf.yaw = vehicle === heli ? heli.yaw : -plane.heading();
   }
-  const r = pcoll.step(pcSelf, mp.others, now);
+  let r = pcoll.step(pcSelf, mp.others, now);
+  if (solidMap.list && r !== 'crash') r = pcoll.step(pcSelf, solidMap, now) || r;
   if (!r) return;
   if (isCar) {
     car.vx = pcSelf.vel.x; car.vz = pcSelf.vel.z;
     car.spinVel += pcSelf.spin;
     car.damage = pcoll.damage;
   }
-  if (r === 'crash') crash('Krockade med ' + mp.displayName(pcoll.lastId));
+  if (r === 'crash') crash('Krockade med ' + (pcoll.lastName || mp.displayName(pcoll.lastId)));
   else sendTv({ t: 'ev', e: 'bump', s: Math.round(pcoll.lastDv) });
 }
 
@@ -1799,6 +1804,7 @@ const modHost = new ModHost(BASE, {
     setSetting: (k, v) => setSetting(k, v, true),     // moddar får ändra även låsta inställningar
     lockSetting,                                       // lockSetting(nyckel, 'skäl') låser, lockSetting(nyckel) låser upp
     setCarSpec,                                        // setCarSpec({ color:[r,g,b], power, fmax, drag }) – bilens färg/motor, null = standard
+    setSolids(fn) { solids = fn || null; },            // setSolids((x, z) => [fordon]) – fasta fordon som man krockar med (collide.js)
     // Andra spelare: [{ id, name, lat, lon }] (serverns lista över alla, annars de som syns i närheten)
     players() {
       const out = [];

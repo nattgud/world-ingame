@@ -13,6 +13,7 @@
  *   park(kind, x, z, yaw)      → ställer ett fordon där (id tillbaka)
  *   spawn(kind, variant)       → ett rörligt fordon { x, y, z, yaw, pitch, roll }; flytta det genom att ändra fälten
  *   despawn(h)                 → ta bort det
+ * Fordonen är solida (game.setSolids): kör man på ett glider det iväg och står sedan kvar där, för alla.
  *   kinds                      → { car: antal färger, plane, jet, heli }
  */
 export default function (game) {
@@ -395,9 +396,10 @@ export default function (game) {
   }
 
   // --- Samma för alla spelare: servern håller reda på tagna och lämnade fordon -------------------
+  const gone = new Set();                // egna lämnade fordon som togs innan servern hann svara
   const addPark = (d) => {
     if (!pools[d.kind] || extra.some((e) => e.sid === d.sid)) return;
-    if (d.by === game.playerId) { const e = extra.find((x) => x.id === d.lid && !x.sid); if (e) { e.sid = d.sid; return; } }
+    if (d.by === game.playerId) { const e = extra.find((x) => x.id === d.lid && !x.sid); if (e) { e.sid = d.sid; return; } if (gone.delete(d.lid)) { game.send({ t: 'take', id: d.sid }); return; } }
     const w = game.toWorld(d.lat, d.lon, 0);
     extra.push({ id: d.sid, sid: d.sid, kind: d.kind, v: (d.v | 0) % pools[d.kind].length, x: w.x, z: w.z, yaw: d.yaw || 0 });
   };
@@ -422,11 +424,12 @@ export default function (game) {
   let synced = false;                    // fråga tills servern svarat (anslutningen kan vara på väg upp)
   const hello = setInterval(() => { if (synced) clearInterval(hello); else game.send({ t: 'hello' }); }, 3000);
   game.send({ t: 'hello' });
-  game.on('frame', () => { const now = performance.now(); tidy(now); draw(now); });
+  game.on('frame', () => { const now = performance.now(); tidy(now); slide(now); draw(now); });
   game.on('rebase', (dx, dz) => {
     for (const v of extra) { v.x -= dx; v.z -= dz; }
     for (const p of taken.values()) if (!p.srv) { p.x -= dx; p.z -= dz; }
     for (const h of dyn) { h.x -= dx; h.z -= dz; }
+    stat.x = Infinity;
     dirty = true;
   });
 
@@ -450,6 +453,7 @@ export default function (game) {
       if (i >= 0) {
         const [e] = extra.splice(i, 1);
         if (e.sid) game.send({ t: 'take', id: e.sid });          // ett lämnat fordon: borta för alla
+        else gone.add(e.id);
       } else {
         let at = { x: camera.position.x, z: camera.position.z };
         for (const t of tiles.values()) for (const list of [t.air, t.cars]) if (list) for (const v of list) if (v.id === id) { const o = geo.tileOrigin(Z, t.tx, t.ty); at = { x: o.x + v.lx, z: o.z + v.lz }; }
@@ -504,8 +508,77 @@ export default function (game) {
 
   if (game.setCarSpec) game.setCarSpec(CARS[playerCar]);
 
+  // --- Krockar ---------------------------------------------------------------------------------
+  // Fordonen nära spelaren (rutornas listor gås igenom bara när man flyttat sig 40 m eller var 2:a sekund)
+  const NAMES = { car: 'en parkerad bil', plane: 'ett parkerat flygplan', heli: 'en parkerad helikopter', jet: 'ett parkerat flygplan' };
+  const ZERO = { x: 0, y: 0, z: 0 }, SLIDE = 6.5;      // m/s²: däcken skrapar i sidled
+  const stat = { x: Infinity, z: 0, t: 0, list: [] }, moving = [], near = [];
+  const solid = (v, x, z) => {
+    const y = terrain.heightAt(x, z);
+    if (y == null) return null;
+    const wreck = wrecks.has(keyOf(v)), o = { id: v.id, kind: v.kind, name: NAMES[v.kind], x, y: y + pools[v.kind][v.v].lift, z, yaw: v.yaw, vel: ZERO, fixed: wreck || v.kind === 'jet', solid: null };
+    o.solid = (dx, dz, w) => {
+      if (o.fixed || Math.hypot(dx, dz) < 0.4 || moving.length > 20) return;
+      api.take(v.id);
+      const h = api.spawn(v.kind, v.v);
+      Object.assign(h, { x, y, z, yaw: v.yaw });
+      const m = { id: v.id, kind: v.kind, name: o.name, h, vel: { x: dx, y: 0, z: dz }, w, lift: o.y - y, x, y: o.y, z, yaw: v.yaw,
+        solid(ax, az, aw) { m.vel.x += ax; m.vel.z += az; m.w += aw; } };
+      moving.push(m);
+    };
+    return o;
+  };
+  const solids = (x, z) => {
+    const now = performance.now();
+    if (Math.abs(x - stat.x) > 40 || Math.abs(z - stat.z) > 40 || now - stat.t > 2000) {
+      stat.x = x; stat.z = z; stat.t = now; stat.list.length = 0;
+      for (const t of tiles.values()) {
+        const o = geo.tileOrigin(Z, t.tx, t.ty), S = geo.tileSize(Z);
+        if (x < o.x - 100 || x > o.x + S + 100 || z < o.z - 100 || z > o.z + S + 100) continue;
+        for (const list of [t.air, t.cars]) if (list) for (const v of list) {
+          const px = o.x + v.lx, pz = o.z + v.lz;
+          if (Math.abs(px - x) < 100 && Math.abs(pz - z) < 100) stat.list.push([v, px, pz]);
+        }
+      }
+    }
+    near.length = 0;
+    const add = (v, px, pz) => {
+      const r = v.kind === 'jet' ? 45 : 14;
+      if (Math.abs(px - x) > r || Math.abs(pz - z) > r) return;
+      const b = blocked.get(v.id);
+      if (b && b[1]) return;                             // står i ett hus: syns inte
+      const o = solid(v, px, pz);
+      if (o) near.push(o);
+    };
+    for (const [v, px, pz] of stat.list) if (!taken.has(v.id)) add(v, px, pz);
+    for (const v of extra) add(v, v.x, v.z);
+    for (const m of moving) { m.x = m.h.x; m.z = m.h.z; m.y = m.h.y + m.lift; m.yaw = m.h.yaw; near.push(m); }
+    return near;
+  };
+  // Påkörda fordon glider tills de stannar, och parkeras då där (samma för alla spelare)
+  let slideT = 0;
+  function slide(now) {
+    const dt = Math.min(0.05, (now - slideT) / 1000);
+    slideT = now;
+    for (let i = moving.length - 1; i >= 0; i--) {
+      const m = moving[i], h = m.h, v = Math.hypot(m.vel.x, m.vel.z);
+      const nx = h.x + m.vel.x * dt, nz = h.z + m.vel.z * dt, y = terrain.heightAt(nx, nz);
+      if (y == null || (game.world && game.world.buildingAt && game.world.buildingAt(nx + m.vel.x / (v || 1) * 1.5, nz + m.vel.z / (v || 1) * 1.5, y + 0.5) != null)) {
+        m.vel.x *= -0.25; m.vel.z *= -0.25; m.w *= 0.5;  // mot en vägg: liten studs
+      } else { h.x = nx; h.z = nz; h.y = y; }
+      h.yaw += m.w * dt;
+      const k = Math.max(0, 1 - SLIDE * dt / (v || 1));
+      m.vel.x *= k; m.vel.z *= k; m.w *= Math.exp(-2.2 * dt);
+      if (v < 0.2 && Math.abs(m.w) < 0.15) {
+        moving.splice(i, 1);
+        api.despawn(h); api.park(m.kind, h.x, h.z, h.yaw, h.v);
+      }
+    }
+  }
+  if (game.setSolids) game.setSolids(solids);
+
   return {
     api,
-    stop() { clearInterval(hello); if (game.setCarSpec) game.setCarSpec(null); for (const p of allPools()) p.dispose(); tiles.clear(); dyn.clear(); },
+    stop() { clearInterval(hello); if (game.setSolids) game.setSolids(null); if (game.setCarSpec) game.setCarSpec(null); for (const p of allPools()) p.dispose(); tiles.clear(); dyn.clear(); },
   };
 }

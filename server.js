@@ -1133,7 +1133,7 @@ async function parseRoadsOFM(x, y) {
       }
     }
   }
-  return bridgeOverTunnels(out, tun, y);
+  return bridgeBeside(bridgeOverTunnels(out, tun, y), y);
 }
 
 // OSM kartlägger ofta en planskild korsning från andra hållet: vägen under är en kort "tunnel" och vägen
@@ -1187,6 +1187,42 @@ function bridgeOverTunnels(out, tun, y) {
   }
   for (const t of short) res.push(t);
   return res;
+}
+
+// Flerspårig järnväg: ofta är bara det ena spåret kartlagt som bro. Ett spår tätt bredvid (< 9 m) längs hela
+// bron går över samma hinder och blir också bro – annars dyker det ner i vägporten.
+function bridgeBeside(out, y) {
+  const rail = (l) => (l[0] & 15) === 8, brs = out.filter((l) => rail(l) && (l[0] & 0x200));
+  if (!brs.length) return out;
+  const upm = 4096 / (40075016.686 * Math.cos(tile2lat(y + 0.5, BUILDING_Z) * Math.PI / 180) / (1 << BUILDING_Z));
+  // Närmaste punkten på linjen: [avstånd, längd längs linjen]
+  const near = (l, px, py) => {
+    let best = [Infinity, 0], s = 0;
+    for (let i = 1; i + 3 < l.length; i += 2) {
+      const dx = l[i + 2] - l[i], dy = l[i + 3] - l[i + 1], sl = Math.hypot(dx, dy);
+      if (!sl) continue;
+      const t = Math.max(0, Math.min(1, ((px - l[i]) * dx + (py - l[i + 1]) * dy) / (sl * sl)));
+      const d = Math.hypot(l[i] + dx * t - px, l[i + 1] + dy * t - py);
+      if (d < best[0]) best = [d, s + t * sl];
+      s += sl;
+    }
+    return best;
+  };
+  for (const b of brs) {
+    const n = b.length, L = Math.hypot(b[n - 2] - b[1], b[n - 1] - b[2]);
+    if (L < 3 * upm) continue;
+    for (let k = out.length - 1; k >= 0; k--) {
+      const u = out[k];
+      if (!rail(u) || (u[0] & 0x200)) continue;
+      const p = near(u, b[1], b[2]), q = near(u, b[n - 2], b[n - 1]), s0 = Math.min(p[1], q[1]), s1 = Math.max(p[1], q[1]);
+      if (p[0] > 9 * upm || q[0] > 9 * upm || s1 - s0 < 0.7 * L || s1 - s0 > 1.4 * L) continue;
+      const mid = cutLine(u, s0, s1);
+      if (!mid) continue;
+      mid[0] |= b[0] & 0x1e00;                    // bro och samma layer
+      out.splice(k, 1, ...[cutLine(u, 0, s0), mid, cutLine(u, s1, Infinity)].filter(Boolean));
+    }
+  }
+  return out;
 }
 
 // Delen av linjen l (kod, x0, y0, …) mellan längderna a och b (enheter), eller null om den är för kort
@@ -1519,7 +1555,7 @@ async function handleEntrances(res, x, y) {
 async function handleRoads(res, x, y) {
   const n = 1 << BUILDING_Z;
   if (x < 0 || y < 0 || x >= n || y >= n) return notFound(res);
-  const file = path.join(CACHE_DIR, 'roads8', String(BUILDING_Z), String(x), y + '.json');
+  const file = path.join(CACHE_DIR, 'roads9', String(BUILDING_Z), String(x), y + '.json');
   try {
     const data = await fs.promises.readFile(file);
     touch(file);

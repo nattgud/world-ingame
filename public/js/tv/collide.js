@@ -1,5 +1,5 @@
 /*
- * collide.js – Krockar mellan spelare.
+ * collide.js – Krockar mellan spelare, och med parkerade fordon (game.setSolids, modden fordon).
  *
  * Varje TV räknar bara på sitt eget fordon: den andra spelarens läge (senaste paketet + farten sedan
  * dess) jämförs med det egna. Den andra spelarens TV ser samma krock och räknar på sitt fordon, så båda
@@ -20,7 +20,7 @@ import * as THREE from '../../lib/three/three.module.js';
 import { geo } from './geo.js';
 
 const CAR_HW = 0.86, CAR_HL = 2.05;
-const MASS = { car: 1350, heli: 2500, plane: 1100 };
+const MASS = { car: 1350, heli: 2500, plane: 1100, jet: 45000 };
 // Lådor i fordonets lokala mått (framåt = −z): [halvbredd, halvlängd, mitt i z, underkant y, överkant y]
 const BOXES = {
   car: [[CAR_HW, CAR_HL, 0, 0, 1.5]],
@@ -29,6 +29,8 @@ const BOXES = {
   plane: [[0.65, 4.75, 1.2, -0.7, 1.1],     // kropp med cockpit
     [5.7, 0.95, 0.2, -0.35, 0.05],          // vingar
     [1.9, 0.55, 5.4, 0, 1.9]],              // höjdroder och fena
+  // (stora passagerarplan står bara parkerade: kropp, motorer och hjul, vingar, stjärt)
+  jet: [[2, 19, 0.2, -2.05, 2.05], [6.8, 2.3, -4.3, -3.15, -1.1], [3, 0.8, 1, -3.7, -2], [9, 3.5, -1, -1.3, -0.2], [6.4, 1.3, 14.5, 1, 1.8]],
 };
 const KIND_NAME = ['plane', 'car', 'heli'];
 const E = 0.25;                 // studsfaktor
@@ -50,6 +52,8 @@ export class PlayerCollisions {
 
   // self: { kind, pos, vel {x,y,z} (läses och ändras), yaw (= rotation.y) }
   // Returnerar null, 'hit' eller 'crash'.
+  // others: spelarna (multiplayer.js) eller fasta fordon { solid, id, name, x, y, z, yaw, vel }. Ett fast fordon
+  // har ingen egen TV som räknar: då görs hela isärtrycket här, och solid(dvx, dvz, snurr) får stöten.
   step(self, others, now) {
     if (now < this.grace) return null;
     let res = null;
@@ -57,16 +61,16 @@ export class PlayerCollisions {
       // En spelare som nyss kraschat räknas en kort stund till: den andra TV:n kan ha hunnit känna av
       // krocken och gå sönder innan vår TV gjorde det, och då ska krocken ändå märkas här.
       if (p.fresh || p.kind < 0 || (p.hidden && now - (p.hiddenT || 0) > 400)) continue;
-      const kind = KIND_NAME[p.kind] || 'car';
+      const kind = p.solid ? p.kind : KIND_NAME[p.kind] || 'car';
       // Den andra spelarens läge just nu: senaste paketet + farten sedan dess
       const age = Math.min(0.5, (now - p.t) / 1000);
-      const ox = (p.X - geo.X0) * geo.M + p.vel.x * age, oy = p.alt + p.vel.y * age, oz = (p.Y - geo.Y0) * geo.M + p.vel.z * age;
+      const ox = p.solid ? p.x : (p.X - geo.X0) * geo.M + p.vel.x * age, oy = p.solid ? p.y : p.alt + p.vel.y * age, oz = p.solid ? p.z : (p.Y - geo.Y0) * geo.M + p.vel.z * age;
       const dx = self.pos.x - ox, dy = self.pos.y - oy, dz = self.pos.z - oz;
-      if (dx * dx + dz * dz > 625 || Math.abs(dy) > 8) continue;            // långt ifrån: snabbt ut
+      if (dx * dx + dz * dz > (kind === 'jet' ? 2500 : 625) || Math.abs(dy) > 8) continue;            // långt ifrån: snabbt ut
 
       // Kurs (rotation.y) för båda: egen från fordonet, den andras ur kvaternionen (framåt är −z)
-      _f.set(0, 0, -1).applyQuaternion(p.q);
-      const oyaw = Math.atan2(-_f.x, -_f.z), syaw = self.yaw;
+      if (!p.solid) _f.set(0, 0, -1).applyQuaternion(p.q);
+      const oyaw = p.solid ? p.yaw : Math.atan2(-_f.x, -_f.z), syaw = self.yaw;
       const afx = -Math.sin(syaw), afz = -Math.cos(syaw), arx = -afz, arz = afx;
       const bfx = -Math.sin(oyaw), bfz = -Math.cos(oyaw), brx = -bfz, brz = bfx;
       const axes = [[afx, afz], [arx, arz], [bfx, bfz], [brx, brz]];
@@ -106,14 +110,14 @@ export class PlayerCollisions {
       const carVert = self.kind === 'car' && ny !== 0;
 
       // Tryck isär (hälften var – den andra spelaren gör samma sak på sin TV)
-      const push = Math.min(pen * 0.5 + 0.02, 1.5);
+      const push = p.solid ? Math.min(pen + 0.02, 2.5) : Math.min(pen * 0.5 + 0.02, 1.5);
       if (!carVert) { self.pos.x += nx * push; self.pos.z += nz * push; self.pos.y += ny * push; }
 
       // Stöt: bara om fordonen rör sig mot varandra och inte nyss studsat mot samma spelare
       const vn = (self.vel.x - p.vel.x) * nx + (self.vel.y - p.vel.y) * ny + (self.vel.z - p.vel.z) * nz;
       if (vn >= 0 || now - (this.lastHit.get(p.id) || 0) < COOLDOWN) continue;
       this.lastHit.set(p.id, now);
-      const m1 = MASS[self.kind], m2 = MASS[kind];
+      const m1 = MASS[self.kind], m2 = p.fixed ? 1e7 : MASS[kind];
       const dv = -(1 + E) * vn * m2 / (m1 + m2);        // fartändring för det egna fordonet
       if (!carVert) { self.vel.x += dv * nx; self.vel.y += dv * ny; self.vel.z += dv * nz; }
       // Lite friktion längs krockytan
@@ -127,11 +131,16 @@ export class PlayerCollisions {
         const w = (rz * dv * nx - rx * dv * nz) * m1 / I;           // positiv = moturs sett ovanifrån
         self.spin = (self.spin || 0) + Math.max(-3, Math.min(3, w));
       }
+      if (p.solid) {
+        // Det andra fordonet: motsatt stöt, och snurr av en träff utanför dess mitt
+        const d2 = dv * m1 / m2, qx = self.pos.x + rx - ox, qz = self.pos.z + rz - oz;
+        p.solid(-nx * d2, -nz * d2, Math.max(-3, Math.min(3, (qz * -nx - qx * -nz) * d2 * 0.5)));
+      }
       const [thr, k] = DAMAGE[self.kind];
       this.damage = Math.min(100, this.damage + Math.max(0, dv - thr) * k);
       this.hitT = now;
       this.lastDv = dv;
-      this.lastId = p.id;
+      this.lastId = p.id; this.lastName = p.solid ? p.name : null;
       res = this.damage >= 100 ? 'crash' : (res || 'hit');
       if (res === 'crash') break;
     }

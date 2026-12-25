@@ -2853,7 +2853,7 @@ export class Terrain {
     const k = rx + '/' + ry;
     let p = this.roadCache.get(k);
     if (!p) {
-      p = fetch('api/vagar/' + k + '.json?v=9').then((r) => (r.ok ? r.json() : null)).then((j) => {
+      p = fetch('api/vagar/' + k + '.json?v=10').then((r) => (r.ok ? r.json() : null)).then((j) => {
         if (j && j.w) { this.waterData.set(k, j.w); if (this.waterData.size > 800) this.waterData.delete(this.waterData.keys().next().value); }
         // Filantalet hann inte hämtas: använd vägarna nu, men hämta om dem om en stund
         if (j && j.p) setTimeout(() => { if (this.roadCache.get(k) === p) this.roadCache.delete(k); }, 30000);
