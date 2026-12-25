@@ -120,7 +120,7 @@ export default function (game) {
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(colA, 3));
-    g.scale(0.88, 0.88, 0.88);
+    g.scale(0.95, 0.95, 0.95);
     return new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true }));
   };
   const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _e = new THREE.Euler(), _p = new THREE.Vector3(), _s = new THREE.Vector3(1, 1, 1);

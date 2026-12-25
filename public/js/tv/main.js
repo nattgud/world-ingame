@@ -104,7 +104,7 @@ const autoOn = () => settings.autoq !== '0';
 // Tidsbudgeten för bakgrundsjobb (work.js) följer också med: mindre när det är trångt, mer när det finns tid.
 // ---------------------------------------------------------------------------
 const AUTO_MAX = 13;
-const auto = { level: 0, buf: [], lastEval: 0, settleUntil: 0, upWait: 10000, goodSince: 0, raisedAt: 0, playSince: 0, base: 1000 / 60, minMed: 1e9 };
+const auto = { level: 0, buf: [], cpu: [], lastEval: 0, settleUntil: 0, upWait: 10000, goodSince: 0, raisedAt: 0, playSince: 0, base: 1000 / 60, minMed: 1e9 };
 function autoMods(L) {
   const m = { far: 1, keep: 1, fade: 1, tree: 1, ext: 1, aniso: 16, bld: 1, res: 1, view: 1, lods: false, treeOff: false, water: true, fine: true, lead: 1, bdetail: true, lamps: true, facade: true, signs: true };
   // Dyrt men syns lite: på svaga enheter borta redan i steg 1, annars fasader/skyltar i steg 2 och lyktor i steg 5
@@ -161,18 +161,39 @@ function setAutoLevel(L, now) {
   cloudQuality();
   terrain.matWater.visible = autoM.water;
 }
-// Anropas varje bildruta med tiden sedan förra bildrutan och den egna beräkningstiden (ms)
-function autoQuality(now, interval, cpuMs) {
-  if (state !== 'play' || document.hidden) { auto.buf.length = 0; auto.playSince = 0; return; }
+// Grafikkortets tid per bildruta (var 8:e mäts, där webbläsaren stöder det) och den egna beräkningstiden.
+// Tar de tillsammans bara en bråkdel av bildrutan är det något annat som håller nere takten (täckt fönster,
+// strömsparläge, skärmen) – då hjälper det inte att sänka kvaliteten.
+const gpuT = { ext: undefined, gl: null, q: null, n: 0, ms: [] };
+function renderTimed() {
+  const g = gpuT;
+  if (g.ext === undefined) { g.gl = renderer.getContext(); g.ext = g.gl.getExtension('EXT_disjoint_timer_query_webgl2') || null; }
+  if (g.ext && g.q) {
+    if (g.gl.getQueryParameter(g.q, g.gl.QUERY_RESULT_AVAILABLE)) {
+      if (!g.gl.getParameter(g.ext.GPU_DISJOINT_EXT)) { g.ms.push(g.gl.getQueryParameter(g.q, g.gl.QUERY_RESULT) / 1e6); if (g.ms.length > 12) g.ms.shift(); }
+      g.gl.deleteQuery(g.q); g.q = null;
+    }
+  }
+  const on = g.ext && !g.q && ++g.n % 8 === 0;
+  if (on) { g.q = g.gl.createQuery(); g.gl.beginQuery(g.ext.TIME_ELAPSED_EXT, g.q); }
+  renderer.render(scene, camera);
+  if (on) g.gl.endQuery(g.ext.TIME_ELAPSED_EXT);
+}
+const pct = (a, p) => a.slice().sort((x, y) => x - y)[Math.floor(a.length * p)], p90of = (a) => pct(a, 0.9);
+// Anropas varje bildruta: interval = tid sedan förra, cpuMs = medel, cpuNow = den här bildrutans beräkningstid
+function autoQuality(now, interval, cpuMs, cpuNow) {
+  if (state !== 'play' || document.hidden) { auto.buf.length = auto.cpu.length = 0; auto.playSince = 0; return; }
   if (!auto.playSince) auto.playSince = now;
-  if (now < auto.settleUntil || now - auto.playSince < 3000) { auto.buf.length = 0; return; }
+  if (now < auto.settleUntil || now - auto.playSince < 3000) { auto.buf.length = auto.cpu.length = 0; return; }
   if (interval > 250) return;                                // flik i bakgrunden e.d.
-  auto.buf.push(interval);
+  auto.buf.push(interval); auto.cpu.push(cpuNow);
   if (now - auto.lastEval < 1000) return;
   auto.lastEval = now;
   const b = auto.buf.slice().sort((x, y) => x - y);
-  auto.buf.length = 0;
+  const cpu90 = p90of(auto.cpu), cpu50 = pct(auto.cpu, 0.5);
+  auto.buf.length = auto.cpu.length = 0;
   if (b.length < 10) return;
+  if (gpuT.ext && gpuT.ms.length < 6) return;                // grafikkortet är inte uppmätt än
   const p90 = b[Math.floor(b.length * 0.9)], mean = b.reduce((x, y) => x + y, 0) / b.length;
   // Skärmens takt: 60 Hz (16,7 ms) eller 50 Hz (20 ms, vanligt på TV). Snabbaste medianen hittills avgör;
   // mer än 60 bilder/s eftersträvas aldrig, och under 50 räknas alltid som för långsamt.
@@ -182,11 +203,15 @@ function autoQuality(now, interval, cpuMs) {
   // då är 30 målet, och kvaliteten får höjas igen så länge 30 hålls
   if (auto.level >= AUTO_MAX && med > 24) auto.floorHit = true;
   const T = auto.base = settings.autoq === '30' ? 1000 / 30 : auto.minMed < 18.3 ? 1000 / 60 : auto.minMed < 24 || !auto.floorHit ? 20 : 1000 / 30;
-  auto.last = { p90: Math.round(p90 * 10) / 10, mean: Math.round(mean * 10) / 10, cpu: Math.round(cpuMs * 10) / 10, n: b.length };
+  const busy = gpuT.ms.length > 5 ? cpu90 + p90of(gpuT.ms) : null;       // null: grafikkortets tid okänd
+  auto.last = { p90: Math.round(p90 * 10) / 10, mean: Math.round(mean * 10) / 10, cpu: Math.round(cpuMs * 10) / 10, n: b.length, busy: busy == null ? null : Math.round(busy * 10) / 10 };
   (auto.log = auto.log || []).push([Math.round(now / 1000), auto.level, auto.last.p90, auto.last.mean]);
   if (auto.log.length > 60) auto.log.shift();
-  const slow = p90 > T * 1.32 || mean > T * 1.11;          // tappar bilder eller återkommande hack
-  const good = p90 < T * 1.08 && mean < T * 1.045 && cpuMs < T * 0.55;
+  const slow0 = p90 > T * 1.32 || mean > T * 1.11;          // tappar bilder eller återkommande hack
+  // Takten hålls nere utifrån: arbetet tar bara en liten del av tiden mellan bilderna
+  const outside = slow0 && busy != null && (busy < T * 0.5 || med > 2.5 * (cpu50 + pct(gpuT.ms, 0.5)));
+  const slow = slow0 && !outside;
+  const good = outside || p90 < T * 1.08 && mean < T * 1.045 && cpuMs < T * 0.55;
   // Bakgrundsjobbens budget: 2–6 ms
   workMs = slow ? 2 : good ? Math.min(6, workMs + 1) : 4;
   if (!autoOn()) return;
@@ -202,8 +227,8 @@ function autoQuality(now, interval, cpuMs) {
     setAutoLevel(auto.level + (p90 > 40 ? 2 : 1), now);
   } else if (good && auto.level > 0) {
     if (!auto.goodSince) auto.goodSince = now;
-    if (now - auto.goodSince > auto.upWait) { setAutoLevel(auto.level - 1, now); auto.raisedAt = now; }
-  } else if (good && auto.bStep < B_BOOST.length - 1) {
+    if (now - auto.goodSince > (outside || (busy != null && busy < T * 0.4) ? Math.min(3000, auto.upWait) : auto.upWait)) { setAutoLevel(auto.level - 1, now); auto.raisedAt = now; }
+  } else if (good && !outside && auto.bStep < B_BOOST.length - 1) {
     // Full kvalitet och ändå marginal: byggnader längre bort, ett steg i taget (upp till 5 gånger så långt)
     if (!auto.goodSince) auto.goodSince = now;
     if (now - auto.goodSince > auto.bWait) { auto.bStep++; auto.bRaisedAt = now; auto.goodSince = 0; auto.settleUntil = now + 2500; }
@@ -1541,7 +1566,7 @@ function frame(now) {
   blob.visible = gh != null && agl < 80 && state === 'play';
   if (blob.visible) {
     const s = Math.max(0.3, 1 - agl / 80);
-    if (vehicle === plane) blob.scale.set(10 * s, 1, 9 * s); else if (vehicle === heli) blob.scale.set(3 * s, 1, 6 * s); else blob.scale.set(1.85 * s, 1, 4 * s);
+    if (vehicle === plane) blob.scale.set(10 * s, 1, 9 * s); else if (vehicle === heli) blob.scale.set(3 * s, 1, 6 * s); else blob.scale.set(2 * s, 1, 4.3 * s);
     blob.position.set(p.x, gh + 0.15, p.z);
     blob.rotation.y = vehicle === plane ? plane.heading() * -1 : vehicle === heli ? heli.yaw : car.heading;
   }
@@ -1629,7 +1654,7 @@ function frame(now) {
   if (booms.length) updateBooms(dt);
   craters.update(focusPos || vehicle.pos, now);
   if (modHost.any) modHost.emit('frame', dt);
-  renderer.render(scene, camera);
+  renderTimed();
 
   // Motorljud (uppdaterar själv högst ~30 ggr/s)
   if (sound.ctx) {
@@ -1675,8 +1700,9 @@ function frame(now) {
 
   // FPS-mätare
   fpsFrames++;
-  frameMs = frameMs * 0.9 + (performance.now() - t0) * 0.1;
-  autoQuality(now, interval, frameMs);
+  const cpuNow = performance.now() - t0;
+  frameMs = frameMs * 0.9 + cpuNow * 0.1;
+  autoQuality(now, interval, frameMs, cpuNow);
   if (now - fpsT >= 500) {
     fps = fpsFrames * 1000 / (now - fpsT); fpsFrames = 0; fpsT = now;
     remote.rate = remote.count * 2; remote.count = 0;

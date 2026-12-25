@@ -1294,10 +1294,10 @@ export class Terrain {
       const on = geo.tileOrigin(14, rx + dx, ry + dy);
       for (const l of r) if (l[0] & 0x200) { this.bridgeExt(l, on.x, on.z, sc); yield; }
     }
-    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { this.bridgeRaw(rx + dx, ry + dy); yield; }
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { yield* this.bridgeRawGen(rx + dx, ry + dy); yield; }
     // Brosystemen (bridgeRamps → bridgeSystem, sparas)
     const o = geo.tileOrigin(14, rx, ry);
-    for (const b of this.bridgeRaw(rx, ry)) { this.bridgeRamps(b, o.x, o.z); yield; }
+    for (const b of yield* this.bridgeRawGen(rx, ry)) { this.bridgeRamps(b, o.x, o.z); yield; }
     const L = yield* this.bridgeListGen(rx, ry);
     const k = rx + '/' + ry, h = this.bridgeListCache.get(k);
     const sig = L.map((b) => b.code + ',' + b.hA.toFixed(1) + ',' + b.hB.toFixed(1) + ',' + b.len.toFixed(0) + ',' + (b.ramp ? b.ramp.gA + ',' + b.ramp.gB : '') + (b.group ? 'g' : '')).join('|');
@@ -1707,6 +1707,12 @@ export class Terrain {
   // når in i flera rutor får samma höjder i alla. Sparas tills någon av rutorna byts (inte om
   // höjddatan var grov).
   bridgeRaw(rx, ry) {
+    const g = this.bridgeRawGen(rx, ry);
+    for (;;) { const r = g.next(); if (r.done) return r.value; }
+  }
+
+  // I bitar. Vid varje yield lämnas _deckMiss/_deckCoarse som de var och tas tillbaka efteråt.
+  *bridgeRawGen(rx, ry) {
     const r = this.roadData.get(rx + '/' + ry);
     if (!r) return [];
     if (!this.bridgeRawCache) this.bridgeRawCache = new WeakMap();
@@ -1717,17 +1723,22 @@ export class Terrain {
       return hit.list;
     }
     const pm = this._deckMiss;
-    this._deckMiss = new Set();
+    const mine = this._deckMiss = new Set();
     const o = geo.tileOrigin(14, rx, ry), sc = geo.tileSize(14) / 4096, all = [], deps = [];
     const prev = this._deckCoarse;
     this._deckCoarse = false;
+    let mc = false;
+    const out = () => { mc = this._deckCoarse; this._deckMiss = pm; this._deckCoarse = prev; };
+    const back = () => { this._deckMiss = mine; this._deckCoarse = mc; };
+    const nbr = NB.map(([dx, dy]) => this.roadData.get((rx + dx) + '/' + (ry + dy)));
     for (const [dx, dy] of NB) {
-      const rr = this.roadData.get((rx + dx) + '/' + (ry + dy));
+      const rr = nbr[deps.length];
       deps.push(rr);
       if (!rr) continue;
       const on = geo.tileOrigin(14, rx + dx, ry + dy), offx = on.x - o.x, offz = on.z - o.z, home = !dx && !dy, ts = geo.tileSize(14);
       for (const l0 of rr) {
         if (!(l0[0] & 0x200)) continue;
+        out(); yield; back();
         const e = this.bridgeExt(l0, on.x, on.z, sc);
         if (!e || e.flat) continue;
         const l = e.l, n = (l.length - 1) / 2, x = new Float64Array(n), z = new Float64Array(n), s = new Float64Array(n);
@@ -1750,10 +1761,12 @@ export class Terrain {
       }
     }
     const coarse = this._deckCoarse;
-    this._deckCoarse = prev || coarse;
-    crossBridges(all, (x, z) => this.heightAt(o.x + x, o.z + z));
+    for (const step of [() => crossBridges(all, (x, z) => this.heightAt(o.x + x, o.z + z)), () => railCuts(all.filter((b) => b.own), all)]) {
+      const it = step();
+      while (!it.next().done) { out(); yield; back(); }
+    }
     const list = all.filter((b) => b.own);
-    railCuts(list, all);
+    this._deckCoarse = prev || coarse;
     const miss = [...this._deckMiss];
     this._deckMiss = pm;
     if (pm) for (const k of miss) pm.add(k);
@@ -1773,7 +1786,7 @@ export class Terrain {
 
   // Samma som bridgeList men i bitar (yield mellan broarna) – för kön (stepBrPrep)
   *bridgeListGen(rx, ry) {
-    const raw = this.bridgeRaw(rx, ry);
+    const raw = yield* this.bridgeRawGen(rx, ry);
     const k = rx + '/' + ry;
     if (!this.bridgeListCache) this.bridgeListCache = new Map();
     if (!raw.length) { this.bridgeListCache.set(k, { raw, owners: [], list: raw, coarse: false, t: 0, rd: this.roadData.get(k) }); return raw; }
@@ -1792,7 +1805,7 @@ export class Terrain {
       while (i < b.x.length - 2 && b.s[i + 1] < m) i++;
       const tw = geo.worldToTile(14, o.x + (b.x[i] + b.x[i + 1]) / 2, o.z + (b.z[i] + b.z[i + 1]) / 2);
       if (tw.tx === rx && tw.ty === ry) continue;
-      const ol = this.bridgeRaw(tw.tx, tw.ty);
+      const ol = yield* this.bridgeRawGen(tw.tx, tw.ty);
       owners.push([tw.tx, tw.ty, ol]);
       const oo = geo.tileOrigin(14, tw.tx, tw.ty), offx = oo.x - o.x, offz = oo.z - o.z, n = b.x.length;
       const src = ol.find((c) => c.code === b.code && Math.abs(c.len - b.len) < 4 &&
@@ -2594,19 +2607,22 @@ export class Terrain {
       const fx = u * (N - 1), fy = v * (N - 1), i = Math.min(N - 2, Math.floor(fx)), j = Math.min(N - 2, Math.floor(fy)), a = fx - i, b = fy - j, k = j * N + i;
       return (orig[k] * (1 - a) + orig[k + 1] * a) * (1 - b) + (orig[k + N] * (1 - a) + orig[k + N + 1] * a) * b;
     };
+    const M = 220;  // marginal runt höjdrutan (sänkningens ramper är långa)
+    const inTile = (ax, az, bx, bz) => Math.max(ax, bx) > o.x - M && Math.min(ax, bx) < o.x + S + M && Math.max(az, bz) > o.z - M && Math.min(az, bz) < o.z + S + M;
     const segs = (pred) => {
       const out = [];
       for (const l of r) {
         if (!pred(l[0])) continue;
-        for (let k = 1; k + 3 < l.length; k += 2) out.push([o14.x + l[k] * sc, o14.z + l[k + 1] * sc, o14.x + l[k + 2] * sc, o14.z + l[k + 3] * sc, l[0], l]);
+        for (let k = 1; k + 3 < l.length; k += 2) {
+          const ax = o14.x + l[k] * sc, az = o14.z + l[k + 1] * sc, bx = o14.x + l[k + 2] * sc, bz = o14.z + l[k + 3] * sc;
+          if (inTile(ax, az, bx, bz)) out.push([ax, az, bx, bz, l[0], l]);
+        }
       }
       return out;
     };
-    const M = 220;  // marginal runt höjdrutan (sänkningens ramper är långa)
-    const inTile = (ax, az, bx, bz) => Math.max(ax, bx) > o.x - M && Math.min(ax, bx) < o.x + S + M && Math.max(az, bz) > o.z - M && Math.min(az, bz) < o.z + S + M;
-    const br = segs((c) => (c & 0x200) !== 0).filter((q) => inTile(q[0], q[1], q[2], q[3]));
+    const br = segs((c) => (c & 0x200) !== 0);
     // (inga egna broar: grannrutornas kan ändå ge U-botten här)
-    const un = segs((c) => !(c & 0x200) && UNDER_CLEAR[c & 15] != null).filter((q) => inTile(q[0], q[1], q[2], q[3]));
+    const un = segs((c) => !(c & 0x200) && UNDER_CLEAR[c & 15] != null);
     let changed = false;
     const jobs = [];
     // Vägsegmenten i ett rutnät (50 m): varje brosegment testas bara mot vägar i samma celler

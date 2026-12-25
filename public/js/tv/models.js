@@ -196,7 +196,7 @@ export function makePlane() {
   return g;
 }
 
-export const CAR_SCALE = 0.88;
+export const CAR_SCALE = 0.95;
 
 // ---------------------------------------------------------------------------------------------
 // Bil: halvkombi i blått. Origo mellan hjulen på marken.

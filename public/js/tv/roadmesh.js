@@ -346,7 +346,8 @@ function boxGrid(box, pad, C = 64) {
   };
 }
 
-export function crossBridges(list, groundAt) {
+// Generatorer: yield mellan broarna, så att en storstads hundratals broar kan räknas i små bitar
+export function* crossBridges(list, groundAt) {
   const box = list.map((b) => {
     let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
     for (let i = 0; i < b.x.length; i++) { x0 = Math.min(x0, b.x[i]); x1 = Math.max(x1, b.x[i]); z0 = Math.min(z0, b.z[i]); z1 = Math.max(z1, b.z[i]); }
@@ -374,6 +375,7 @@ export function crossBridges(list, groundAt) {
   const near = boxGrid(box, (j) => bridgeHalfWidth(list[j].code) + 2);
   for (let pass = 0; pass < 3; pass++) {
     for (let i = 0; i < list.length; i++) {
+      yield;
       const B = list[i], n = B.x.length;
       for (const end of [0, 1]) {
         const p = end ? n - 1 : 0, q = end ? n - 2 : 1;
@@ -434,6 +436,7 @@ export function crossBridges(list, groundAt) {
   const near0 = boxGrid(box, () => 0);
   for (let i = 0; i < list.length; i++) { const b = box[i]; near0(b[0], b[1], b[2], b[3], (j) => { if (j > i) pairs.push(i, j); }); }
   for (let pi = 0; pi < pairs.length; pi += 2) {
+    if ((pi & 31) === 0) yield;
     const i = pairs[pi], j = pairs[pi + 1];
     const A = list[i], B = list[j], ba = box[i], bb = box[j];
     if (ba[1] < bb[0] || bb[1] < ba[0] || ba[3] < bb[2] || bb[3] < ba[2]) continue;
@@ -468,7 +471,7 @@ export function crossBridges(list, groundAt) {
 // viadukt, två broar som går ihop) ritas det inte, så att räckena inte går tvärs över vägen.
 // own: broarna som ska få b.cut = [vänster, höger] (Uint8Array per RAIL_STEP m), all: alla broar runt om.
 const RAIL_STEP = 2;
-export function railCuts(own, all) {
+export function* railCuts(own, all) {
   const box = (b) => {
     if (b._box) return b._box;
     let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
@@ -478,6 +481,7 @@ export function railCuts(own, all) {
   const deck = (b, s) => b.hA + (b.hB - b.hA) * s / (b.len || 1) + deckBump(b.bumps, s);
   const grid = boxGrid(all.map(box), () => 0);
   for (const B of own) {
+    yield;
     const bb = box(B), hw = bridgeHalfWidth(B.code), mg = hw + 20, idx = [];
     grid(bb[0] - mg, bb[1] + mg, bb[2] - mg, bb[3] + mg, (j) => idx.push(j));
     idx.sort((a, b) => a - b);

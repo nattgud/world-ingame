@@ -429,7 +429,7 @@ export default function (game) {
   // följer formen – kaross, vingar, stjärt, medar. Rotorer och propellrar har ingen träffyta.
   // [x0, x1, y0, y1, z0, z1]; LIFT = hur högt över marken origo sitter på ett parkerat fordon.
   const HB = {
-    car: [[-0.8, 0.8, 0, 1.31, -1.98, 1.94]],
+    car: [[-0.86, 0.86, 0, 1.41, -2.14, 2.09]],
     plane: [[-0.72, 0.72, -0.7, 1.0, -3.6, 1.2], [-0.45, 0.45, -0.3, 0.7, 1.2, 6.0], [-5.25, 5.25, -0.55, 0, -0.9, 1.3],
       [-1.95, 1.95, 0.2, 0.45, 4.6, 5.8], [-0.12, 0.12, 0.2, 2.0, 4.3, 6.0], [-1.45, 1.45, -1.6, -0.6, -2.9, 0.45]],
     heli: [[-0.88, 0.88, 0.5, 2.6, -2.85, 1.5], [-0.55, 0.55, 2.2, 2.95, -0.7, 2.0], [-0.36, 0.36, 1.55, 2.35, 1.3, 6.0],
@@ -914,7 +914,7 @@ export default function (game) {
     // Under fallskärmen: kameran nära figuren och under skärmen, så att skärmen inte skymmer sikten
     camK += ((me.chute ? 1 : 0) - camK) * 0.06;
     const hx = me.pos.x + rx * 0.55, hy = me.pos.y + 1.65 - camK * 0.3, hz = me.pos.z + rz * 0.55;
-    let D = 3.6 + camK * 0.6;
+    let D = 4.2 + camK * 0.6;
     // Kameran får inte hamna under marken eller inne i ett hus: korta avståndet
     for (let t = 0.5; t <= D; t += 0.4) {
       const x = hx - dx * t, y = hy - dy * t, z = hz - dz * t;

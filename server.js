@@ -208,7 +208,10 @@ function sendFile(res, file, cacheSeconds) {
     const headers = {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Cache-Control': cacheSeconds ? 'public, max-age=' + cacheSeconds : 'no-cache',
+      // Oförändrad fil: webbläsaren får 304 och slipper hämta den igen
+      ETag: 'W/"' + st.size.toString(36) + '-' + Math.floor(st.mtimeMs).toString(36) + (ext === '.html' || ext === '.js' ? '-' + VERSION : '') + '"',
     };
+    if (res.req && res.req.headers['if-none-match'] === headers.ETag) { res.writeHead(304, { ETag: headers.ETag, 'Cache-Control': headers['Cache-Control'] }); return res.end(); }
     if ((ext === '.html' || ext === '.js') && file.startsWith(PUBLIC + path.sep)) {
       return fs.readFile(file, 'utf8', (err2, text) => {
         if (err2) return notFound(res);

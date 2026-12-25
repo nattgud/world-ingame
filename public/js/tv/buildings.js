@@ -173,7 +173,7 @@ export class Buildings {
   }
 
   shift(dx, dz) {
-    if (this.mesh) { this.mesh.position.x -= dx; this.mesh.position.z -= dz; this.mesh.updateMatrix(); }
+    if (this.mesh) { this.mesh.position.x -= dx; this.mesh.position.z -= dz; this.mesh.updateMatrix(); this.mesh.updateMatrixWorld(true); }
     if (this.job) { this.job = null; this.dirty = true; }     // påbörjad ombyggnad gäller den gamla origo
     this.lastBuild.x -= dx; this.lastBuild.z -= dz;
   }
@@ -181,7 +181,7 @@ export class Buildings {
   removeMesh() {
     if (!this.mesh) return;
     this.scene.remove(this.mesh);
-    this.mesh.geometry.dispose();
+    for (const m of this.mesh.children) m.geometry.dispose();
     this.mesh = null;
     this.tris = 0;
   }
@@ -220,6 +220,8 @@ export class Buildings {
       this.job = this.rebuild({ x: pos.x, z: pos.z }, budget, radius, near);
       this.lastBuild.x = pos.x; this.lastBuild.z = pos.z; this.lastBuild.t = now;
     }
+    // Minst 2 ms per bildruta (4 innan de första husen syns) även när terrängen tagit hela budgeten
+    this.until = Math.max(work.end, performance.now() + (this.mesh ? 2 : 4));
     if (this.job && this.job.next().done) this.job = null;
   }
 
@@ -233,9 +235,10 @@ export class Buildings {
     this.loading++;
     fetch('api/byggnader/' + tx + '/' + ty + '.json?v=8')
       .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
-      .then((j) => {
+      .then(async (j) => {
         if (this.tiles.get(key) !== t) return;
-        this.parse(t, j.b || [], j.t, j.p);
+        await this.parse(t, j.b || [], j.t, j.p);
+        if (this.tiles.get(key) !== t) return;
         t.state = 'ok';
         this.dirty = true;
         this.loadEntrances(t);
@@ -245,10 +248,12 @@ export class Buildings {
   }
 
   // Omvandla serverns format (0..4096 inom tilen) till meter relativt tilens nordvästra hörn
-  parse(t, arr, types, pois) {
+  async parse(t, arr, types, pois) {
+    let t0 = performance.now();
     const s = geo.tileSize(BZ) / 4096;
     const cls = new Map(types || []), poi = new Map((pois || []).map((p) => [p[0], p]));
     for (let n = 0; n < arr.length; n++) {
+      if ((n & 31) === 31 && performance.now() - t0 > 3) { await new Promise((r) => setTimeout(r, 8)); t0 = performance.now(); }   // i bitar: inget hack
       const a = arr[n];
       const cnt = (a.length - 1) >> 1;
       if (cnt < 3) continue;
@@ -493,7 +498,7 @@ export class Buildings {
       const ex = Math.max(o.x - pos.x, 0, pos.x - (o.x + s)), ez = Math.max(o.z - pos.z, 0, pos.z - (o.z + s));
       if (ex * ex + ez * ez > radius * radius) continue;
       for (const b of t.list) {
-        if (++step % 2000 === 0 && !work.ok()) yield;
+        if (++step % 2000 === 0 && performance.now() > this.until) yield;
         const dx = o.x + b.cx - pos.x, dz = o.z + b.cz - pos.z;
         const d2 = dx * dx + dz * dz;
         if (d2 >= radius * radius) continue;
@@ -506,7 +511,8 @@ export class Buildings {
     const ox = Math.round(pos.x), oz = Math.round(pos.z);
     // Hinkar per material: väggar (+ tak utan flygbild), skyltar och tak med flygbild per z15-ruta.
     // T = (fasadtyp, ljus) per vertex (se facade.js).
-    const wall = { mat: this.wallMat, P: [], C: [], U: [], T: [] };
+    // Väggarna i åtta tårtbitar runt fordonet: de bakom kameran behöver inte ritas
+    const walls = Array.from({ length: 8 }, () => ({ mat: this.wallMat, P: [], C: [], U: [], T: [] }));
     const sg = { mat: this.signMat, P: [], C: [], U: [], T: [] };
     const buckets = new Map();           // terrängmaterial -> hink
     const roofChunks = new Map();        // "15/x/y" -> chunk (eller null) som taken byggdes mot
@@ -515,7 +521,8 @@ export class Buildings {
     this.signs.begin();
     const coarse = new Map();          // hus vars grundhöjd kom från grövre mark: z15-ruta -> datanyckeln som användes
     for (const c of cand) {
-      if (++step % 16 === 0 && !work.ok()) yield;
+      if ((c.d2 < FIX_R * FIX_R || ++step % 8 === 0) && performance.now() > this.until) yield;
+      const wall = walls[Math.floor((Math.atan2(c.o.z + c.b.cz - pos.z, c.o.x + c.b.cx - pos.x) / Math.PI + 1) * 4) & 7];
       const b = c.b, n = b.pts.length >> 1;
       if (!b.roof) {
         const contour = [];
@@ -662,37 +669,33 @@ export class Buildings {
       if (c.d2 < FIX_R * FIX_R && !(b.h < 2.5)) tris += this.fixtures(c, b, segs, kind, des, gf, wall, sg, x0, z0);
     }
 
+    // En mesh per hink (egen omslutande sfär): det som är utanför bilden ritas inte
+    const grp = new THREE.Group();
+    for (const h of [...walls, sg, ...buckets.values()]) {
+      if (!h.P.length) continue;
+      if (performance.now() > this.until) yield;
+      const col = new Uint8Array(h.C.length);
+      for (let i = 0; i < col.length; i++) col[i] = Math.min(255, h.C[i] * 255);
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(h.P), 3));
+      g.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
+      g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(h.U), 2));
+      g.setAttribute('wt', new THREE.BufferAttribute(new Float32Array(h.T), 2));
+      g.computeBoundingSphere();
+      const m = new THREE.Mesh(g, h.mat);
+      m.matrixAutoUpdate = false;
+      grp.add(m);
+    }
     this.removeMesh();
     this.roofChunks = roofChunks;
     this.coarse = coarse;
     if (missing) this.dirty = true;     // marken under några hus var inte laddad – försök igen snart
-    const all = [wall, sg, ...buckets.values()].filter((h) => h.P.length);
-    if (!all.length) return;
-    let nv = 0;
-    for (const h of all) nv += h.P.length / 3;
-    const P = new Float32Array(nv * 3), col = new Uint8Array(nv * 3), U = new Float32Array(nv * 2), T = new Float32Array(nv * 2);
-    const g = new THREE.BufferGeometry(), mats = [];
-    let at = 0;
-    for (const h of all) {
-      const cnt = h.P.length / 3;
-      P.set(h.P, at * 3);
-      for (let i = 0; i < h.C.length; i++) col[at * 3 + i] = Math.min(255, h.C[i] * 255);
-      U.set(h.U, at * 2);
-      T.set(h.T, at * 2);
-      g.addGroup(at, cnt, mats.length);
-      mats.push(h.mat);
-      at += cnt;
-    }
-    g.setAttribute('position', new THREE.BufferAttribute(P, 3));
-    g.setAttribute('color', new THREE.BufferAttribute(col, 3, true));
-    g.setAttribute('uv', new THREE.BufferAttribute(U, 2));
-    g.setAttribute('wt', new THREE.BufferAttribute(T, 2));
-    g.computeBoundingSphere();
-    this.mesh = new THREE.Mesh(g, mats);
-    this.mesh.position.set(ox, 0, oz);
-    this.mesh.matrixAutoUpdate = false;
-    this.mesh.updateMatrix();
-    this.scene.add(this.mesh);
+    if (!grp.children.length) return;
+    this.mesh = grp;
+    grp.position.set(ox, 0, oz);
+    grp.matrixAutoUpdate = false;
+    grp.updateMatrix(); grp.updateMatrixWorld(true);
+    this.scene.add(grp);
     this.tris = tris;
   }
 

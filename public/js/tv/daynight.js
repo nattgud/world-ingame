@@ -198,11 +198,12 @@ export class StreetLights {
   }
 
   shift(dx, dz) {
+    this.shifts = (this.shifts || 0) + 1;
     this.group.position.x -= dx; this.group.position.z -= dz;
     this.last.x -= dx; this.last.z -= dz;
   }
 
-  clear() { this.dispose(); this.last.x = 1e9; }
+  clear() { this.shifts = (this.shifts || 0) + 1; this.dispose(); this.last.x = 1e9; }
 
   dispose() {
     if (this.heads) { this.group.remove(this.heads); this.heads.geometry.dispose(); this.heads = null; }
@@ -228,6 +229,7 @@ export class StreetLights {
 
   async rebuild(px, pz) {
     this.busy = true;
+    const sh = this.shifts;
     try {
       const RZ = 14, s = geo.tileSize(RZ), RAD = LAMP_RADIUS * this.rangeMul, MAX = Math.round(MAX_LAMPS * this.rangeMul * this.rangeMul);
       const a = geo.worldToTile(RZ, px - RAD, pz - RAD), b = geo.worldToTile(RZ, px + RAD, pz + RAD);
@@ -286,28 +288,35 @@ export class StreetLights {
       }
       // Närmaste först om de är fler än taket
       if (lamps.length > MAX) { lamps.sort((p, q) => p[4] - q[4]); lamps.length = MAX; }
-      this.build(lamps);
+      if (sh !== this.shifts) { this.last.t = -1e9; return; }      // origo flyttades: börja om
+      await this.build(lamps);
     } finally { this.busy = false; }
   }
 
-  build(lamps) {
-    this.dispose();
-    this.group.position.set(0, 0, 0);
-    const n = lamps.length;
-    if (!n) return;
+  // I bitar om några ms (de gamla lyktorna står kvar tills de nya är klara)
+  async build(lamps) {
+    const n = lamps.length, sh = this.shifts, gen = this.terrain.drawGen || 0;
+    if (!n) { this.dispose(); return; }
     const hp = new Float32Array(n * 3);
     const pools = new THREE.InstancedMesh(this.poolGeom, this.poolMat, n);
     const poles = new THREE.InstancedMesh(this.poleGeom, this.poleMat, n);
     const items = [];
-    let k = 0;
+    let k = 0, t0 = performance.now();
     for (let i = 0; i < n; i++) {
+      if ((i & 15) === 15 && performance.now() - t0 > 2) {
+        await new Promise((r) => setTimeout(r, 8));
+        if (sh !== this.shifts) { pools.dispose(); poles.dispose(); this.last.t = -1e9; return; }
+        t0 = performance.now();
+      }
       const [x, z, nx, nz] = lamps[i];
       if (this.terrain.roadNear(x, z, 0.3)) continue;              // stolpen skulle stå på en annan väg
       if (!this.place(poles, pools, hp, k, x, z, nx, nz)) continue;
       items.push([x, z, nx, nz]);
       k++;
     }
-    this.items = items; this.gen = this.terrain.drawGen || 0; this.snapI = items.length;
+    this.dispose();
+    this.group.position.set(0, 0, 0);
+    this.items = items; this.gen = gen; this.snapI = items.length;
     for (const im of [pools, poles]) { im.count = k; im.instanceMatrix.needsUpdate = true; im.frustumCulled = false; }
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.BufferAttribute(hp, 3));
@@ -334,13 +343,15 @@ export class StreetLights {
   }
 
   // Marken under lyktorna har bytts (finare/grövre ruta, ny höjddata): flytta dem till den nya höjden,
-  // högst 150 per bildruta
+  // 100 per bildruta, ett varv i taget (inte om från början vid varje byte)
   snap() {
     if (!this.items) return;
     const gen = this.terrain.drawGen || 0;
-    if (gen !== this.gen) { this.gen = gen; this.snapI = 0; }
-    if (this.snapI >= this.items.length) return;
-    const hp = this.heads.geometry.attributes.position.array, end = Math.min(this.items.length, this.snapI + 300);
+    if (this.snapI >= this.items.length) {
+      if (gen === this.gen) return;
+      this.gen = gen; this.snapI = 0;
+    }
+    const hp = this.heads.geometry.attributes.position.array, end = Math.min(this.items.length, this.snapI + 100);
     for (let k = this.snapI; k < end; k++) {
       const [x, z, nx, nz] = this.items[k];
       this.place(this.poles, this.pools, hp, k, x, z, nx, nz);

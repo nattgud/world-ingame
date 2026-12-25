@@ -342,7 +342,10 @@ module.exports = function createMods(core) {
     if (!type) return false;
     fs.readFile(file, (err, buf) => {
       if (err) { res.writeHead(404); return res.end(); }
-      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
+      // Oförändrad fil (t.ex. figurens modell, 0,8 MB): 304 i stället för att hämta den igen vid varje start
+      const tag = 'W/"' + require('crypto').createHash('sha1').update(buf).digest('hex').slice(0, 16) + '"';
+      if (req.headers['if-none-match'] === tag) { res.writeHead(304, { ETag: tag, 'Cache-Control': 'no-cache' }); return res.end(); }
+      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache', ETag: tag });
       res.end(buf);
     });
     return true;

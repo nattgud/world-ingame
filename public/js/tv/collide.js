@@ -19,11 +19,11 @@
 import * as THREE from '../../lib/three/three.module.js';
 import { geo } from './geo.js';
 
-const CAR_HW = 0.8, CAR_HL = 1.9;
+const CAR_HW = 0.86, CAR_HL = 2.05;
 const MASS = { car: 1350, heli: 2500, plane: 1100 };
 // Lådor i fordonets lokala mått (framåt = −z): [halvbredd, halvlängd, mitt i z, underkant y, överkant y]
 const BOXES = {
-  car: [[CAR_HW, CAR_HL, 0, 0, 1.4]],
+  car: [[CAR_HW, CAR_HL, 0, 0, 1.5]],
   heli: [[0.9, 2.1, -0.7, 0, 2.7],          // kabin, medar till motorkåpa
     [0.35, 2.4, 3.8, 1.4, 3.0]],            // stjärtbom med fena (rotorn har ingen kollisionslåda)
   plane: [[0.65, 4.75, 1.2, -0.7, 1.1],     // kropp med cockpit
